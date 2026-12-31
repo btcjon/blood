@@ -1,0 +1,94 @@
+/// Small helpers that the rest of port mode shares.
+namespace port
+
+pub struct PortError { pub reason: str }
+
+fn oops(reason: str) -> PortError { PortError { reason: reason.clone() } }
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { PortError } {
+    std.sys.Fs.read_text(path.clone()) catch { _ => fail oops("cannot read $path") }
+}
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { PortError } {
+    std.sys.write_text(path.clone(), text.clone()) catch { _ => fail oops("cannot write $path") }
+}
+
+fn make_dirs(path: str) needs { std.sys.Fs } fails { PortError } {
+    std.sys.Fs.make_dir_all(path.clone()) catch { _ => fail oops("cannot make folder $path") }
+}
+
+fn parent_of(path: str) -> str { std.path.parent(path.clone()) ?? "." }
+
+fn real(path: str) -> str needs { std.sys.Fs } { std.path.resolve(path.clone()) ?? path.clone() }
+
+fn parse_json(text: str, what: str) -> std.json.Value fails { PortError } {
+    std.json.Value.parse(text.clone()) catch { std.json.Bad { .. } => fail oops("$what is not valid JSON") }
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) catch { _ => std.json.Value.Null } }
+
+fn text_at(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+
+fn num_at(v: std.json.Value, key: str, or_else: u64) -> u64 { field(v, key).as_u64() ?? or_else }
+
+fn flag_at(v: std.json.Value, key: str) -> bool { field(v, key).as_bool() ?? false }
+
+fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.is_array() { for i in 0..v.len() { out.push(v.at(i) catch { _ => std.json.Value.Null }) } }
+    out
+}
+
+fn strings_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in items(field(v, key)) { out.push(it.as_str() ?? "") }
+    out
+}
+
+fn pairs_at(v: std.json.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let obj = field(v, key)
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push((keys[i].clone(), values[i].as_str() ?? "")) }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A JSON string, with its quotes.
+pub fn quoted(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+fn json_list(xs: [str]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..xs.len() { parts.push(quoted(xs[i])) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn hash_text(s: str) -> str { "${std.hash.xxh64(std.bytes.of_str(s), 0u64)}" }
+
+fn hash_file(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path.clone()) catch { _ => return "" }
+    "${std.hash.xxh64(data.view_of(), 0u64)}"
+}
+
+/// Where the port tool's own files are (`tools/port`).
+pub fn home() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { PortError } {
+    let starts: Vec<str> = []
+    if std.sys.Env.var("REA_CRAFT_HOME") is .Some(h) { starts.push(h) }
+    starts.push(real(std.sys.Process.self_path() ?? "."))
+    starts.push(real("."))
+    for s in starts {
+        let at = s.clone()
+        for _ in 0..12u64 {
+            if std.sys.Fs.exists("$at/tools/port/fake_server.py") ?? false { return "$at/tools/port" }
+            let next = parent_of(at)
+            if next == at { break }
+            at = next
+        }
+    }
+    fail oops("tools/port not found; set REA_CRAFT_HOME to the blood-rea-craft folder")
+}
+
+fn is_alnum(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }

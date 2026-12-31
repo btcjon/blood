@@ -1,0 +1,373 @@
+/// Runs one case on both sides and says where they differ.
+namespace port
+
+pub struct Seen {
+    pub exit: str
+    pub stdout: str
+    pub stderr: str
+    pub screen: str
+    pub files: Vec<(str, str)>
+    pub requests: Vec<str>
+    pub broken: str
+}
+
+pub struct CaseResult { pub name: str, pub features: Vec<str>, pub status: str, pub diff: str }
+
+pub struct Report { pub suite_hash: str, pub rewrite_hash: str, pub cases: Vec<CaseResult> }
+
+pub fn Report.passed(r: Report) -> u64 {
+    let n = 0u64
+    for c in r.cases { if c.status == "pass" { n += 1 } }
+    n
+}
+
+fn tree(root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let entries = std.fs_ops.walk_dir(root.clone()) catch { _ => return out }
+    for e in entries {
+        if e.is_dir { continue }
+        let rel = e.path[(root.len() + 1)..e.path.len()]
+        let text = std.sys.Fs.read_text(e.path.clone()) catch { _ => "#${hash_file(e.path)}" }
+        out.push((rel.clone(), text))
+    }
+    out
+}
+
+/// What is new or different after a run, and what is gone.
+fn changed(before: [(str, str)], after: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..after.len() {
+        let same = false
+        for j in 0..before.len() { if before[j].0 == after[i].0 && before[j].1 == after[i].1 { same = true } }
+        if !same { out.push((after[i].0.clone(), after[i].1.clone())) }
+    }
+    for j in 0..before.len() {
+        let there = false
+        for i in 0..after.len() { if before[j].0 == after[i].0 { there = true } }
+        if !there { out.push((before[j].0.clone(), "<deleted>")) }
+    }
+    out
+}
+
+struct Run { work: str, side: str, port: str, replace: Vec<(str, str)> }
+
+/// Takes out what differs only because each side has its own folder and server port.
+fn Run.normal(r: Run, text: str) -> str {
+    let t = text.clone()
+    t = t.replace("${r.work}/cwd", "{CWD}")
+    t = t.replace("${r.work}/home", "{HOME}")
+    t = t.replace(r.work, "{WORK}")
+    // Programs may print the path without the /private that macOS puts before /tmp and /var.
+    if r.work.starts_with("/private/") { t = t.replace(r.work[8..r.work.len()].clone(), "{WORK}") }
+    if !r.port.is_empty() { t = t.replace(r.port, "{PORT}") }
+    for p in r.replace { if !p.0.is_empty() { t = t.replace(p.0, p.1) } }
+    let lines: Vec<str> = []
+    for line in t.lines() { lines.push(std.text.trim_end(line).clone()) }
+    std.text.join(lines, "\n").trim().clone()
+}
+
+fn filled(s: str, r: Run) -> str {
+    let t = s.replace("{CWD}", "${r.work}/cwd").replace("{HOME}", "${r.work}/home")
+    if r.port.is_empty() { t } else { t.replace("{PORT}", r.port).replace("{SERVER}", "http://127.0.0.1:${r.port}") }
+}
+
+fn routes_json(routes: [Route]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..routes.len() {
+        let x = routes[i]
+        parts.push("{\"method\":${quoted(x.method)},\"path\":${quoted(x.path)},\"status\":${x.status},\"body\":${quoted(x.body)},\"content_type\":${quoted(x.content_type)}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn start_server(tool_home: str, dir: str, routes: [Route]) -> (std.sys.IoChild, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { PortError } {
+    write_file("$dir/routes.json", routes_json(routes))?
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args = ["-I", "$tool_home/fake_server.py", "$dir/routes.json", "$dir/requests.jsonl", "$dir/port"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: false }) catch { _ => fail oops("cannot start the fake server") }
+    for _ in 0..200u64 {
+        let p = (std.sys.Fs.read_text("$dir/port") catch { _ => "" }).trim().clone()
+        if !p.is_empty() { return (move child, p) }
+        std.sys.Clock.sleep(std.time.millis(25i64))
+    }
+    child.abort()
+    fail oops("the fake server did not start")
+}
+
+fn requests_of(dir: str, r: Run) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let raw = std.sys.Fs.read_text("$dir/requests.jsonl") catch { _ => return out }
+    for line in raw.lines() { if !line.is_empty() { out.push(r.normal(line.clone())) } }
+    out
+}
+
+fn base_env(r: Run) -> Vec<(str, str)> {
+    [
+        ("HOME", "${r.work}/home"), ("TMPDIR", "${r.work}/tmp"), ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"),
+        ("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8"), ("USER", "port"), ("NO_PROXY", "127.0.0.1,localhost"),
+    ]
+}
+
+fn env_for(r: Run, side: Side, c: Case) -> Vec<(str, str)> {
+    let out = base_env(r)
+    for extra in [side.env.view_of(), c.env.view_of()] {
+        for i in 0..extra.len() {
+            let key = extra[i].0
+            out.retain { pair => pair.0 != key }
+            out.push((key.clone(), filled(extra[i].1, r)))
+        }
+    }
+    out
+}
+
+/// Keys are typed as they are; these names stand for the keys that have no letter.
+fn key_bytes(key: str) -> str {
+    if key == "<enter>" { "\r" }
+    else if key == "<esc>" { "\x1b" }
+    else if key == "<tab>" { "\t" }
+    else if key == "<ctrl-c>" { "\x03" }
+    else if key == "<ctrl-d>" { "\x04" }
+    else if key == "<up>" { "\x1b[A" }
+    else if key == "<down>" { "\x1b[B" }
+    else if key == "<right>" { "\x1b[C" }
+    else if key == "<left>" { "\x1b[D" }
+    else if key == "<backspace>" { "\x7f" }
+    else { key.clone() }
+}
+
+fn run_screen(profile_path: str, argv: [str], cwd: str, env: Vec<(str, str)>, c: Case) -> (str, str) needs { std.sys.Clock, pty.PtySys, std.os.Libc } fails { PortError } {
+    let args: Vec<str> = ["-f", profile_path.clone()]
+    for i in 0..argv.len() { args.push(argv[i].clone()) }
+    let term = vt.Terminal.new(24u64, 80u64)
+    let options = pty.SpawnOptions { cwd: cwd.clone(), env: .Clear(env.clone()), size: pty.WinSize.new(24u16, 80u16) }
+    let p = pty.Pty.spawn("/usr/bin/sandbox-exec", args.view_of(), options) catch { _ => fail oops("cannot open a terminal for the program") }
+    let budget = c.timeout_ms * 1_000_000u64
+    let started = std.perf.now_ns()
+    // Each key is sent after the screen has been quiet for a while, as a person would wait.
+    let heard = false
+    for step in 0..=c.keys.len() {
+        let quiet_since = std.perf.now_ns()
+        while std.perf.now_ns() - started < budget {
+            let got = std.bytes.Bytes.new()
+            let n = p.read_within(mut got, std.time.millis(50i64)) catch { _ => 0u64 }
+            if n > 0u64 {
+                heard = true
+                term.feed(got.view_of())
+                quiet_since = std.perf.now_ns()
+            } else if p.is_eof() || std.perf.now_ns() - quiet_since > (if heard { 700_000_000u64 } else { 6_000_000_000u64 }) {
+                break
+            }
+        }
+        if step < c.keys.len() && !p.is_eof() {
+            p.write_all(std.bytes.of_str(key_bytes(c.keys[step])).view_of()) catch { _ => {} }
+        }
+    }
+    // A program that has finished may not have been collected yet; give it time before calling it "running".
+    let status = p.try_wait()
+    let waiting_since = std.perf.now_ns()
+    while status is .None && std.perf.now_ns() - waiting_since < 3_000_000_000u64 {
+        let got = std.bytes.Bytes.new()
+        let n = p.read_within(mut got, std.time.millis(50i64)) catch { _ => 0u64 }
+        if n > 0u64 { term.feed(got.view_of()) } else { std.sys.Clock.sleep(std.time.millis(20i64)) }
+        status = p.try_wait()
+    }
+    let exit = if status is .Some(s) { if s.code() is .Some(code) { "$code" } else { "signal" } } else { "running" }
+    let screen = term.format_plain(0u64)
+    let _ = p.kill_and_close()
+    (exit, screen)
+}
+
+fn run_prepared(port: str, root: str, label: str, side: Side, c: Case, replace: Vec<(str, str)>) -> Seen needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { PortError } {
+    let work = "$root/$label"
+    make_dirs("$work/cwd")?
+    make_dirs("$work/home")?
+    make_dirs("$work/tmp")?
+    // Outside `work`, so the program under test can't touch what records it.
+    let aside = "$root/$label-aside"
+    make_dirs(aside)?
+    let r = Run { work: work.clone(), side: label.clone(), port: port.clone(), replace: replace.clone() }
+    for f in c.files {
+        let path = "$work/cwd/${f.0}"
+        make_dirs(parent_of(path))?
+        write_file(path, filled(f.1, r))?
+    }
+    let stdin_path = "$aside/stdin"
+    write_file(stdin_path, filled(c.stdin, r))?
+
+    let user_home = std.sys.Env.var("HOME") ?? ""
+    let reads: Vec<str> = []
+    for x in side.read { reads.push(real(x)) }
+    reads.push(parent_of(real(side.cmd[0])))
+    reads.push(stdin_path.clone())
+    let profile_path = "$aside/sandbox.sb"
+    write_file(profile_path, profile(work, user_home, reads.view_of()))?
+
+    let argv: Vec<str> = []
+    for part in side.cmd { argv.push(filled(part, r)) }
+    for a in c.args { argv.push(filled(a, r)) }
+
+    let before_cwd = tree("$work/cwd")
+    let before_home = tree("$work/home")
+    let env = env_for(r, side, c)
+    let seen = Seen { exit: "", stdout: "", stderr: "", screen: "", files: [], requests: [], broken: "" }
+    if c.screen {
+        let (exit, screen) = run_screen(profile_path, argv.view_of(), "$work/cwd", env, c)?
+        seen.exit = exit
+        seen.screen = r.normal(screen)
+    } else {
+        let cmd = std.sys.command("/usr/bin/sandbox-exec")
+        cmd.args = ["-f", profile_path.clone(), "/bin/sh", "-c", "exec \"$$@\" < \"$$0\"", stdin_path.clone()]
+        for a in argv { cmd.args.push(a.clone()) }
+        cmd.cwd = "$work/cwd"
+        let lines: Vec<str> = []
+        for pair in env { lines.push("${pair.0}=${pair.1}") }
+        cmd.env = .Some(move lines)
+        cmd.timeout_ns = c.timeout_ms * 1_000_000u64
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if out.timed_out {
+                seen.exit = "timeout"
+            } else {
+                match out.status {
+                    std.sys.Exit.Code(code) => { seen.exit = "$code" }
+                    _ => { seen.exit = "signal" }
+                }
+            }
+            seen.stdout = r.normal(out.stdout)
+            seen.stderr = r.normal(out.stderr)
+            // 64/65/71 from sandbox-exec and 126/127 from the shell mean the program never ran.
+            if seen.exit == "65" || seen.exit == "71" || seen.exit == "126" || seen.exit == "127" || out.stderr.starts_with("sandbox-exec:") {
+                seen.broken = "could not start (exit ${seen.exit}): ${out.stderr.trim()}"
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => { seen.broken = "could not start: ${kind.message()}" }
+        }
+    }
+    for f in changed(before_cwd.view_of(), tree("$work/cwd").view_of()) { seen.files.push((f.0.clone(), r.normal(f.1))) }
+    for f in changed(before_home.view_of(), tree("$work/home").view_of()) { seen.files.push(("~/${f.0}", r.normal(f.1))) }
+    seen.requests = requests_of(aside, r)
+    seen
+}
+
+pub fn run_side(tool_home: str, root: str, label: str, side: Side, c: Case, replace: Vec<(str, str)>) -> Seen needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { PortError } {
+    if c.server.is_empty() { return run_prepared("", root, label, side, c, replace)? }
+    // Outside the program's folder, so it can't touch what records it.
+    let aside = "$root/$label-aside"
+    make_dirs(aside)?
+    let (child, port) = start_server(tool_home, aside, c.server.view_of())?
+    let seen = try run_prepared(port, root, label, side, c, replace)
+    child.abort()
+    seen?
+}
+
+fn clip(s: str) -> str {
+    if s.len() <= 200u64 { s.clone() } else { "${s[0..s.floor_char_boundary(200u64)]}..." }
+}
+
+fn first_line_diff(a: str, b: str) -> str {
+    let left = a.lines()
+    let right = b.lines()
+    let n = std.num.max(left.len(), right.len())
+    for i in 0..n {
+        let x = if i < left.len() { left[i].clone() } else { "<nothing>" }
+        let y = if i < right.len() { right[i].clone() } else { "<nothing>" }
+        if x != y { return "line ${i + 1}\n  original: ${clip(x)}\n  rewrite:  ${clip(y)}" }
+    }
+    "texts differ"
+}
+
+fn show_files(files: [(str, str)]) -> str {
+    let out: Vec<str> = []
+    for i in 0..files.len() { out.push("${files[i].0} = ${files[i].1}") }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// The first thing that differs, or "" when everything that the case compares is the same.
+pub fn differences(c: Case, a: Seen, b: Seen) -> str {
+    for what in c.compare {
+        if what == "exit" && a.exit != b.exit { return "exit code: original ${a.exit}, rewrite ${b.exit}\n  rewrite stderr: ${clip(b.stderr)}" }
+        if what == "stdout" && a.stdout != b.stdout { return "stdout ${first_line_diff(a.stdout, b.stdout)}" }
+        if what == "stderr" && a.stderr != b.stderr { return "stderr ${first_line_diff(a.stderr, b.stderr)}" }
+        if what == "screen" && a.screen != b.screen { return "screen ${first_line_diff(a.screen, b.screen)}" }
+        if what == "files" && show_files(a.files.view_of()) != show_files(b.files.view_of()) {
+            return "files ${first_line_diff(show_files(a.files.view_of()), show_files(b.files.view_of()))}"
+        }
+        if what == "requests" {
+            let x = std.text.join(a.requests.clone(), "\n")
+            let y = std.text.join(b.requests.clone(), "\n")
+            if x != y { return "requests ${first_line_diff(x, y)}" }
+        }
+    }
+    // `contains` checks words that both must show, for output that can't match exactly.
+    for word in c.contains {
+        let in_a = a.stdout.contains(word) || a.screen.contains(word)
+        let in_b = b.stdout.contains(word) || b.screen.contains(word)
+        if !in_a { return "the original never shows `$word`, so this check proves nothing" }
+        if !in_b { return "rewrite does not show `$word`" }
+    }
+    ""
+}
+
+fn work_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PortError } {
+    let base = real(std.sys.temp_dir())
+    for n in 0..1000u64 {
+        let dir = "$base/rea-port-${std.sys.Process.pid()}-$n"
+        if (try std.sys.Fs.create_dir_mode(dir.clone(), 0o700)).ok() is .Some(_) { return dir }
+    }
+    fail oops("no temporary folder could be made")
+}
+
+pub fn run_case(tool_home: str, suite: Suite, c: Case) -> CaseResult needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { PortError } {
+    let root = work_root()?
+    // Folder names of equal length, so that lines on a screen wrap the same way.
+    let a = run_side(tool_home, root, "a", suite.original, c, suite.replace.clone())?
+    let b = run_side(tool_home, root, "b", suite.rewrite, c, suite.replace.clone())?
+    std.sys.Fs.remove_tree(root) ?? ()
+    let result = CaseResult { name: c.name.clone(), features: c.features.clone(), status: "pass", diff: "" }
+    if !a.broken.is_empty() {
+        result.status = "error"
+        result.diff = "original ${a.broken}"
+    } else if !b.broken.is_empty() {
+        result.status = "error"
+        result.diff = "rewrite ${b.broken}"
+    } else {
+        result.diff = differences(c, a, b)
+        if !result.diff.is_empty() { result.status = "fail" }
+    }
+    result
+}
+
+pub fn report_json(r: Report) -> str {
+    let parts: Vec<str> = []
+    for c in r.cases {
+        parts.push("{\"name\":${quoted(c.name)},\"features\":${json_list(c.features.view_of())},\"status\":${quoted(c.status)},\"diff\":${quoted(c.diff)}}")
+    }
+    "{\"suite_hash\":${quoted(r.suite_hash)},\"rewrite_hash\":${quoted(r.rewrite_hash)},\"cases\":[${std.text.join(parts, ",")}]}\n"
+}
+
+pub fn report_text(r: Report) -> str {
+    let out = ""
+    for c in r.cases {
+        out.push("${if c.status == "pass" { "PASS " } else if c.status == "fail" { "FAIL " } else { "ERROR" }} ${c.name}\n")
+        if !c.diff.is_empty() { out.push("  ${c.diff.replace("\n", "\n  ")}\n") }
+    }
+    out.push("${r.passed()} of ${r.cases.len()} cases match\n")
+    out
+}
+
+/// Results sit beside the suite, as `<suite>.results.json`.
+pub fn results_path(suite_path: str) -> str { "${suite_path.replace(".json", "")}.results.json" }
+
+/// Runs every case, or those whose name holds `only`, and records the results.
+pub fn run_suite(suite: Suite, only: str) -> Report needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { PortError } {
+    let tool_home = home()?
+    let report = Report { suite_hash: suite.hash.clone(), rewrite_hash: hash_file(real(suite.rewrite.cmd[0])), cases: [] }
+    for c in suite.cases {
+        if !only.is_empty() && !c.name.contains(only) { continue }
+        report.cases.push(run_case(tool_home, suite, c)?)
+    }
+    // A filtered run is for looking; only a full run counts as proof.
+    if only.is_empty() { write_file(results_path(suite.path), report_json(report))? }
+    report
+}

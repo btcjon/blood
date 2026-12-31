@@ -1,0 +1,16 @@
+[
+  {"match": "no method `.as_bytes`", "hint": "`str` has no as_bytes. Use std.bytes.of_str(s) or index with s.byte(i)."},
+  {"match": "no method `.to_str` on `str`", "hint": "A str slice is already a str; use .clone() to own it."},
+  {"match": "moved_read_param", "hint": "A plain parameter is only borrowed. Clone it, or declare `move x: T` and pass `move x`."},
+  {"match": "convention_mismatch", "hint": "The call's `mut`/`move` must match the signature exactly; reads take neither."},
+  {"match": "service_wiring", "hint": "Declare `needs { S }` on the function and provide the service in main or a test, not in a closure."},
+  {"match": "linear_not_consumed", "hint": "A linear value (child process, pty) must be consumed on every path; wrap the work in `try` and close it after."},
+  {"match": "try` wraps exactly one failure", "hint": "Use `x catch { A { .. } => .. B { .. } => .. }` when a call can fail two ways."},
+  {"match": "untyped_literal", "hint": "Give the number a type: `let x: u64 = 5` or `5u64`."},
+  {"match": "std.json", "hint": "std.json.Value variants are Null, Bool, Number, Str, List, Object. A Number keeps its text; use .as_u64(). parse fails std.json.Bad."},
+  {"match": "buf<", "hint": "`for` can't walk a buf from a JSON value; index with 0..len."},
+  {"match": "unbound_name: std.text", "hint": "Check the exact name with `blood map --sig 'std.text.*'`; don't guess."},
+  {"match": "no method `iter`", "hint": "There is no .iter(); use `for x in v`, map, filter or for_each."},
+  {"match": "rewrite stderr", "hint": "Run the rewrite by hand with the case's args; compare exit code paths (std.sys.Process.exit)."},
+  {"match": "{CWD}", "hint": "A difference in {CWD} means the program ran or looked in the wrong folder. $PWD can be stale; ask the system for the working folder."}
+]

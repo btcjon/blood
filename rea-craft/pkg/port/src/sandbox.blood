@@ -1,0 +1,21 @@
+/// The macOS sandbox profile that every compared run is inside.
+namespace port
+
+fn sb(path: str) -> str { "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// Later rules win in a sandbox profile: deny broadly, then allow what a run needs.
+pub fn profile(work: str, user_home: str, reads: [str]) -> str {
+    let out = "(version 1)\n(allow default)\n"
+    out.push("(deny network*)\n(allow network* (remote ip \"localhost:*\"))\n(allow network-bind (local ip \"localhost:*\"))\n(allow network-inbound (local ip \"localhost:*\"))\n")
+    out.push("(deny file-write*)\n(allow file-write* (subpath ${sb(work)}) (literal \"/dev/null\") (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+$\") (regex #\"^/dev/fd/\"))\n")
+    if !user_home.is_empty() {
+        out.push("(deny file-read-data (subpath ${sb(user_home)}))\n")
+        for i in 0..reads.len() {
+            if !reads[i].is_empty() && reads[i] != user_home { out.push("(allow file-read-data (subpath ${sb(reads[i])}))\n") }
+        }
+    }
+    // No keychain, no window server, no launching apps: nothing secret can be read and nothing can pop up.
+    out.push("(deny mach-lookup (global-name \"com.apple.securityd\") (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.windowserver.active\") (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.pasteboard.1\"))\n")
+    out.push("(deny appleevent-send)\n(deny signal)\n(allow signal (target same-sandbox))\n")
+    out
+}

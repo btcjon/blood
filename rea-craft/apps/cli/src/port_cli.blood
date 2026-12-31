@@ -1,0 +1,109 @@
+/// `port …`: prove a rewrite behaves like the original.
+namespace cli
+
+priv const PORT_USAGE: str = """
+Port mode: prove a rewrite behaves like the original
+  port new <original> <rewrite> <suite.json> [--dir REWRITE-DIR] [--build CMD]
+  port run <suite.json> [--only NAME]        run the cases on both, sandboxed
+  port features <suite.json> [--source DIR]  list features; status comes from runs
+  port map <source-dir> [--out map.json]     read what the source declares
+  port about <source-dir> <word>             where a feature lives in the source
+  port check <dir>                           blood check + test, with known fixes
+  port idioms [words]                        search the idiom book
+  port learn <text-to-match> <hint>          add to the idiom book
+  port loop <suite.json> [--rounds N] [--minutes N] [--agent "cmd args"]
+"""
+
+priv fn new_suite(original: str, rewrite: str, dir: str, build: str) -> str {
+    "{\n  \"original\": {\"cmd\": [${port.quoted(original)}]},\n  \"rewrite\": {\"cmd\": [${port.quoted(rewrite)}], \"dir\": ${port.quoted(dir)}, \"build\": ${port.quoted(build)}},\n  \"cases\": [\n    {\"name\": \"help\", \"args\": [\"--help\"]},\n    {\"name\": \"version\", \"args\": [\"--version\"]},\n    {\"name\": \"unknown-flag\", \"args\": [\"--definitely-not-a-flag\"], \"compare\": [\"exit\"]}\n  ]\n}\n"
+}
+
+priv fn port_verb(args: [str]) -> u8 needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { port.PortError, std.sys.IoError } {
+    let verb = if args.len() > 1u64 { args[1] } else { "" }
+    let first = if args.len() > 2u64 { args[2] } else { "" }
+    let second = if args.len() > 3u64 { args[3] } else { "" }
+    if verb == "run" && !first.is_empty() {
+        let suite = port.load_suite(first)?
+        let report = port.run_suite(suite, flag_value(args, "--only"))?
+        std.sys.Stdio.write_out(port.report_text(report))?
+        return if report.passed() == report.cases.len() && !report.cases.is_empty() { 0u8 } else { 1u8 }
+    }
+    if verb == "features" && !first.is_empty() {
+        let suite = port.load_suite(first)?
+        let list = port.build_features(suite, flag_value(args, "--source"))?
+        std.sys.Stdio.write_out(port.features_text(list.view_of()))?
+        return 0u8
+    }
+    if verb == "map" && !first.is_empty() {
+        let map = port.read_sources(first)?
+        let out = flag_value(args, "--out")
+        if out.is_empty() {
+            std.sys.Stdio.write_out(port.map_json(map))?
+        } else {
+            std.sys.write_text(out, port.map_json(map))?
+            std.sys.Stdio.write_out("${map.files} files, ${map.facts.len()} facts, written to $out\n")?
+        }
+        return 0u8
+    }
+    if verb == "about" && !second.is_empty() {
+        let map = port.read_sources(first)?
+        std.sys.Stdio.write_out(port.about(map, second))?
+        return 0u8
+    }
+    if verb == "check" && !first.is_empty() {
+        let (ok, text) = port.check_project(first)?
+        std.sys.Stdio.write_out(text)?
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if verb == "idioms" {
+        let book = port.idioms()?
+        std.sys.Stdio.write_out(port.search_idioms(book.view_of(), first))?
+        return 0u8
+    }
+    if verb == "learn" && !second.is_empty() {
+        port.learn(first, second)?
+        std.sys.Stdio.write_out("saved\n")?
+        return 0u8
+    }
+    if verb == "new" && args.len() > 4u64 {
+        let path = args[4]
+        if std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln("ERROR: $path already exists")
+            return 1u8
+        }
+        std.sys.write_text(path, new_suite(first, second, flag_value(args, "--dir"), flag_value(args, "--build")))?
+        std.sys.Stdio.write_out("wrote $path; add cases, then: port run $path\n")?
+        return 0u8
+    }
+    if verb == "loop" && !first.is_empty() {
+        let rounds = flag_value(args, "--rounds")
+        let minutes = flag_value(args, "--minutes")
+        let agent_line = flag_value(args, "--agent")
+        let agent = if agent_line.is_empty() { port.default_agent() } else {
+            let parts: Vec<str> = []
+            for part in agent_line.split(" ") { if !part.is_empty() { parts.push(part.clone()) } }
+            parts
+        }
+        let options = port.LoopOptions {
+            rounds: if rounds.is_empty() { 5u64 } else { std.num.parse_u64(rounds) catch { _ => 5u64 } },
+            agent: move agent,
+            agent_minutes: if minutes.is_empty() { 20u64 } else { std.num.parse_u64(minutes) catch { _ => 20u64 } },
+        }
+        let result = port.port_loop(first, options)?
+        std.sys.Stdio.write_out("${if result.done { "done" } else { "stopped" }} after ${result.rounds} agent rounds: ${result.passed} of ${result.total} cases match (${result.why})\n")?
+        return if result.done { 0u8 } else { 1u8 }
+    }
+    std.sys.Stdio.write_out(PORT_USAGE)?
+    if verb.is_empty() || verb == "help" { 0u8 } else { 1u8 }
+}
+
+priv fn run_port(args: [str]) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let code = port_verb(args) catch {
+        port.PortError { reason } => {
+            std.sys.Stdio.eprintln("ERROR: $reason")
+            1u8
+        }
+        _ => ?
+    }
+    if code != 0u8 { std.sys.Process.exit(code) }
+}

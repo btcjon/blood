@@ -314,6 +314,14 @@ pub fn unified_catalog() -> Vec<ToolSpec> {
         ToolSpec { name: "workbench.summary", toolset: "workbench", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Render the manual CLI workbench summary of evidence, unknowns, and parity checks." },
         // Registry & Search
         ToolSpec { name: "tools.search", toolset: "registry", origin: ToolOrigin.Unified, requires_deep: false, summary: "Search unified tools by name, toolset, or summary." },
+        // Port mode: prove a rewrite behaves like the original
+        ToolSpec { name: "port.run", toolset: "port", origin: ToolOrigin.Unified, requires_deep: true, summary: "Run a port suite: original and rewrite side by side in a sandbox, and say where they differ." },
+        ToolSpec { name: "port.features", toolset: "port", origin: ToolOrigin.Unified, requires_deep: true, summary: "List the original's features with a status that only a passing run can set." },
+        ToolSpec { name: "port.map", toolset: "port", origin: ToolOrigin.Unified, requires_deep: false, summary: "Read a source tree: functions, types, imports, environment variables and flags." },
+        ToolSpec { name: "port.about", toolset: "port", origin: ToolOrigin.Unified, requires_deep: false, summary: "Show the files and lines that matter for one feature name in a source tree." },
+        ToolSpec { name: "port.check", toolset: "port", origin: ToolOrigin.Unified, requires_deep: true, summary: "Run blood check and test on a rewrite, with a known fix beside each error." },
+        ToolSpec { name: "port.idioms", toolset: "port", origin: ToolOrigin.Unified, requires_deep: false, summary: "Search the book of Blood idioms and known fixes." },
+        ToolSpec { name: "port.learn", toolset: "port", origin: ToolOrigin.Unified, requires_deep: false, summary: "Add a known fix to the idiom book." },
         // Clean-room Web & Visual Comparison
         ToolSpec { name: "web.visual_snapshot", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Capture visible layout, typography, colors, and spacing metadata." },
         ToolSpec { name: "visual.compare", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Compare two local visual token fixtures across layout, colors, typography, and spacing." },

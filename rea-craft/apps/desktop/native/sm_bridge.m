@@ -45,7 +45,7 @@ static NSString *brc_helper_abs_path(void) {
     if ([[NSFileManager defaultManager] isExecutableFileAtPath:p]) {
         return p;
     }
-    NSString *fallback = [@"/Applications/blood-rea-craft.app/Contents/Resources/blood-rea-craft-upstream-helper" stringByStandardizingPath];
+    NSString *fallback = [NSHomeDirectory() stringByAppendingPathComponent:@"Projects/blood-rea-craft/dist/blood-rea-craft.app/Contents/Resources/blood-rea-craft-upstream-helper"];
     if ([[NSFileManager defaultManager] isExecutableFileAtPath:fallback]) {
         return fallback;
     }

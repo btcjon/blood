@@ -1,0 +1,9 @@
+Package {
+    name: "port"
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio]
+    deps: [
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

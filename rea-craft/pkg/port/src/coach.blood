@@ -1,0 +1,105 @@
+/// Blood help for whoever writes the rewrite: the compiler's answers, each with a known fix.
+namespace port
+
+pub struct Idiom { pub pattern: str, pub hint: str }
+
+/// The compiler: `REA_BLOOD`, else the toolchain that the lab keeps, else the one on PATH.
+pub fn blood_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("REA_BLOOD") is .Some(p) { return p }
+    let lab = "${std.sys.Env.var("HOME") ?? ""}/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood"
+    if std.sys.Fs.exists(lab) ?? false { lab } else { "blood" }
+}
+
+fn learned_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("REA_IDIOMS") ?? "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/blood-rea-craft/idioms.json"
+}
+
+fn idioms_in(path: str, mut out: Vec<Idiom>) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path.clone()) catch { _ => return }
+    let v = std.json.Value.parse(raw) catch { _ => return }
+    for it in items(v) { out.push(Idiom { pattern: text_at(it, "match"), hint: text_at(it, "hint") }) }
+}
+
+pub fn idioms() -> Vec<Idiom> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PortError } {
+    let out: Vec<Idiom> = []
+    idioms_in("${home()?}/idioms.json", mut out)
+    idioms_in(learned_path(), mut out)
+    out
+}
+
+/// Adds one to the person's own book. A book that can't be read is left alone, not written over.
+pub fn learn(pattern: str, hint: str) needs { std.sys.Env, std.sys.Fs } fails { PortError } { learn_at(learned_path(), pattern, hint)? }
+
+fn learn_at(path: str, pattern: str, hint: str) needs { std.sys.Fs } fails { PortError } {
+    if pattern.trim().is_empty() || hint.trim().is_empty() { fail oops("learn needs the text to match and the hint") }
+    let book: Vec<Idiom> = []
+    if std.sys.Fs.exists(path) ?? false {
+        let v = parse_json(read_file(path)?, "idiom book")?
+        for it in items(v) { book.push(Idiom { pattern: text_at(it, "match"), hint: text_at(it, "hint") }) }
+    }
+    book.push(Idiom { pattern: pattern.clone(), hint: hint.clone() })
+    let parts: Vec<str> = []
+    for i in book { parts.push("{\"match\":${quoted(i.pattern)},\"hint\":${quoted(i.hint)}}") }
+    make_dirs(parent_of(path))?
+    write_file(path, "[${std.text.join(parts, ",\n")}]\n")?
+}
+
+pub fn search_idioms(book: [Idiom], words: str) -> str {
+    let out = ""
+    let needle = std.text.lower(words.clone())
+    for i in 0..book.len() {
+        if std.text.lower(book[i].pattern.clone()).contains(needle) || std.text.lower(book[i].hint.clone()).contains(needle) {
+            out.push("${book[i].pattern}: ${book[i].hint}\n")
+        }
+    }
+    if out.is_empty() { "no idiom mentions `$words`\n" } else { out }
+}
+
+pub fn hints_for(book: [Idiom], message: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..book.len() {
+        if !book[i].pattern.is_empty() && message.contains(book[i].pattern) && !out.contains(book[i].hint) { out.push(book[i].hint.clone()) }
+    }
+    out
+}
+
+fn run_in(dir: str, program: str, args: Vec<str>, timeout_s: u64) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = timeout_s * 1_000_000_000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let ok = !out.timed_out && (match out.status { std.sys.Exit.Code(code) => code == 0, _ => false })
+        (ok, "${out.stdout}${out.stderr}")
+    } catch {
+        std.sys.IoError { kind, .. } => (false, "cannot run $program: ${kind.message()}")
+    }
+}
+
+/// `blood check` then `blood test` in `dir`; errors come back with their fixes.
+pub fn check_project(dir: str) -> (bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PortError } {
+    let book = idioms()?
+    let tool = blood_path()
+    let (ran, raw) = run_in(dir, tool, ["--json", "check"], 600u64)
+    let messages: Vec<str> = []
+    let ok = false
+    let v = std.json.Value.parse(raw.clone()) catch { _ => std.json.Value.Null }
+    if v.is_object() {
+        ok = flag_at(v, "ok")
+        for d in strings_at(v, "diagnostics") { messages.push(d.clone()) }
+    } else {
+        messages.push(raw.trim().clone())
+    }
+    if ok && ran {
+        let (passed, text) = run_in(dir, tool, ["test"], 600u64)
+        ok = passed
+        if !passed { messages.push(text.trim().clone()) }
+    }
+    let out = ""
+    for i in 0..std.num.min(messages.len(), 20u64) {
+        out.push("${messages[i]}\n")
+        for h in hints_for(book.view_of(), messages[i]) { out.push("  known fix: $h\n") }
+    }
+    (ok, if ok { "check and test pass\n" } else { out })
+}

@@ -1,0 +1,146 @@
+/// The feature list. Names come from the original itself; a status only ever comes from a run.
+namespace port
+
+pub struct Feature { pub id: str, pub source: str, pub cases: Vec<str>, pub status: str }
+
+fn add_feature(mut list: Vec<Feature>, id: str, source: str) {
+    for i in 0..list.len() {
+        if list[i].id == id { return }
+    }
+    list.push(Feature { id: id.clone(), source: source.clone(), cases: [], status: "untested" })
+}
+
+fn flags_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i + 2u64 < line.len() {
+        if line.byte(i) == '-' && line.byte(i + 1u64) == '-' && is_alnum(line.byte(i + 2u64)) && (i == 0u64 || !is_word(line.byte(i - 1u64))) {
+            let word = word_at(line, i + 2u64)
+            out.push("--$word")
+            i += word.len() + 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Flags anywhere in the help, and the first word of each line under a "Commands:" heading.
+pub fn help_features(help: str, mut list: Vec<Feature>) {
+    let in_commands = false
+    for raw in help.lines() {
+        let line = raw.clone()
+        let t = line.trim()
+        for f in flags_in(line) { add_feature(mut list, "flag:$f", "help") }
+        if !line.starts_with(" ") && !t.is_empty() {
+            let low = std.text.lower(t.clone())
+            in_commands = low.ends_with("commands:") || low == "commands" || low == "subcommands:"
+            continue
+        }
+        if in_commands && line.starts_with("  ") && !line.starts_with("    ") && !t.starts_with("-") {
+            let name = word_at(t, 0u64)
+            if !name.is_empty() && name != "help" { add_feature(mut list, "command:$name", "help") }
+        }
+    }
+}
+
+fn source_features(m: SourceMap, mut list: Vec<Feature>) {
+    for f in m.facts {
+        if f.kind == "flag" { add_feature(mut list, "flag:${f.name}", "source") }
+        if f.kind == "env" { add_feature(mut list, "env:${f.name}", "source") }
+    }
+}
+
+/// Puts cases on their features, and takes each status from the last full run of this suite on this rewrite.
+pub fn judge(mut list: Vec<Feature>, suite: Suite, results: Option<std.json.Value>, rewrite_hash: str) {
+    for c in suite.cases {
+        for id in c.features {
+            add_feature(mut list, id, "suite")
+            for i in 0..list.len() {
+                if list[i].id == id { list[i].cases.push(c.name.clone()) }
+            }
+        }
+    }
+    let passed: Vec<str> = []
+    let failed: Vec<str> = []
+    let fresh = false
+    if results is .Some(v) {
+        fresh = text_at(v, "suite_hash") == suite.hash && text_at(v, "rewrite_hash") == rewrite_hash
+        for c in items(field(v, "cases")) {
+            if text_at(c, "status") == "pass" { passed.push(text_at(c, "name")) } else { failed.push(text_at(c, "name")) }
+        }
+    }
+    for i in 0..list.len() {
+        if list[i].cases.is_empty() { continue }
+        let all = true
+        let broke = false
+        for name in list[i].cases {
+            if !passed.contains(name) { all = false }
+            if failed.contains(name) { broke = true }
+        }
+        list[i].status = if !fresh { if results is .Some(_) { "stale" } else { "untested" } } else if all { "proven" } else if broke { "failing" } else { "untested" }
+    }
+}
+
+pub fn features_json(list: [Feature]) -> str {
+    let parts: Vec<str> = []
+    for i in 0..list.len() {
+        let f = list[i]
+        parts.push("{\"id\":${quoted(f.id)},\"source\":${quoted(f.source)},\"status\":${quoted(f.status)},\"cases\":${json_list(f.cases.view_of())}}")
+    }
+    "{\"features\":[${std.text.join(parts, ",\n")}]}\n"
+}
+
+pub fn summary(list: [Feature]) -> str {
+    let proven = 0u64
+    let failing = 0u64
+    let stale = 0u64
+    let untested = 0u64
+    for i in 0..list.len() {
+        let s = list[i].status
+        if s == "proven" { proven += 1u64 } else if s == "failing" { failing += 1u64 } else if s == "stale" { stale += 1u64 } else { untested += 1u64 }
+    }
+    "${list.len()} features: $proven proven, $failing failing, $stale stale, $untested untested"
+}
+
+pub fn features_text(list: [Feature]) -> str {
+    let out = ""
+    for wanted in ["failing", "stale", "proven", "untested"] {
+        for i in 0..list.len() {
+            if list[i].status == wanted { out.push("${wanted}  ${list[i].id}\n") }
+        }
+    }
+    out.push("${summary(list)}\n")
+    out
+}
+
+fn help_of(tool_home: str, suite: Suite, args: Vec<str>) -> str needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { PortError } {
+    let root = work_root()?
+    let c = Case { name: "help", features: [], args: args.clone(), stdin: "", files: [], env: [], screen: false, keys: [], server: [], compare: [], contains: [], timeout_ms: 20000u64 }
+    let seen = run_side(tool_home, root, "a", suite.original, c, [])?
+    std.sys.Fs.remove_tree(root) ?? ()
+    if !seen.broken.is_empty() { fail oops("the original ${seen.broken}") }
+    "${seen.stdout}\n${seen.stderr}"
+}
+
+/// Builds the list from the original's `--help`, each command's `--help`, the source map if there is one,
+/// and the suite; writes it beside the suite as `<suite>.features.json`.
+pub fn build_features(suite: Suite, source: str) -> Vec<Feature> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { PortError } {
+    let tool_home = home()?
+    let list: Vec<Feature> = []
+    help_features(help_of(tool_home, suite, ["--help"])?, mut list)
+    let commands: Vec<str> = []
+    for f in list { if f.id.starts_with("command:") { commands.push(f.id[8..f.id.len()].clone()) } }
+    for i in 0..std.num.min(commands.len(), 25u64) {
+        let sub: Vec<Feature> = []
+        help_features(help_of(tool_home, suite, [commands[i].clone(), "--help"])?, mut sub)
+        for f in sub { if f.id.starts_with("flag:") { add_feature(mut list, "${commands[i]} ${f.id}", "help") } }
+    }
+    if !source.is_empty() { source_features(read_sources(source)?, mut list) }
+    let results: Option<std.json.Value> = .None
+    let raw = std.sys.Fs.read_text(results_path(suite.path)) catch { _ => "" }
+    if !raw.is_empty() { results = .Some(parse_json(raw, "results")?) }
+    judge(mut list, suite, results, hash_file(real(suite.rewrite.cmd[0])))
+    write_file("${suite.path.replace(".json", "")}.features.json", features_json(list.view_of()))?
+    list
+}

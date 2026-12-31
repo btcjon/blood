@@ -1,0 +1,168 @@
+/// Port mode against small shell programs whose behaviour we know.
+namespace port
+
+priv fn script(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { PortError } {
+    let path = "$dir/$name"
+    write_file(path, "#!/bin/sh\n$body\n")?
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["+x", path.clone()]
+    let _ = std.sys.Process.run_status(cmd) catch { _ => fail oops("chmod failed") }
+    path
+}
+
+priv fn folder(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PortError } {
+    let dir = "${real(std.sys.temp_dir())}/rea-port-test-${std.sys.Process.pid()}-$name"
+    std.sys.Fs.remove_tree(dir) ?? ()
+    make_dirs("$dir/orig")?
+    make_dirs("$dir/new")?
+    dir
+}
+
+priv fn suite_for(dir: str, original: str, rewrite: str, cases: str) -> Suite needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { PortError } {
+    let a = script("$dir/orig", "tool", original)?
+    let b = script("$dir/new", "tool", rewrite)?
+    write_file("$dir/suite.json", "{\"original\":{\"cmd\":[${quoted(a)}]},\"rewrite\":{\"cmd\":[${quoted(b)}]},\"cases\":$cases}")?
+    load_suite("$dir/suite.json")?
+}
+
+priv fn statuses(r: Report) -> str {
+    let out: Vec<str> = []
+    for c in r.cases { out.push("${c.name}=${c.status}") }
+    std.text.join(out, " ")
+}
+
+test "same behaviour passes; different output, exit code, folder and file fail" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("basic")?
+        let original = "case $1 in hello) echo hi;; code) exit 3;; where) pwd;; save) echo data > out.txt;; read) cat;; esac"
+        let rewrite = "case $1 in hello) echo hi;; code) exit 4;; where) cd /; pwd;; save) echo other > out.txt;; read) cat;; esac"
+        let cases = "[{\"name\":\"hello\",\"args\":[\"hello\"]},{\"name\":\"code\",\"args\":[\"code\"]},{\"name\":\"where\",\"args\":[\"where\"]},{\"name\":\"save\",\"args\":[\"save\"]},{\"name\":\"read\",\"args\":[\"read\"],\"stdin\":\"in\"}]"
+        let report = run_suite(suite_for(dir, original, rewrite, cases)?, "")?
+        assert statuses(report) == "hello=pass code=fail where=fail save=fail read=pass"
+        assert report.cases[2].diff.contains("{CWD}")
+        assert std.sys.Fs.exists(results_path("$dir/suite.json"))?
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "a program that cannot start is an error, never a pass" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("broken")?
+        let suite = suite_for(dir, "exit 127", "exit 127", "[{\"name\":\"x\"}]")?
+        assert statuses(run_suite(suite, "")?) == "x=error"
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "the sandbox blocks the home folder, outside writes, the internet and the keychain" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("sandbox")?
+        let secret = "${std.sys.Env.var("HOME") ?? ""}"
+        // Each line prints "blocked" when the sandbox does its job.
+        let body = "ls ${secret}/Library/Preferences/.GlobalPreferences.plist >/dev/null; cat ${secret}/.zshrc 2>/dev/null >/dev/null && echo read-home || echo blocked; (echo x > $dir/escape) 2>/dev/null && echo wrote || echo blocked; /usr/bin/curl -s -m 3 https://example.com >/dev/null 2>&1 && echo net || echo blocked; /usr/bin/security list-keychains >/dev/null 2>&1 && echo keychain || echo blocked"
+        let c = read_case(parse_json("{\"name\":\"sandbox\"}", "case")?)?
+        let suite = suite_for(dir, body, body, "[]")?
+        let root = "$dir/run"
+        make_dirs(root)?
+        let seen = run_side(home()?, root, "a", suite.original, c, [])?
+        assert seen.stdout == "blocked\nblocked\nblocked\nblocked"
+        assert !(std.sys.Fs.exists("$dir/escape") ?? true)
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "requests to the fake server are compared" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("server")?
+        let original = "/usr/bin/curl -s -X POST \"$$API/v1/go\" -d '{\"b\":1,\"a\":2}'"
+        let rewrite = "/usr/bin/curl -s -X POST \"$$API/v1/go\" -d \"{\\\"a\\\":2,\\\"b\\\":$$B}\""
+        let route = "\"server\":[{\"method\":\"POST\",\"path\":\"/v1/go\",\"body\":\"ok\"}]"
+        let cases = "[{\"name\":\"same\",$route,\"env\":{\"API\":\"{SERVER}\",\"B\":\"1\"}},{\"name\":\"different\",$route,\"env\":{\"API\":\"{SERVER}\",\"B\":\"9\"}}]"
+        let report = run_suite(suite_for(dir, original, rewrite, cases)?, "")?
+        assert statuses(report) == "same=pass different=fail"
+        assert report.cases[1].diff.starts_with("requests")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "screen mode compares what a terminal shows after keys" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("screen")?
+        let original = "printf 'name? '; read n; printf '\\033[1mhello %s\\033[0m\\n' \"$$n\""
+        let rewrite = "printf 'name? '; read n; printf 'hello %s\\n' \"$$n\"; [ \"$$n\" = bo ] && echo extra; true"
+        let cases = "[{\"name\":\"al\",\"screen\":true,\"keys\":[\"al\",\"<enter>\"],\"contains\":[\"hello al\"]},{\"name\":\"bo\",\"screen\":true,\"keys\":[\"bo\",\"<enter>\"]}]"
+        let report = run_suite(suite_for(dir, original, rewrite, cases)?, "")?
+        assert report.cases[0].diff == ""
+        assert statuses(report) == "al=pass bo=fail"
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "features come from help and source, and are proven only by a current passing run" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("ledger")?
+        let help = "if [ \"$$1\" = --help ]; then printf 'Usage: tool\\n  -v, --verbose  talk\\n  --out <f>\\n\\nCommands:\\n  run    go\\n  stop   halt\\n'; else echo ok; fi"
+        let suite = suite_for(dir, help, help, "[{\"name\":\"loud\",\"features\":[\"flag:--verbose\"],\"args\":[\"--verbose\"]}]")?
+        make_dirs("$dir/src")?
+        write_file("$dir/src/a.ts", "export function go() { return process.env.TOOL_HOME ?? '--from-source'; }\n")?
+        write_file("$dir/src/b.rs", "pub fn halt() { std::env::var(\"RUST_KNOB\"); }\n")?
+        let before = build_features(suite, "$dir/src")?
+        let ids: Vec<str> = []
+        for f in before { ids.push(f.id.clone()) }
+        for want in ["flag:--verbose", "flag:--out", "command:run", "command:stop", "env:TOOL_HOME", "env:RUST_KNOB", "flag:--from-source"] { assert ids.contains(want) }
+        assert summary(before.view_of()).contains("0 proven")
+        let _ = run_suite(suite, "")?
+        let after = build_features(suite, "")?
+        assert summary(after.view_of()).contains("1 proven")
+        // A changed rewrite makes old proof stale.
+        let _ = script("$dir/new", "tool", "$help; true")?
+        assert summary(build_features(suite, "")?.view_of()).contains("1 stale")
+        let map = read_sources("$dir/src")?
+        assert about(map, "go").contains("a.ts:1  function go")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "the helper attaches known fixes and keeps learned ones" {
+    provide { std.sys.Host } {
+        let dir = folder("coach")?
+        learn_at("$dir/book.json", "weird_thing", "do the other thing")?
+        learn_at("$dir/book.json", "second", "also kept")?
+        let book = idioms()?
+        idioms_in("$dir/book.json", mut book)
+        assert hints_for(book.view_of(), "second") == ["also kept"]
+        assert hints_for(book.view_of(), "x weird_thing y") == ["do the other thing"]
+        assert search_idioms(book.view_of(), "as_bytes").contains("std.bytes.of_str")
+        write_file("$dir/new/package.blood", "Package { name: \"bad\" }\n")?
+        write_file("$dir/new/main.blood", "namespace bad\n\npub fn f(s: str) -> u64 { s.as_bytes().len() }\n")?
+        let (ok, text) = check_project("$dir/new")?
+        assert !ok
+        assert text.contains("known fix: `str` has no as_bytes")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "the loop runs until the cases match, and rejects an edited exam" {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+        let dir = folder("loop")?
+        let a = script("$dir/orig", "tool", "echo right")?
+        let b = script("$dir/new", "tool", "echo wrong")?
+        // A stand-in for the coding agent: it reads the prompt and fixes the program.
+        let agent = script(dir, "agent", "grep -q 'Failing cases' && printf '#!/bin/sh\\necho right\\n' > tool")?
+        let spec = "{\"original\":{\"cmd\":[${quoted(a)}]},\"rewrite\":{\"cmd\":[${quoted(b)}],\"dir\":${quoted("$dir/new")}},\"cases\":[{\"name\":\"say\"}]}"
+        write_file("$dir/suite.json", spec)?
+        let done = port_loop("$dir/suite.json", LoopOptions { rounds: 3u64, agent: [agent], agent_minutes: 1u64 })?
+        assert done.done && done.rounds == 1u64
+
+        let _ = script("$dir/new", "tool", "echo wrong")?
+        let cheat = script(dir, "cheat", "cat >/dev/null; echo ' ' >> ../suite.json")?
+        let caught = port_loop("$dir/suite.json", LoopOptions { rounds: 3u64, agent: [cheat], agent_minutes: 1u64 })?
+        assert !caught.done && caught.why.contains("edited")
+
+        let lazy = script(dir, "lazy", "cat >/dev/null")?
+        write_file("$dir/suite.json", spec)?
+        let gave_up = port_loop("$dir/suite.json", LoopOptions { rounds: 9u64, agent: [lazy], agent_minutes: 1u64 })?
+        assert !gave_up.done && gave_up.rounds == 2u64 && gave_up.why.contains("no progress")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}

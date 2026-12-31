@@ -105,3 +105,19 @@ Legend: **Done** = implemented & tested on real/synthetic inputs · **Partial** 
 - Fixed: MCP server exited after its first read, answered every request with id 1, only parsed JSON without spaces and advertised no arguments; streamed/macOS ZIPs listed wrong sizes and lost entries; universal binaries were unsupported (and read as Java classes); binary plists were unreadable; CLI errors exited 0 or printed a raw failure; MCP started fresh over an unreadable state file.
 - Added 2026-12-30: net.capture_summary (classic pcap counts), firmware.regions (signatures and block variety), games.asset_catalog (by extension), web.visual_snapshot (local HTML screenshot), and JPEG in media/compare tools. Desktop app driven in the background: evidence, unknowns, export, index, capture, compare and mode gating work. The four new tools have no desktop buttons.
 - Verified: blood test 18/18, macos-helper 10/10, live MCP session over all 33 tools, ZIP and /bin/ls checked against unzip and lipo. The desktop window was not driven.
+
+## Port mode (2026-12-31)
+
+An approved exception to read-only inspection: it runs the programs you name, to prove a rewrite behaves like the original. Design: `PORT_PLAN.md`.
+
+```
+scripts/setup_port.sh                       # once: the pinned TypeScript parser
+blood-rea-craft port help
+blood-rea-craft port run suites/blood-cc.json
+```
+
+- Both programs run sandboxed (macOS `sandbox-exec`): no internet, no keychain, no reading your home folder beyond what the suite lists, writes only in a throwaway folder.
+- The agent in `port loop` is **not** sandboxed by this program; it runs with its own permission settings.
+- TypeScript and JavaScript are parsed; other languages are read line by line, and the output says so.
+- A feature is "proven" only by a full passing run of the current suite against the current rewrite.
+- Over MCP, the tools that run programs need the server started with `--deep`.

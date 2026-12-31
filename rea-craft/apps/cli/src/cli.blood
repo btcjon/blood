@@ -126,6 +126,7 @@ priv fn print_usage(mode: core.AnalysisMode) needs { std.sys.Stdio } fails { std
     std.sys.Stdio.write_out("  import <in.json> [--state PATH]\n")?
     std.sys.Stdio.write_out("  report <out.md> [--state PATH]\n")?
     std.sys.Stdio.write_out("  inspect <file> [--deep]\n")?
+    std.sys.Stdio.write_out("  port ...   prove a rewrite behaves like the original (port help)\n")?
     std.sys.Stdio.write_out("  inspect-media <file>\n")?
     std.sys.Stdio.write_out("  inspect-sections <file> --deep\n")?
     std.sys.Stdio.write_out("  list-archive <file> --deep\n")?
@@ -152,7 +153,7 @@ priv fn print_usage(mode: core.AnalysisMode) needs { std.sys.Stdio } fails { std
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
         let args = std.os.args()
         let mode = if has_flag(args, "--deep") { core.AnalysisMode.Deep } else { core.AnalysisMode.CleanRoom }
         let state_path = resolve_state_path(args)
@@ -769,6 +770,8 @@ pub fn main() fails { std.sys.IoError } {
                     die("ERROR: I/O error reading ${args[1]}\n")
                 }
             }
+        } else if cmd == "port" {
+            run_port(args.view_of())?
         } else if cmd == "setup" {
             let client = if args.len() > 1 { args[1] } else { "" }
             std.sys.Stdio.write_out("${mcp.render_agent_setup(client)}\n")?

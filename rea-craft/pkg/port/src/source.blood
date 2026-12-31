@@ -1,0 +1,154 @@
+/// What a source tree declares: functions and types, imports, environment variables, flags and addresses.
+/// TypeScript and JavaScript are parsed; other languages are read line by line, and say so.
+namespace port
+
+pub struct Fact { pub kind: str, pub name: str, pub file: str, pub line: u64 }
+
+pub struct SourceMap { pub root: str, pub files: u64, pub parsed: u64, pub lexical: u64, pub facts: Vec<Fact>, pub notes: Vec<str> }
+
+fn skipped_dir(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "node_modules" || part == "target" || part == "dist" || part == "build" || part == "vendor" || part == "__pycache__" || (part.len() > 1u64 && part.starts_with(".")) { return true }
+    }
+    false
+}
+
+fn ends_any(path: str, ends: [str]) -> bool {
+    for i in 0..ends.len() { if path.ends_with(ends[i]) { return true } }
+    false
+}
+
+fn is_typed(path: str) -> bool { ends_any(path, [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]) && !path.ends_with(".d.ts") && !path.ends_with(".min.js") }
+
+fn is_lexical(path: str) -> bool { ends_any(path, [".rs", ".py", ".go", ".blood", ".swift", ".java", ".kt", ".rb"]) }
+
+fn source_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { PortError } {
+    let out: Vec<str> = []
+    let entries = std.fs_ops.walk_dir(root.clone()) catch { _ => fail oops("cannot list $root") }
+    for e in entries {
+        if e.is_dir || out.len() >= 4000u64 { continue }
+        let rel = e.path[(root.len() + 1u64)..e.path.len()].clone()
+        if !skipped_dir(rel) && (is_typed(rel) || is_lexical(rel)) { out.push(rel) }
+    }
+    out
+}
+
+fn is_word(b: u8) -> bool { b == '_' || b == '-' || is_alnum(b) }
+
+/// The name that starts at `from`.
+fn word_at(line: str, from: u64) -> str {
+    let end = from
+    while end < line.len() && is_word(line.byte(end)) { end += 1u64 }
+    line[from..end].clone()
+}
+
+fn after(line: str, marker: str) -> Option<str> {
+    let at = line.find(marker.clone()) catch { _ => return .None }
+    let word = word_at(line, at + marker.len())
+    if word.is_empty() { .None } else { .Some(word) }
+}
+
+fn starts_declaration(line: str, marker: str) -> Option<str> {
+    let t = line.trim()
+    for lead in ["", "pub ", "pub(crate) ", "async ", "pub async ", "priv ", "export "] {
+        let start = "$lead$marker"
+        if t.starts_with(start) {
+            let word = word_at(t, start.len())
+            if !word.is_empty() { return .Some(word) }
+        }
+    }
+    .None
+}
+
+fn lexical_facts(file: str, text: str, mut facts: Vec<Fact>) {
+    let number = 0u64
+    for raw in text.lines() {
+        number += 1u64
+        let line = raw.clone()
+        for marker in ["fn ", "def ", "func "] {
+            if starts_declaration(line, marker) is .Some(n) { facts.push(Fact { kind: "function", name: n, file: file.clone(), line: number }) }
+        }
+        for marker in ["struct ", "enum ", "class ", "trait ", "type "] {
+            if starts_declaration(line, marker) is .Some(n) { facts.push(Fact { kind: "type", name: n, file: file.clone(), line: number }) }
+        }
+        for marker in ["env::var(\"", "env::var_os(\"", "os.environ[\"", "os.environ.get(\"", "os.getenv(\"", "os.Getenv(\"", "std.sys.Env.var(\"", "getenv(\""] {
+            if after(line, marker) is .Some(n) {
+                facts.push(Fact { kind: "env", name: n, file: file.clone(), line: number })
+                break
+            }
+        }
+        if after(line, "\"--") is .Some(n) { facts.push(Fact { kind: "flag", name: "--$n", file: file.clone(), line: number }) }
+    }
+}
+
+priv fn typed_facts(tool_home: str, root: str, files: [str], mut map: SourceMap) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { PortError } {
+    let list = "${real(std.sys.temp_dir())}/rea-port-list-${std.sys.Process.pid()}"
+    let names: Vec<str> = []
+    for i in 0..files.len() { names.push(files[i].clone()) }
+    write_file(list, std.text.join(names, "\n"))?
+    let cmd = std.sys.command("node")
+    cmd.args = ["$tool_home/parse.mjs", root.clone(), list.clone()]
+    cmd.timeout_ns = 120000000000u64
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail oops("the parser failed: ${output.stderr.trim()}")
+        std.sys.IoError { .. } => fail oops("node is needed to read TypeScript and JavaScript")
+    }
+    std.sys.Fs.remove(list) ?? ()
+    let v = parse_json(done.stdout, "parser output")?
+    for f in items(field(v, "facts")) {
+        map.facts.push(Fact { kind: text_at(f, "kind"), name: text_at(f, "name"), file: text_at(f, "file"), line: num_at(f, "line", 0u64) })
+    }
+    map.parsed = files.len()
+}
+
+pub fn read_sources(root: str) -> SourceMap needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { PortError } {
+    let full = real(root)
+    let map = SourceMap { root: full.clone(), files: 0u64, parsed: 0u64, lexical: 0u64, facts: [], notes: [] }
+    let typed: Vec<str> = []
+    for rel in source_files(full)? {
+        map.files += 1u64
+        if is_typed(rel) {
+            typed.push(rel.clone())
+        } else {
+            let text = std.sys.Fs.read_text("$full/$rel") catch { _ => continue }
+            lexical_facts(rel, text, mut map.facts)
+            map.lexical += 1u64
+        }
+    }
+    if !typed.is_empty() { typed_facts(home()?, full, typed.view_of(), mut map)? }
+    if map.lexical > 0u64 { map.notes.push("${map.lexical} files were read line by line, not parsed; expect misses") }
+    if map.files >= 4000u64 { map.notes.push("stopped at 4000 files") }
+    map
+}
+
+pub fn map_json(m: SourceMap) -> str {
+    let parts: Vec<str> = []
+    for f in m.facts { parts.push("{\"kind\":${quoted(f.kind)},\"name\":${quoted(f.name)},\"file\":${quoted(f.file)},\"line\":${f.line}}") }
+    "{\"root\":${quoted(m.root)},\"files\":${m.files},\"parsed\":${m.parsed},\"lexical\":${m.lexical},\"notes\":${json_list(m.notes.view_of())},\"facts\":[${std.text.join(parts, ",\n")}]}\n"
+}
+
+/// The places that matter for one feature or name: declarations first, then lines that say it.
+pub fn about(m: SourceMap, word: str) -> str needs { std.sys.Fs } {
+    let needle = std.text.lower(word.clone())
+    let out: Vec<str> = []
+    for f in m.facts {
+        if out.len() >= 30u64 { break }
+        if std.text.lower(f.name.clone()).contains(needle) { out.push("${f.file}:${f.line}  ${f.kind} ${f.name}") }
+    }
+    let seen: Vec<str> = []
+    let said = 0u64
+    for f in m.facts {
+        if seen.contains(f.file) || said >= 40u64 { continue }
+        seen.push(f.file.clone())
+        let text = std.sys.Fs.read_text("${m.root}/${f.file}") catch { _ => continue }
+        let number = 0u64
+        for line in text.lines() {
+            number += 1u64
+            if said < 40u64 && std.text.lower(line.clone()).contains(needle) {
+                out.push("${f.file}:$number  ${clip(line.trim().clone())}")
+                said += 1u64
+            }
+        }
+    }
+    if out.is_empty() { "nothing in the source map says `$word`\n" } else { "${std.text.join(out, "\n")}\n" }
+}

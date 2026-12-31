@@ -1,0 +1,87 @@
+/// A suite: how to start the original and the rewrite, and the cases that compare them.
+namespace port
+
+pub struct Side { pub cmd: Vec<str>, pub read: Vec<str>, pub env: Vec<(str, str)>, pub build: str, pub dir: str }
+
+pub struct Route { pub method: str, pub path: str, pub status: u64, pub body: str, pub content_type: str }
+
+pub struct Case {
+    pub name: str
+    pub features: Vec<str>
+    pub args: Vec<str>
+    pub stdin: str
+    pub files: Vec<(str, str)>
+    pub env: Vec<(str, str)>
+    pub screen: bool
+    pub keys: Vec<str>
+    pub server: Vec<Route>
+    pub compare: Vec<str>
+    pub contains: Vec<str>
+    pub timeout_ms: u64
+}
+
+pub struct Suite { pub path: str, pub hash: str, pub original: Side, pub rewrite: Side, pub replace: Vec<(str, str)>, pub cases: Vec<Case> }
+
+/// `~` and paths that start with `./` are taken from the home folder and the suite's folder.
+fn expand(path: str, base: str) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") { return "${std.sys.Env.var("HOME") ?? ""}/${path[2..path.len()]}" }
+    if path.starts_with("./") { return "$base/${path[2..path.len()]}" }
+    path.clone()
+}
+
+fn read_side(v: std.json.Value, base: str, name: str) -> Side needs { std.sys.Env } fails { PortError } {
+    let cmd: Vec<str> = []
+    for c in strings_at(v, "cmd") { cmd.push(expand(c, base)) }
+    if cmd.is_empty() { fail oops("suite: $name.cmd is empty") }
+    let reads: Vec<str> = []
+    for r in strings_at(v, "read") { reads.push(expand(r, base)) }
+    Side { cmd, read: reads, env: pairs_at(v, "env"), build: text_at(v, "build"), dir: expand(text_at(v, "dir"), base) }
+}
+
+fn read_case(v: std.json.Value) -> Case fails { PortError } {
+    let name = text_at(v, "name")
+    if name.is_empty() { fail oops("suite: a case has no name") }
+    let routes: Vec<Route> = []
+    for r in items(field(v, "server")) {
+        let kind = text_at(r, "content_type")
+        routes.push(Route {
+            method: if text_at(r, "method").is_empty() { "GET" } else { text_at(r, "method") },
+            path: text_at(r, "path"), status: num_at(r, "status", 200u64), body: text_at(r, "body"),
+            content_type: if kind.is_empty() { "application/json" } else { kind },
+        })
+    }
+    let compare = strings_at(v, "compare")
+    if compare.is_empty() {
+        compare.push("exit")
+        compare.push("files")
+        if flag_at(v, "screen") { compare.push("screen") } else { compare.push("stdout") }
+        if !routes.is_empty() { compare.push("requests") }
+    }
+    let files = pairs_at(v, "files")
+    for f in files {
+        if f.0.starts_with("/") || f.0.contains("..") { fail oops("suite: case $name has a file path outside its folder") }
+    }
+    Case {
+        name, features: strings_at(v, "features"), args: strings_at(v, "args"), stdin: text_at(v, "stdin"), files,
+        env: pairs_at(v, "env"), screen: flag_at(v, "screen"), keys: strings_at(v, "keys"), server: routes, compare,
+        contains: strings_at(v, "contains"), timeout_ms: num_at(v, "timeout_ms", 20000u64),
+    }
+}
+
+pub fn load_suite(path: str) -> Suite needs { std.sys.Fs, std.sys.Env } fails { PortError } {
+    let raw = read_file(path)?
+    let v = parse_json(raw, "suite")?
+    let full = real(path)
+    let base = parent_of(full)
+    let replace: Vec<(str, str)> = []
+    for p in items(field(v, "replace")) {
+        let two = items(p)
+        if two.len() == 2 { replace.push((two[0].as_str() ?? "", two[1].as_str() ?? "")) }
+    }
+    let cases: Vec<Case> = []
+    for c in items(field(v, "cases")) { cases.push(read_case(c)?) }
+    Suite {
+        path: full, hash: hash_text(raw), original: read_side(field(v, "original"), base, "original")?,
+        rewrite: read_side(field(v, "rewrite"), base, "rewrite")?, replace, cases,
+    }
+}

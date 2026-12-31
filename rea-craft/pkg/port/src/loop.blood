@@ -1,0 +1,107 @@
+/// The porting loop: build, compare, hand what differs to a coding agent, and again.
+namespace port
+
+pub struct LoopOptions { pub rounds: u64, pub agent: Vec<str>, pub agent_minutes: u64 }
+
+pub struct LoopResult { pub done: bool, pub rounds: u64, pub passed: u64, pub total: u64, pub why: str }
+
+pub fn default_agent() -> Vec<str> { ["claude", "-p", "--permission-mode", "acceptEdits"] }
+
+fn prompt_for(suite: Suite, report: Report, build_log: str, book: [Idiom], guide: str) -> str needs { std.sys.Fs } {
+    let out = "You are porting a program to the Blood language. The rewrite is in the current folder: ${suite.rewrite.dir}\n"
+    out.push("Make the failing cases below behave exactly like the original. Change only the rewrite's code and tests.\n")
+    out.push("Do not edit the suite file, do not special-case the test inputs, and do not fake output.\n")
+    out.push("You can't run commands, and don't need to: after you stop, the loop builds and compares, and you get the errors.\n")
+    out.push("The Blood guide is at the end of this message. Don't ask for permission or for more input; write the code.\n\n")
+    if !build_log.is_empty() {
+        out.push("## The build fails\n\n```\n${tail(build_log, 4000u64)}\n```\n")
+        for h in hints_for(book, build_log) { out.push("Known fix: $h\n") }
+    } else {
+        out.push("## Failing cases (${report.cases.len() - report.passed()} of ${report.cases.len()})\n\n")
+        let shown = 0u64
+        for c in report.cases {
+            if c.status == "pass" || shown >= 12u64 { continue }
+            shown += 1u64
+            out.push("### ${c.name}\n")
+            for def in suite.cases {
+                if def.name == c.name { out.push("args: ${json_list(def.args.view_of())}  stdin: ${quoted(clip(def.stdin))}\n") }
+            }
+            out.push("${c.diff}\n")
+            for h in hints_for(book, c.diff) { out.push("Known fix: $h\n") }
+            out.push("\n")
+        }
+    }
+    out.push("\n## Blood guide\n\n$guide\n")
+    out
+}
+
+/// The compiler's own guide: the agent may not be allowed to run it.
+fn guide_text() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tool = blood_path()
+    let out = ""
+    for topic in ["traps", "std", "language"] {
+        let (ok, text) = run_in("/", tool, ["guide", topic.clone()], 60u64)
+        if ok { out.push("${clip_to(text, 30000u64)}\n") }
+    }
+    out
+}
+
+fn clip_to(s: str, n: u64) -> str {
+    if s.len() <= n { s.clone() } else { s[0..s.floor_char_boundary(n)].clone() }
+}
+
+fn tail(s: str, n: u64) -> str {
+    if s.len() <= n { s.clone() } else { s[s.floor_char_boundary(s.len() - n)..s.len()].clone() }
+}
+
+fn build_rewrite(suite: Suite) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if suite.rewrite.build.is_empty() { return "" }
+    let tool = blood_path()
+    // `$BLOOD` in the build line stands for the compiler.
+    let (ok, log) = run_in(suite.rewrite.dir, "/bin/sh", ["-c", suite.rewrite.build.replace("$$BLOOD", tool)], 1800u64)
+    if ok { "" } else if log.is_empty() { "the build command failed without output" } else { log }
+}
+
+// What the agent said is kept beside the prompt, so a round that changed nothing can be explained.
+fn ask_agent(suite: Suite, prompt_path: str, options: LoopOptions) -> str needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = ["-c", "exec \"$$@\" < \"$$0\"", prompt_path.clone()]
+    for a in options.agent { args.push(a.clone()) }
+    let (ok, log) = run_in(suite.rewrite.dir, "/bin/sh", args, options.agent_minutes * 60u64)
+    std.sys.write_text("${prompt_path.replace(".md", "")}.log", log.clone()) ?? ()
+    if ok { "" } else { tail(log, 600u64) }
+}
+
+pub fn port_loop(suite_path: str, options: LoopOptions) -> LoopResult needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { PortError } {
+    let suite = load_suite(suite_path)?
+    if suite.rewrite.dir.is_empty() { fail oops("the loop needs rewrite.dir in the suite") }
+    if suite.path.starts_with("${real(suite.rewrite.dir)}/") { fail oops("keep the suite outside rewrite.dir, so the agent can't edit its own exam") }
+    if suite.cases.is_empty() { fail oops("the suite has no cases") }
+    let book = idioms()?
+    let guide = guide_text()
+    let best = 0u64
+    let stuck = 0u64
+    let round = 0u64
+    let total = suite.cases.len()
+    loop {
+        let build_log = build_rewrite(suite)
+        let report = Report { suite_hash: suite.hash.clone(), rewrite_hash: "", cases: [] }
+        if build_log.is_empty() { report = run_suite(suite, "")? }
+        let passed = report.passed()
+        std.sys.Stdio.eprintln("round $round: ${if build_log.is_empty() { "$passed of $total cases match" } else { "build failed" }}")
+        if build_log.is_empty() && passed == total { break LoopResult { done: true, rounds: round, passed, total, why: "every case matches" } }
+        if passed > best {
+            best = passed
+            stuck = 0u64
+        } else if round > 0u64 {
+            stuck += 1u64
+        }
+        if stuck >= 2u64 { break LoopResult { done: false, rounds: round, passed, total, why: "no progress for two rounds" } }
+        if round >= options.rounds { break LoopResult { done: false, rounds: round, passed, total, why: "round limit reached" } }
+        let prompt_path = "${suite.path.replace(".json", "")}.round-${round + 1u64}.md"
+        write_file(prompt_path, prompt_for(suite, report, build_log, book.view_of(), guide))?
+        let failed = ask_agent(suite, prompt_path, options)
+        round += 1u64
+        if load_suite(suite_path)?.hash != suite.hash { break LoopResult { done: false, rounds: round, passed, total, why: "the suite was edited during the run; its results can't be trusted" } }
+        if !failed.is_empty() { break LoopResult { done: false, rounds: round, passed, total, why: "the agent command failed: $failed" } }
+    }
+}

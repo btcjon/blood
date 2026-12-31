@@ -133,6 +133,42 @@ pub fn run_extra_tool(name: str, path: str, out: str) -> Result<str, str> needs 
     .Ok("format=${r.format_name} detail=${r.detail} size=${r.size_bytes} limitation=${r.limitation}")
 }
 
+// Port mode lives in the command line program, which is the one serving MCP: run it for the answer.
+priv fn run_port_tool(name: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Process } {
+    let verb = name[5..name.len()].clone()
+    let words: Vec<str> = ["port", verb.clone()]
+    if verb == "run" || verb == "features" {
+        words.push(arg_str(args, "suite"))
+    } else if verb == "learn" {
+        words.push(arg_str(args, "match"))
+        words.push(arg_str(args, "hint"))
+    } else if verb == "idioms" {
+        words.push(arg_str(args, "words"))
+    } else {
+        words.push(arg_str(args, "path"))
+    }
+    if verb == "about" { words.push(arg_str(args, "word")) }
+    for i in 2..words.len() {
+        if words[i].starts_with("--") || (words[i].is_empty() && verb != "idioms") { return .Err("$name is missing an argument") }
+    }
+    let extra = if verb == "run" { "only" } else if verb == "features" { "source" } else { "" }
+    if !extra.is_empty() && !arg_str(args, extra).is_empty() {
+        words.push("--$extra")
+        words.push(arg_str(args, extra))
+    }
+    let me = std.sys.Process.self_path() catch { _ => return .Err("cannot find this program") }
+    let cmd = std.sys.command(me)
+    cmd.args = words
+    cmd.timeout_ns = 1800000000000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let text = "${out.stdout}${out.stderr}"
+        .Ok(if text.len() > 200000u64 { "${text[0..text.floor_char_boundary(200000u64)]}\n(cut)" } else { text })
+    } catch {
+        std.sys.IoError { .. } => .Err("$name could not run")
+    }
+}
+
 priv fn is_extra_tool(name: str) -> bool {
     name == "net.capture_summary" || name == "firmware.regions" || name == "games.asset_catalog" || name == "web.visual_snapshot"
 }
@@ -155,6 +191,13 @@ priv fn takes_path(name: str) -> bool {
 }
 
 pub fn input_schema(name: str) -> str {
+    if name == "port.run" { return schema("${prop("suite", "Suite JSON file")},${prop("only", "Run cases whose name holds this")}", "\"suite\"") }
+    if name == "port.features" { return schema("${prop("suite", "Suite JSON file")},${prop("source", "Original's source folder")}", "\"suite\"") }
+    if name == "port.map" { return schema(prop("path", "Source folder"), "\"path\"") }
+    if name == "port.about" { return schema("${prop("path", "Source folder")},${prop("word", "Feature or name")}", "\"path\",\"word\"") }
+    if name == "port.check" { return schema(prop("path", "Blood project folder"), "\"path\"") }
+    if name == "port.idioms" { return schema(prop("words", "Words to search"), "") }
+    if name == "port.learn" { return schema("${prop("match", "Error text to match")},${prop("hint", "The fix")}", "\"match\",\"hint\"") }
     if name == "web.visual_snapshot" {
         return schema("${prop("path", "Local HTML file")},${prop("out", "PNG to write")}", "\"path\",\"out\"")
     }
@@ -302,6 +345,12 @@ priv fn handle_request(
         }
         if takes_path(spec.name) && arg_str(args, "path").is_empty() {
             return mcp_error(-32602, "${spec.name} requires arguments.path")
+        }
+        if spec.name.starts_with("port.") {
+            return match run_port_tool(spec.name, args) {
+                .Ok(text) => mcp_text(text),
+                .Err(why) => mcp_error(-32002, why),
+            }
         }
         if is_extra_tool(spec.name) {
             return match run_extra_tool(spec.name, arg_str(args, "path"), arg_str(args, "out")) {

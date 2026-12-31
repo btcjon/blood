@@ -3,3 +3,8 @@ __pycache__/
 .DS_Store
 dist/
 .blood-rea-craft.json
+node_modules/
+suites/*.results.json
+suites/*.features.json
+suites/*.round-*
+handoff/
