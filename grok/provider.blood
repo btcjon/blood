@@ -35,15 +35,41 @@ pub fn load_grok_login(home: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn grok_token(doc: std.json.Value) -> str {
-    // Entries are keyed "<issuer>::<client>"; only xAI's own issuer counts.
-    if doc is .Object { keys, values } {
-        let i = 0u64
-        while i < keys.len() {
-            if keys[i].starts_with("https://auth.x.ai::") {
-                return json_str_field(values[i], "key")
+    // xAI's own record wins; any other token record is a last resort.
+    let xai = find_grok_token(doc, true)
+    if !xai.is_empty() { return xai }
+    find_grok_token(doc, false)
+}
+
+// Depth-first search for a saved token: an old "<issuer>::<client>" entry with "key",
+// or an OAuth record with "access_token" (grok 2.0's shape, top level or nested).
+fn find_grok_token(v: std.json.Value, xai_only: bool) -> str {
+    match v {
+        .Object { keys, values } => {
+            let iss = json_str_field(v, "issuer")
+            let xai_issuer = iss.starts_with("https://auth.x.ai")
+            let direct = json_str_field(v, "access_token")
+            if !direct.is_empty() && (!xai_only || xai_issuer) { return direct }
+            let i = 0u64
+            while i < keys.len() {
+                if keys[i].starts_with("https://auth.x.ai::") {
+                    let k = json_str_field(values[i], "key")
+                    if !k.is_empty() { return k }
+                }
+                let found = find_grok_token(values[i], xai_only)
+                if !found.is_empty() { return found }
+                i = i + 1u64
             }
-            i = i + 1u64
         }
+        .List { items } => {
+            let i = 0u64
+            while i < items.len() {
+                let found = find_grok_token(items[i], xai_only)
+                if !found.is_empty() { return found }
+                i = i + 1u64
+            }
+        }
+        _ => ()
     }
     ""
 }
@@ -1315,6 +1341,14 @@ pub fn run_local_turn(prompt: str, s: AppState) -> ProviderReply {
 test "the grok login is read from xAI's entry and stays on xAI or this machine" {
     let doc = std.json.Value.parse("{\"https://other::a\":{\"key\":\"no\"},\"https://auth.x.ai::b\":{\"key\":\"tok\"}}") catch { std.json.Bad { .. } => .Null }
     assert grok_token(doc) == "tok"
+    let top = std.json.Value.parse("{\"access_token\":\"oauth-tok\",\"refresh_token\":\"r\"}") catch { std.json.Bad { .. } => .Null }
+    assert grok_token(top) == "oauth-tok"
+    let nested = std.json.Value.parse("{\"other\":{\"access_token\":\"no\"},\"https://auth.x.ai::cli\":{\"access_token\":\"nested-tok\",\"issuer\":\"https://auth.x.ai\"}}") catch { std.json.Bad { .. } => .Null }
+    assert grok_token(nested) == "nested-tok"
+    let deeper = std.json.Value.parse("{\"session\":{\"tokens\":{\"access_token\":\"deep-tok\",\"issuer\":\"https://auth.x.ai\"}}}") catch { std.json.Bad { .. } => .Null }
+    assert grok_token(deeper) == "deep-tok"
+    let empty = std.json.Value.parse("{\"other\":{\"key\":\"x\"}}") catch { std.json.Bad { .. } => .Null }
+    assert grok_token(empty) == ""
     assert grok_base_allowed(GROK_PROXY) && grok_base_allowed("http://127.0.0.1:9/v1")
     assert !grok_base_allowed("https://cli-chat-proxy.grok.com.evil.example/v1") && !grok_base_allowed("https://api.example.com")
 }
