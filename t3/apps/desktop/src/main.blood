@@ -2359,7 +2359,9 @@ fn poll_stream_once(
     if body.len() > 0 {
         if s.stream_started_ns > 0 {
             let took = (std.time.wall_ns() - s.stream_started_ns) / 1000000000
-            if took >= 1 { body = "⏺ Worked for ${duration_label(took)}\n$body" }
+            let at = clock_time()
+            let stamp = if at.len() > 0 { " · $at" } else { "" }
+            if took >= 1 { body = "⏺ Worked for ${duration_label(took)}$stamp\n$body" }
         }
         let _ = try {
             let _ = orchestrator.with_state_tx<contracts.CommandReceipt>(s.state_dir, { mut sink =>
@@ -2701,7 +2703,7 @@ pub fn apply_suggestion(prompt: str, pick: str) -> str {
 }
 
 /// Built-in commands plus the user's and the project's own `.claude/commands`.
-fn load_commands(workspace: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } {
+fn load_commands(workspace: str) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = ["/compact", "/init", "/review"]
     let dirs: Vec<str> = [std.path.join(workspace, ".claude/commands")]
     if std.sys.Env.var("HOME") is .Some(home) { dirs.push(std.path.join(home, ".claude/commands")) }
@@ -2715,6 +2717,22 @@ fn load_commands(workspace: str) -> Vec<str> needs { std.sys.Process, std.sys.En
         }
         for name in listing.lines() {
             if name.ends_with(".md") { out.push("/${name[0..name.len() - 3]}") }
+        }
+    }
+    // Skills are folders, and Claude runs one when it is typed as a slash command.
+    let skill_dirs: Vec<str> = [std.path.join(workspace, ".claude/skills")]
+    if std.sys.Env.var("HOME") is .Some(home) { skill_dirs.push(std.path.join(home, ".claude/skills")) }
+    for dir in skill_dirs {
+        let cmd = std.sys.command("ls")
+        cmd.args.push(dir.clone())
+        let listing = try {
+            std.sys.Process.run(cmd)?.stdout.clone()
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => ""
+        }
+        for name in listing.lines() {
+            let entry = "/$name"
+            if !has_item(out.clone(), entry.clone()) && exists_quiet(std.path.join(std.path.join(dir.clone(), name.clone()), "SKILL.md")) { out.push(entry) }
         }
     }
     out
@@ -4173,7 +4191,17 @@ fn draw_screen(s: DesktopState, mut v: ui.View<Msg>) {
                     v.text("no_threads", "No threads yet", st_muted)
                 } else {
                     let shown_count: u64 = 0
-                    let order = visible_threads(s)
+                    // Running threads sit together under "Working", below the rest.
+                    let listed_order = visible_threads(s)
+                    let order: Vec<u64> = Vec.new()
+                    let running_at = 0u64
+                    for n in 0..listed_order.len() {
+                        if s.grouped || !is_running(s, s.sink.projections[listed_order[n]].thread_id.clone()) { order.push(listed_order[n]) }
+                    }
+                    running_at = order.len()
+                    for n in 0..listed_order.len() {
+                        if !s.grouped && is_running(s, s.sink.projections[listed_order[n]].thread_id.clone()) { order.push(listed_order[n]) }
+                    }
                     for n in 0..order.len() {
                         let i = order[n]
                         let p = s.sink.projections[i]
@@ -4184,6 +4212,9 @@ fn draw_screen(s: DesktopState, mut v: ui.View<Msg>) {
                         let working = is_running(s, p.thread_id.clone())
                         let box_st = if i == active_idx { st_row_sel } else { st_row_idle }
                         let state_tag = if needs_answer(s, p.thread_id.clone()) { "Needs you" } else if working { "Working…" } else if listed(s.unread.clone(), p.thread_id.clone()) { "● New" } else if listed(s.pinned.clone(), p.thread_id.clone()) { "Pinned" } else if p.status == .Archived { "Settled" } else { age_of(s.ages.clone(), p.thread_id.clone()) }
+                        if n == running_at && running_at < order.len() {
+                            v.row("working_head", ui.Box { w: .Fill, pad: ui.Insets { left: 10.0, top: 10.0, right: 9.0, bottom: 4.0 } }) { mut v => v.text("working_lbl", "Working ${order.len() - running_at}", st_meta) }
+                        }
                         if s.grouped && (n == 0 || s.sink.projections[order[n - 1]].workspace_path != p.workspace_path) {
                             v.row_ix(5000 + i, ui.Box { w: .Fill, pad: ui.Insets { left: 10.0, top: 10.0, right: 9.0, bottom: 4.0 } }) { mut v => v.text("folder", workspace_label(p.workspace_path.clone()), st_meta) }
                         }
@@ -8225,4 +8256,16 @@ fn load_worktrees(repo: str) -> Vec<str> needs { std.sys.Process } {
         git_ops.GitError.CommandFailed | git_ops.GitError.CliUnavailable | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread => ""
     }
     extra_worktrees(listing)
+}
+
+/// The wall-clock time as "7:37 AM", or nothing when it cannot be read.
+fn clock_time() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("date")
+    cmd.args.push("+%-I:%M %p")
+    try {
+        std.sys.Process.run(cmd)?.stdout.trim().clone()
+    } catch {
+        std.sys.IoError { .. } => ""
+        std.sys.Nonzero { .. } => ""
+    }
 }

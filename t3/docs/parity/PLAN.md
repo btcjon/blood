@@ -54,3 +54,45 @@ environments, updater.
 
 ## Phase 7: side-by-side tests
 The same scripted tasks in both apps, in the background, with isolated data.
+
+## Remaining work (2026-12-31)
+
+Counted from the five tables after checking each `missing` row against the source (code reading only;
+nothing built or run). This replaces the totals in the table at the top. Areas overlap a little.
+
+| Area | Features | Have | Partial | Missing | Hosted |
+|---|---|---|---|---|---|
+| Providers and models | 83 | 14 | 21 | 48 | 0 |
+| Settings pages | 202 | 15 | 30 | 157 | 0 |
+| Chat and composer | 107 | 18 | 47 | 42 | 0 |
+| Sidebar, panels, navigation | 147 | 31 | 48 | 68 | 0 |
+| Git, work screens, services | 121 | 13 | 31 | 67 | 10 |
+| Total | 660 | 91 | 177 | 382 | 10 |
+
+### Still missing, high daily use (18)
+
+Grouped by the effort column.
+
+Small (1):
+- Focus composer on thread open / type-to-focus / paste-to-focus (chat.md)
+
+Medium (9):
+- Codex session resume (providers.md)
+- Environment-wide servers (all projects) (settings.md)
+- Paste image / file into composer (chat.md)
+- Project list as a first-class object (add without creating a thread, remove, archive) (navigation.md)
+- Diff per turn / checkpoint / branch scope (navigation.md)
+- Terminal: auto resize, mouse selection/copy, clickable links, add selection to chat, full scrollback (navigation.md)
+- Link PRs to a thread; auto-link; sidebar PR badge (work.md)
+- Migrate threads from T3 Code database (V1/V2) (work.md)
+- Pair phone by QR over LAN/Tailscale (work.md)
+
+Large (8):
+- Codex approvals in UI (providers.md)
+- OAuth sign in / out, client registration (settings.md)
+- Agent browser access (settings.md)
+- Send images to the model (chat.md)
+- Drag and drop files/folders (chat.md)
+- Right panel beside chat with tabs, add menu, close, mute, context menu (navigation.md)
+- Import projects and past Claude/Codex/Pi conversations (work.md)
+- iOS/Android app: threads, chat, approvals, terminal, git, PRs, usage (work.md)

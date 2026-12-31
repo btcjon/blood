@@ -2,7 +2,7 @@
 
 Original paths are under apps/web/src/components/settings; rewrite paths under apps/desktop/src unless stated. Rows marked (rewrite-only) are not counted.
 
-Counts: have 11, partial 16, missing 175
+Counts: have 15, partial 30, missing 157
 
 ## Settings shell, search, scope
 
@@ -21,18 +21,18 @@ Counts: have 11, partial 16, missing 175
 
 | feature | original file | status | evidence in rewrite | size | daily use |
 |---|---|---|---|---|---|
-| Project grouping | SettingsPanels.tsx | missing | none | M | med |
+| Project grouping | SettingsPanels.tsx | partial | settings.blood General "Group by project" (Msg.ToggleGrouped); no grouping modes | M | med |
 | Navigation entries (show/hide sidebar items) | SidebarNavigationSettings.tsx | missing | none | M | low |
 | Project order | SettingsPanels.tsx | missing | none | S | med |
-| Working section in sidebar | SettingsPanels.tsx | missing | none | M | med |
+| Working section in sidebar | SettingsPanels.tsx | partial | main.blood draw_screen "Working N" section (working_head); always on, no setting | M | med |
 | Thread notifications (sound / system) | NotificationSettings.tsx | partial | no notification code anywhere (updated 2026-12-31) | M | high |
-| In-app notifications | SettingsPanels.tsx | missing | none | M | high |
+| In-app notifications | SettingsPanels.tsx | partial | settings.blood "Notify when a reply finishes"; prdetail.blood notify (Mac notification only) | M | high |
 | Language | SettingsPanels.tsx | missing | none | L | low |
 | Show usage consumed (vs remaining) | SettingsPanels.tsx | missing | none | S | low |
 | Timestamp format (12h/24h/system) | SettingsPanels.tsx | missing | none | S | low |
 | Confirm thread unpinning | SettingsPanels.tsx | missing | none | S | low |
 | Confirm thread archiving | SettingsPanels.tsx | missing | none | S | med |
-| Confirm thread deletion (no thread delete exists either) | SettingsPanels.tsx | missing | Msg list main.blood:14-91 has no delete | M | med |
+| Confirm thread deletion (no thread delete exists either) | SettingsPanels.tsx | partial | main.blood Msg.DeleteThread always asks twice; no setting | M | med |
 | Confirm terminal closing | SettingsPanels.tsx | missing | none | S | med |
 | Quit shortcut behavior (press twice / hold) | SettingsPanels.tsx | missing | none | S | med |
 | (rewrite-only) Show settled threads toggle | SettingsPanels.tsx | partial | settings.blood:294-295; not saved, resets on restart: main.blood:5125-5126 | S | med |
@@ -66,7 +66,7 @@ Counts: have 11, partial 16, missing 175
 | Terminal font family and size | TypographySettings.tsx | missing | none | S | med |
 | Separate fonts switch | TypographySettings.tsx | missing | none | S | low |
 | Font smoothing | TypographySettings.tsx | missing | none | S | low |
-| Word wrap default for code, diffs, previews | TypographySettings.tsx | missing | none | S | med |
+| Word wrap default for code, diffs, previews | TypographySettings.tsx | partial | settings.blood Diffs "Wrap long lines" (Msg.ToggleDiffWrap); diffs only | S | med |
 
 ## Chat
 
@@ -76,11 +76,11 @@ Counts: have 11, partial 16, missing 175
 | Tool calls in chat (visibility mode) | SettingsPanels.tsx | partial | on/off only settings.blood:309-310; not saved main.blood:3897 | S | high |
 | Screen reader announcements | SettingsPanels.tsx | missing | none | M | low |
 | Screen reader window title | SettingsPanels.tsx | missing | none | S | low |
-| Show skills in slash menu | SettingsPanels.tsx | missing | none | S | med |
+| Show skills in slash menu | SettingsPanels.tsx | partial | main.blood load_commands lists skills; always on, no setting | S | med |
 | Rich text composer | SettingsPanels.tsx | missing | none | L | med |
 | Send shortcut (Enter vs Cmd+Enter) | SettingsPanels.tsx | missing | Enter is fixed main.blood:3537 | S | med |
 | Resize image attachments | SettingsPanels.tsx | missing | none | M | low |
-| Follow-up behavior (queue / steer) | SettingsPanels.tsx | missing | no queue or steer code | M | high |
+| Follow-up behavior (queue / steer) | SettingsPanels.tsx | partial | main.blood Msg.SendPrompt queues while running; queue.blood "Send now"; no setting, no true steer | M | high |
 | Open subagents and side chats in (panel / main) | SettingsPanels.tsx | missing | no side chats | M | low |
 
 ## Diffs and pull requests
@@ -89,7 +89,7 @@ Counts: have 11, partial 16, missing 175
 |---|---|---|---|---|---|
 | Diff colors (red-green / blue-orange) | SettingsPanels.tsx | missing | none | S | low |
 | Diff layout (stacked / split) | SettingsPanels.tsx | missing | none | M | med |
-| Hide whitespace changes | SettingsPanels.tsx | missing | none | S | med |
+| Hide whitespace changes | SettingsPanels.tsx | have | settings.blood Diffs t_space (Msg.ToggleDiffSpace); git_ops file_diff_ignoring_space | S | med |
 | Default diff file state (expanded / collapsed) | SettingsPanels.tsx | missing | none | S | low |
 | Open subagent, PR and changes panels proactively | SettingsPanels.tsx | missing | none | M | med |
 
@@ -245,8 +245,8 @@ Counts: have 11, partial 16, missing 175
 | Background activity profile and advanced pause rules | BackgroundActivitySettings.tsx | missing | none | M | low |
 | Keep awake while agents work | SettingsPanels.tsx | have | none (updated 2026-12-31) | S | high |
 | Delete old browser artifacts and rotated logs | StorageSettings.tsx | missing | none | M | low |
-| Cleanup "Delete now" and last-run report | StorageSettings.tsx | missing | PruneSteps/CompactEvents handlers exist with no control main.blood:5096 | S | low |
-| Reclaim database space | DatabaseStorageNotice.tsx | missing | none | M | low |
+| Cleanup "Delete now" and last-run report | StorageSettings.tsx | partial | main.blood Events rail "Prune" (Msg.PruneSteps) shows a count; no settings control or report | S | low |
+| Reclaim database space | DatabaseStorageNotice.tsx | partial | main.blood Events rail "Compact" (Msg.CompactEvents); not in settings | M | low |
 
 ## Diagnostics
 
@@ -299,7 +299,7 @@ Counts: have 11, partial 16, missing 175
 | feature | original file | status | evidence in rewrite | size | daily use |
 |---|---|---|---|---|---|
 | Page absent: warning gate | LabsSettingsPanel.tsx | missing | none | S | low |
-| Boring sidebar, thread groups, tint, two-line rows | LabsSettingsPanel.tsx | missing | none | M | low |
+| Boring sidebar, thread groups, tint, two-line rows | LabsSettingsPanel.tsx | partial | settings.blood General "Group by project" only | M | low |
 | Broadcast mode, thread pop-out windows | LabsSettingsPanel.tsx | missing | none | M | low |
 | Guest links, Workflows, Background compaction | LabsSettingsPanel.tsx | missing | none | L | low |
 | MCP gateway, Simlock hosts, fast worktree checkout, agent feedback | LabsSettingsPanel.tsx | missing | none | L | low |
@@ -323,5 +323,5 @@ Counts: have 11, partial 16, missing 175
 |---|---|---|---|---|---|
 | List archived/settled threads and open | ArchivedThreadsPanel.tsx | have | settings.blood:383-398 | S | med |
 | Restore (unarchive) from the page | ArchivedThreadsPanel.tsx | partial | no button on page; open then "Unsettle" main.blood:3578-3579 | S | med |
-| Delete archived thread | ArchivedThreadsPanel.tsx | missing | none | M | med |
-| Search archived threads and group by project | ArchivedThreadsPanel.tsx | missing | none | S | med |
+| Delete archived thread | ArchivedThreadsPanel.tsx | partial | main.blood sidebar menu Delete works on settled threads; none on the Archive page | M | med |
+| Search archived threads and group by project | ArchivedThreadsPanel.tsx | partial | palette.blood palette_entries searches settled threads too; Archive page has no search or grouping | S | med |

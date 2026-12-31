@@ -1,31 +1,31 @@
 # Parity audit: git, work screens, platform services
 
-Original: T3 Code v0.1.17. Rewrite: /opt/blood/t3. Static code reading only; nothing was built or run.
+Original: T3 Code v0.1.17. Rewrite: ~/Projects/blood-t3. Static code reading only; nothing was built or run.
 Original paths starting apps/web, apps/server, apps/desktop are abbreviated (apps/web/src/components, apps/server/src, apps/desktop/src of the original). Rewrite paths are relative to the rewrite root.
 
-Counts: have 4, partial 23, missing 84, hosted 10 (total 121)
+Counts: have 13, partial 31, missing 67, hosted 10 (total 121)
 
 ## Git actions in the thread
 
 | feature | original file | status | evidence in rewrite | size | daily use |
 |---|---|---|---|---|---|
 | Commit changes from the thread (dialog, message) | apps/web/src/components/GitActionsControl.tsx | have | none (no commit in packages/git_ops/src/git_ops.blood) (updated 2026-12-31) | M | high |
-| Commit dialog: include/exclude files, open a file | apps/web/src/components/GitActionsControl.tsx | missing | none | M | med |
+| Commit dialog: include/exclude files, open a file | apps/web/src/components/GitActionsControl.tsx | partial | gitui.blood draw_git tick boxes (Msg.GitSkip), commit; cannot open a file from there | M | med |
 | AI-written commit message and PR title/body; writing-style settings | apps/server/src/git/GitManager.ts | have | none (updated 2026-12-31) | M | high |
 | Push / Commit & push, with cancel and default-branch confirm | apps/web/src/components/GitActionsControl.tsx; GitActionsControl.logic.ts | have | none (updated 2026-12-31) | M | high |
-| Pull latest | apps/web/src/components/GitActionsControl.tsxLogic | missing | none (only background auto-pull) | S | med |
+| Pull latest | apps/web/src/components/GitActionsControl.tsxLogic | have | gitui.blood pull + "Pull" button (Msg.GitPull) | S | med |
 | Create pull request from the thread | apps/web/src/components/GitActionsControl.tsx | partial | apps/desktop/src/main.blood:3643 lists only; git_ops pr_create used only by apps/server/src/main.blood:459; no desktop UI (updated 2026-12-31) | M | high |
-| One-click quick action + Git actions row with status (ahead/behind, PR) | apps/web/src/components/GitActionsControl.tsx | missing | none | M | high |
-| Commit on new (feature) branch | apps/web/src/components/GitActionsControl.tsx | missing | none | S | med |
+| One-click quick action + Git actions row with status (ahead/behind, PR) | apps/web/src/components/GitActionsControl.tsx | partial | gitui.blood draw_git ahead_text, Commit and push / Pull / Push; no one-click action in the thread, no PR status | M | high |
+| Commit on new (feature) branch | apps/web/src/components/GitActionsControl.tsx | partial | gitui.blood switch_branch create (Msg.GitNewBranch), then commit; two steps | S | med |
 | Publish repository (create remote, push) | apps/web/src/components/GitActionsControl.tsx | missing | none | M | low |
 | Initialize Git | apps/web/src/components/GitActionsControl.tsx | missing | none | S | low |
-| Git hook / push-hook output and approval | apps/web/src/components/chat/PushHooksApprovalDetails.tsx | missing | none | M | low |
+| Git hook / push-hook output and approval | apps/web/src/components/chat/PushHooksApprovalDetails.tsx | partial | gitui.blood run_both captures stderr into git.result (first 8 lines shown); no approval | M | low |
 | Show current branch | apps/web/src/components/BranchToolbar.tsx | have | apps/desktop/src/main.blood:1070,3126 env card and below composer | S | high |
 | Branch picker: search, switch, create branch | apps/web/src/components/BranchToolbarBranchSelector.tsx | partial | none (branch is read-only text) (updated 2026-12-31) | M | high |
 | Choose Current checkout vs New worktree before first send, with base branch | apps/web/src/components/BranchToolbarEnvModeSelector.tsx; WorktreeBaseBranchPicker.tsx | have | "Current checkout" is a static label in apps/desktop/src/main.blood (below_composer) (updated 2026-12-31) | M | high |
 | Create isolated worktree for a thread | apps/server/src/vcs/GitVcsDriver.ts | have | apps/desktop/src/main.blood:4547; hidden under Terminal > Tools; no base branch; branch is blood-t3/<id> (updated 2026-12-31) | S | high |
 | Reuse existing / previous worktree; new thread in this worktree | apps/web/src/components/PreviousWorktreeItemContent.tsx | partial | apps/desktop/src/main.blood:4337 prints git worktree list as text only | S | med |
-| Remove worktree / automatic cleanup rules | apps/web/src/components/settings/WorktreesSettings.tsx | missing | CLI only: apps/server/src/main.blood:702 | M | med |
+| Remove worktree / automatic cleanup rules | apps/web/src/components/settings/WorktreesSettings.tsx | partial | settings.blood Worktrees page; main.blood Msg.RemoveWorktree; no automatic rules | M | med |
 | Worktree settings: location, branch naming, submodules, sparse, fast checkout | apps/web/src/components/settings/WorktreesSettings.tsx | missing | none | M | low |
 | Worktree setup script and custom worktree layout with command approval | apps/web/src/components/WorktreeLayoutApprovalDialogHost.tsx | missing | none | M | low |
 | Uncommitted change list with +/- totals and per-file diff | apps/web/src/components/DiffPanel.tsx | have | apps/desktop/src/main.blood:3126,3016,3816; uncommitted vs HEAD only, plain text, 12 files max (updated 2026-12-31) | M | high |
@@ -120,7 +120,7 @@ Counts: have 4, partial 23, missing 84, hosted 10 (total 121)
 | Threads with no project (scratch) | docs/user/thread-sidebar.md; apps/server/src/project | missing | none (falls back to current folder or HOME, apps/desktop/src/main.blood:4644) | S | med |
 | New-thread project picker | apps/web/src/components/CommandPalette.tsx | partial | apps/desktop/src/main.blood:3453 "or choose another project" opens folder picker; no list of known projects | S | high |
 | Project page / settings (/projects/$key): list all projects, per-project overrides | apps/web/src/routes/projects.$projectKey.tsx; apps/web/src/components/settings/ProjectSettingsPanel.tsx | partial | apps/desktop/src/settings.blood:364 current folder only: Save/Clear provider+permission, Create t3.json | M | med |
-| Project icon, rename, pin, archive, remove; sidebar project filter and grouping | apps/web/src/components/settings/ProjectsSettings.tsx; sidebar/SidebarProjectScopeMenu.tsx | missing | text badge only apps/desktop/src/main.blood:2948 | M | med |
+| Project icon, rename, pin, archive, remove; sidebar project filter and grouping | apps/web/src/components/settings/ProjectsSettings.tsx; sidebar/SidebarProjectScopeMenu.tsx | partial | main.blood Msg.ToggleGrouped / group_order, draw_badge initials; no rename, pin, archive, remove or filter | M | med |
 | Project actions (t3.json scripts) run from header | apps/web/src/components/ProjectScriptsControl.tsx | partial | t3.json loaded and printed apps/desktop/src/main.blood:4369; CLI run-cmd only; no action buttons | M | med |
 | Inherit project defaults from t3.json | docs/user/t3-json.md | partial | apps/desktop/src/main.blood:4644 provider and permission only | S | low |
 

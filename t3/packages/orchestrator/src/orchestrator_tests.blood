@@ -6,7 +6,7 @@ test "create, send, stop, and idempotent replay" {
     let r1 = sink.handle(move contracts.ThreadCommand.CreateThread {
         command_id: "cmd-create"
         thread_id: "thr-1"
-        workspace_path: "/opt/blood/t3"
+        workspace_path: "/tmp/demo-project"
         provider_instance_id: "inst-claude-default"
         permission_mode: .Ask
     })?
@@ -15,7 +15,7 @@ test "create, send, stop, and idempotent replay" {
     let r1_dup = sink.handle(move contracts.ThreadCommand.CreateThread {
         command_id: "cmd-create"
         thread_id: "thr-1"
-        workspace_path: "/opt/blood/t3"
+        workspace_path: "/tmp/demo-project"
         provider_instance_id: "inst-claude-default"
         permission_mode: .Ask
     })?

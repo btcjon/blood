@@ -3,3 +3,7 @@ __pycache__/
 .DS_Store
 dist/
 *.log
+# Local state and reference material that is not for publishing
+.blood-t3*/
+handoff/
+docs/reference/

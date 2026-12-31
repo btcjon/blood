@@ -671,7 +671,27 @@ test "mcp_client registers specs and executes live tools/list and tools/call aga
             std.sys.IoError { .. } => false
         }
         let args: Vec<str> = Vec.new()
-        args.push("/opt/blood/t3/scripts/mcp_fixture_server.py")
+        // Tests run from the repository or one of its packages.
+        let here = try {
+            std.sys.Process.run(std.sys.command("pwd"))?.stdout.trim().clone()
+        } catch {
+            std.sys.IoError { .. } => "."
+            std.sys.Nonzero { .. } => "."
+        }
+        let fixture = "scripts/mcp_fixture_server.py"
+        for up in ["", "../", "../../"] {
+            let candidate = "$here/${up}scripts/mcp_fixture_server.py"
+            let found = try {
+                std.sys.Fs.exists(candidate.clone())?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if found {
+                fixture = candidate.clone()
+                break
+            }
+        }
+        args.push(fixture)
         let spec = McpServerSpec {
             name: "fixture"
             command: "python3"

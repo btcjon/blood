@@ -23,7 +23,7 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 | Expanded image viewer, zoom, draw/annotate on image | components/chat/ExpandedImageDialog.tsx | missing | none | L | med |
 | User message bubble with attachment previews and download | components/chat/TimelineUserMessageRow.tsx | partial | M:3165-3204 filename text only | M | med |
 | Long user message collapse (Show full message) | components/chat/TimelineUserMessageRow.tsx | have | folds past 12 lines (2026-12-31) | S | low |
-| Message timestamps | components/chat/TimelineAssistantRows.tsx | missing | none (only sidebar age) | S | med |
+| Message timestamps | components/chat/TimelineAssistantRows.tsx | partial | time on the "Worked for" line only (2026-12-31) | S | med |
 | Copy message button | components/chat/MessageCopyButton.tsx | have | none (updated 2026-12-31) | S | high |
 | Select and copy transcript text (rich markdown copy) | markdown-clipboard (web/src) | partial | palette: Copy conversation; no selection (2026-12-31) | L | high |
 | Reply to response / cite selected text | components/chat/AssistantSelectionToolbar.tsx | missing | only Cite of a previewed file's first line M:4431 | M | med |
@@ -35,8 +35,8 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 | feature | original file | status | evidence in rewrite | size | daily use |
 |---|---|---|---|---|---|
 | Full scrollable history | components/chat/MessagesTimeline.tsx | partial | M:3462-3505 shows last 4 messages, no scroll; older only via "Show earlier messages" toggle | M | high |
-| Follow output while streaming, scroll to end | components/chat/useTimelineFollow.ts | missing | M:3486 bottom-anchored clip; cannot scroll up during a reply | M | high |
-| Restore scroll position per thread | components/chat/useTimelinePositionRestore.ts | missing | none | S | med |
+| Follow output while streaming, scroll to end | components/chat/useTimelineFollow.ts | have | main.blood draw_screen messages anchor + btn_latest "Jump to latest"; Msg.ChatWheel | M | high |
+| Restore scroll position per thread | components/chat/useTimelinePositionRestore.ts | partial | main.blood chat_offset/chat_scroll_tid keeps only the last scrolled thread | S | med |
 | Load earlier turns / skipped items paging | components/chat/MessagesTimeline.tsx | partial | M:3462 toggle only | S | low |
 | Timeline minimap and next/previous turn keys | components/chat/TimelineMinimap.tsx | missing | none | M | low |
 | Find in thread with highlights | components/chat/ThreadFindBar.tsx | missing | none | L | med |
@@ -63,10 +63,10 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 |---|---|---|---|---|---|
 | Send message | components/chat/ComposerPrimaryActions.tsx | have | M:4722-4797 | S | high |
 | Stop generation | components/chat/ComposerPrimaryActions.tsx | have | M:4852-4925; for Codex/Grok saves raw JSON log as the reply (M:4863) (updated 2026-12-31) | S | high |
-| Force stop when agent does not respond | components/chat/useForceStopThread.ts | missing | none | S | low |
+| Force stop when agent does not respond | components/chat/useForceStopThread.ts | partial | main.blood Msg.StopSelected -> kill_stream_pid (TERM then KILL on the process tree); no separate stuck-agent prompt | S | low |
 | Run several threads at once | components/ChatView.tsx | have | one app-wide stream M:141, M:2547, M:4747 (updated 2026-12-31) | L | high |
 | Queue a message while running (list, edit, remove, send now) | components/chat/QueuedRunsControl.tsx | have | M:4747-4749 rejects "A reply is already running" (updated 2026-12-31) | L | high |
-| Steer the running turn | components/chat/ComposerPrimaryActions.tsx | missing | none | M | high |
+| Steer the running turn | components/chat/ComposerPrimaryActions.tsx | partial | main.blood Msg.SendQueuedNow stops the reply and sends the queued message; no in-turn steering; queue.blood draw_queue | M | high |
 | Send in background / send and new or next thread | components/chat/useComposerSend.ts | missing | none | M | low |
 | Send to multiple models | components/chat/useMultipleModelSend.ts | missing | none | M | low |
 | Retry failed or last turn | components/chat/ThreadErrorBanner.tsx | partial | M:3585, M:4798 "Retry reply" reruns from latest stored message (after a reply it is not a regenerate); hidden in ⋯ menu | S | med |
@@ -86,7 +86,7 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 | Approval options: always allow this session, cancel, decline with feedback | components/chat/TimelinePendingApprovalRow.tsx | have | Allow/Deny only M:3515-3516 (updated 2026-12-31) | S | high |
 | Child/subagent thread approvals | components/chat/ChildThreadApprovals.tsx | missing | none | M | low |
 | Agent questions (options, multi-select, custom answer, navigation, attachments) | components/chat/ComposerPendingUserInputPanel.tsx | have | AskUserQuestion falls into generic Allow/Deny M:2375-2397; no answers sent (M:2400) (updated 2026-12-31) | L | high |
-| Proposed plan card (expand, copy, download, save to workspace) | components/chat/ProposedPlanCard.tsx | missing | none | M | med |
+| Proposed plan card (expand, copy, download, save to workspace) | components/chat/ProposedPlanCard.tsx | partial | main.blood draw_screen ExitPlanMode card (plan_text, Approve and build / Keep planning); no copy, download or save | M | med |
 | Secret request cards, pasted-secret protection | components/chat/SecretRequestCard.tsx, components/chat/PastedSecretChips.tsx | missing | none | L | low |
 | Link / handoff / feedback request cards | components/chat/LinkRequestCard.tsx, components/chat/HandoffRequestCard.tsx, components/chat/FeedbackRequestCard.tsx | missing | none | M | low |
 
@@ -118,7 +118,7 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 | @ mention threads, pull requests, models, machines | components/chat/ComposerCommandMenu.tsx | missing | none | M | med |
 | Slash commands: /model /fork /side /btw /clear | components/chat/useComposerMenuItems.ts | missing | none; list is /compact /init /review plus .claude/commands M:2298-2316 | M | med |
 | Provider slash commands | components/chat/composerSlashCommandSearch.ts | partial | M:2299-2316, M:2578; Claude command files only, no descriptions, not from provider | M | med |
-| Skills ($ / slash picker, inline chips) | components/chat/SkillInlineText.tsx | missing | none | M | high |
+| Skills ($ / slash picker, inline chips) | components/chat/SkillInlineText.tsx | partial | user and project skills listed in the / picker; no chips or $ (2026-12-31) | M | high |
 | Command menu keyboard navigation | components/chat/composerCommandKey.ts | have | M:3539-3541 buttons; Enter sends instead of picking (updated 2026-12-31) | S | high |
 
 ## Composer controls
@@ -126,7 +126,7 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 | feature | original file | status | evidence in rewrite | size | daily use |
 |---|---|---|---|---|---|
 | Model picker with search, provider rail | components/chat/ProviderModelPicker.tsx | have | M:3044-3089 | S | high |
-| Model favourites, keyboard jump | components/chat/ModelPickerContent.tsx | missing | none | S | med |
+| Model favourites, keyboard jump | components/chat/ModelPickerContent.tsx | partial | main.blood draw_model_picker star -> Msg.ToggleFavModel; modelprefs.blood arranged_models; no keyboard jump | S | med |
 | Reasoning effort | components/chat/TraitsPicker.tsx | have | M:3091-3111, M:2595 | S | high |
 | Fast mode / other model traits | components/chat/TraitsSpeed.tsx | missing | none | S | med |
 | Permission mode menu | components/chat/runtimeModeConfig.ts | partial | M:3542-3547; 3 of 4 modes (no Auto); opened only from new-thread row or picker footer | S | high |
@@ -151,13 +151,13 @@ Read from code only; nothing built or run. Original paths are under apps/web/src
 | Title, project breadcrumb (click for new thread), rename by click | components/chat/ChatHeader.tsx | partial | M:3410-3428; rename only via composer ⋯ row M:3575, M:4987 | S | med |
 | Thread actions menu / header context menu | components/threadActionMenu.logic.ts | partial | M:3423 opens extra buttons under the composer, M:3569-3593; no menu | M | med |
 | Settle / unsettle | threadActionMenu.logic.ts | have | M:3578-3582, M:4927 | S | high |
-| Pin, snooze, mark unread, groups | threadActionMenu.logic.ts | missing | none | M | med |
+| Pin, snooze, mark unread, groups | threadActionMenu.logic.ts | partial | main.blood sidebar menu: TogglePin, SnoozeThread, MarkUnread; group by project only, no manual groups | M | med |
 | Regenerate title / auto title | threadActionMenu.logic.ts | partial | M:2140, M:4774 first-words title only | S | low |
-| Copy thread ID / branch / path, delete or discard | threadActionMenu.logic.ts | missing | none | S | med |
+| Copy thread ID / branch / path, delete or discard | threadActionMenu.logic.ts | partial | main.blood sidebar menu_copy, menu_copy_id, Msg.DeleteThread; no branch copy | S | med |
 | Hand off to another provider or machine | components/chat/ThreadHandoffDialog.tsx | partial | M:4256 only previews text; provider switch via model picker M:4816 | M | low |
 | Share with guest, pop-out thread | components/chat/GuestShareControls.tsx | missing | none | L | low |
 | Open in editor picker | components/chat/OpenInPicker.tsx | partial | M:4055 Cursor or Finder only | S | med |
 | Thread details panel (PRs, issues, tasks, servers, usage) | components/chat/ThreadDetailsPanel.tsx | partial | M:3126-3162 env card with branch and changed files | L | med |
 | Child/parent thread relationships | components/chat/ThreadRelationshipsControl.tsx | missing | none | M | low |
 
-Counts: have 6, partial 31, missing 70
+Counts: have 18, partial 47, missing 42

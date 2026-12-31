@@ -10,10 +10,9 @@ pub struct NativeMediaResult {
 
 pub fn resolve_helper_bin(name: str) -> str needs { std.sys.Fs } {
     let candidates: Vec<str> = Vec.new()
-    candidates.push("/opt/blood/t3/dist/Blood T3.app/Contents/MacOS/$name")
-    candidates.push("/opt/blood/t3/dist/$name")
     candidates.push("dist/Blood T3.app/Contents/MacOS/$name")
     candidates.push("dist/$name")
+    candidates.push("/Applications/Blood T3.app/Contents/MacOS/$name")
     for c in candidates {
         let ok = try {
             std.sys.Fs.exists(c.clone())?

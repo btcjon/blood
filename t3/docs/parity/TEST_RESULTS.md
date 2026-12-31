@@ -83,3 +83,12 @@ Not run: Cmd+Shift+O, Cmd+Shift+C.
 
 One run each, so the times show no real speed difference. Seen in the original and missing in ours:
 a time on each reply, a "Working" group in the sidebar, a suggested next prompt.
+
+## Sixth batch (2026-12-31)
+
+Checked offscreen: a reply shows its time.
+Not seen: the "Working" group in the sidebar (needs a screenshot while a turn is running).
+
+## Seventh batch (2026-12-31)
+
+Checked offscreen: a project skill appears when typing "/zz". Not run: sending a skill to Claude.

@@ -1,7 +1,7 @@
 # Providers and models parity audit (read-only, code reading only; nothing built or run)
 
 Original paths are relative to t3-original-source. Rewrite: main.blood, settings.blood, screens.blood = apps/desktop/src/; providers.blood, adapters.blood, stream.blood = packages/providers/src/. 'm123' = main.blood:123.
-Counts (excluding the Copilot extra): have 6, partial 20, missing 57.
+Counts (excluding the Copilot extra): have 14, partial 21, missing 48.
 
 ## Settings > Providers page
 
@@ -24,9 +24,9 @@ Counts (excluding the Copilot extra): have 6, partial 20, missing 57.
 | Refresh provider status button | apps/web/src/components/settings/ProviderSettingsPanel.tsx | have | settings.blood:214, main.blood:5411-5422 (also dumps diagnostics to terminal drawer) | S | med |
 | Background status refresh interval | apps/web/src/components/settings/ProviderSettingsPanel.tsx | missing | none; probe only on open/refresh (main.blood:3848, 4802) | S | low |
 | Binary path (editable per instance) | apps/web/src/components/settings/ProviderSettingsForm.tsx | partial | settings.blood:282-285 read-only text; only BLOOD_T3_*_BIN env var (providers.blood:100-120) | M | med |
-| Launch arguments | apps/web/src/components/settings/ProviderSettingsForm.tsx | missing | none | S | med |
+| Launch arguments | apps/web/src/components/settings/ProviderSettingsForm.tsx | have | settings.blood own_args -> Msg.ProviderField; main.blood run_turn appends them | S | med |
 | Environment variables per instance, with sensitive flag / secret source | apps/web/src/components/settings/ProviderSettingsForm.tsx | missing | none | L | med |
-| CLAUDE_CONFIG_DIR / CODEX_HOME / shadow home | apps/web/src/components/settings/CodexSetupSection.tsx | missing | none | M | med |
+| CLAUDE_CONFIG_DIR / CODEX_HOME / shadow home | apps/web/src/components/settings/CodexSetupSection.tsx | partial | settings.blood own_home; providercfg.blood home_variable; main.blood run_turn exports it; no shadow home | M | med |
 | Claude auto-compact window + compact idle threads | apps/web/src/components/settings/ProviderSettingsForm.tsx | missing | none | M | low |
 | Other driver fields (OpenCode server URL/password, Cursor API endpoint, Antigravity auth method) | apps/web/src/components/settings/ProviderSettingsForm.tsx | missing | none | M | low |
 | Per-project provider instance overrides / inheritance | apps/web/src/components/settings/ProviderSettingsForm.tsx | missing | only default provider + permission per project (main.blood:5659-5707) | L | low |
@@ -53,9 +53,9 @@ Counts (excluding the Copilot extra): have 6, partial 20, missing 57.
 | Hide / show model in picker | apps/web/src/components/settings/ProviderModelsSection.tsx | have | eye button per model; hidden count with Show (2026-12-31) | M | high |
 | Reorder models (move up/down) | apps/web/src/components/settings/ProviderModelsSection.tsx | missing | none | S | low |
 | Favourite toggle in settings | apps/web/src/components/settings/ProviderModelsSection.tsx | missing | none | S | med |
-| Add custom model by ID | apps/web/src/components/settings/ProviderModelsSection.tsx | missing | none; main.blood:2465-2470 also rejects ids outside claude-/gpt-/grok- | M | med |
+| Add custom model by ID | apps/web/src/components/settings/ProviderModelsSection.tsx | have | settings.blood own_models; providercfg.blood custom_models/all_models (id must match the provider prefix) | M | med |
 | Edit custom model (name, options, choices, copy from built-in) | apps/web/src/components/settings/CustomModelEditor.tsx | missing | none | M | low |
-| Remove custom model | apps/web/src/components/settings/ProviderModelsSection.tsx | missing | none | S | low |
+| Remove custom model | apps/web/src/components/settings/ProviderModelsSection.tsx | have | settings.blood own_models field; providercfg.blood cfg_set (delete the id from the list) | S | low |
 | Text generators (model APIs for titles/commit messages, OpenRouter sign-in) | apps/web/src/components/settings/TextGeneratorsSettings.tsx | missing | none | L | low |
 
 ## ACP registry
@@ -75,7 +75,7 @@ Counts (excluding the Copilot extra): have 6, partial 20, missing 57.
 | Provider rail | apps/web/src/components/chat/ModelPickerSidebar.tsx | have | main.blood:3059-3069 | S | high |
 | Search models | apps/web/src/components/chat/ModelPickerContent.tsx | partial | main.blood:3072-3080: case-sensitive substring, current tab only, not across providers | S | high |
 | Favourites (star, Favourites tab, default tab) | apps/web/src/components/chat/ModelListRow.tsx, ModelPickerSidebar.tsx | partial | star per model, favourites listed first; no Favourites tab (2026-12-31) | M | high |
-| Keyboard: open picker shortcut | apps/web/src/components/chat/ProviderModelPicker.tsx | missing | none (main.blood:3288-3307) | S | med |
+| Keyboard: open picker shortcut | apps/web/src/components/chat/ProviderModelPicker.tsx | have | main.blood draw_screen cmd+shift+M -> Msg.ToggleModelMenu | S | med |
 | Keyboard: jump 1-9, previous/next provider, arrow/Enter selection | apps/web/src/components/chat/ModelPickerContent.tsx | missing | none | M | med |
 | New / Unavailable badges and disabled reasons | apps/web/src/components/chat/ModelListRow.tsx | missing | none | S | low |
 | Lock to compatible providers once a session exists | apps/web/src/components/chat/ModelPickerContent.tsx | missing | any switch allowed; handoff sends last 8 messages (main.blood:2582) | S | low |

@@ -3,7 +3,7 @@
 Method: static reading of both trees. Nothing was built or launched.
 Original paths are relative to apps/web/src (or apps/, packages/ where shown). SB = components/Sidebar.tsx, SL = components/Sidebar.logic.ts, TAM = components/threadActionMenu.logic.ts.
 Rewrite paths are relative to apps/desktop/src (orchestrator.blood: packages/orchestrator/src).
-Counts: have 8, partial 30, missing 109.
+Counts: have 31, partial 48, missing 68.
 
 
 ## Thread list (sidebar)
@@ -11,8 +11,8 @@ Counts: have 8, partial 30, missing 109.
 | feature | original file | status | evidence in rewrite | size | daily use |
 |---|---|---|---|---|---|
 | List threads with title, project, age, host, provider icon | SB | have | main.blood:3349-3389 | S | high |
-| Sidebar list scrolls to reach all threads | SB | missing | main.blood:3349 plain col with clip_children, no v.scroll: rows past window height are unreachable | S | high |
-| Newest / most recently active thread first | SL | missing | orchestrator.blood:253 push order, main.blood:3354 draws oldest first (new threads land at bottom, can be clipped) | S | high |
+| Sidebar list scrolls to reach all threads | SB | have | main.blood draw_screen v.scroll("threads") | S | high |
+| Newest / most recently active thread first | SL | partial | main.blood sidebar_order: pinned first, then newest created; not by latest activity | S | high |
 | Group threads by project (folders, show more/less) | SB; sidebar/SidebarProjectFolderHeader.tsx | partial | none (only project name per row, main.blood:3373) (updated 2026-12-31) | M | high |
 | Project scope filter / environment filter | sidebar/SidebarProjectScopeMenu.tsx, SidebarEnvironmentFilter.tsx | missing | none | M | med |
 | Manual thread groups (create, icon, move, ungroup) | components/ThreadGroupDialog.tsx, sidebar/SidebarThreadGroup.tsx | missing | none | M | low |
@@ -24,12 +24,12 @@ Counts: have 8, partial 30, missing 109.
 | Settle / un-settle thread | SB, TAM | partial | main.blood:4927,4955 (archive status), buttons behind top-bar ellipsis 3574; no row action or key | S | high |
 | Settled section (collapsed, separate, paged) | SB | partial | main.blood:3392 toggle mixes settled into the same list; settings.blood:383 Archive page | S | med |
 | Archive thread (distinct from settle) and unarchive | SB; settings/ArchivedThreadsPanel.tsx | partial | only settle=archive exists | S | med |
-| Delete thread (with confirm) | SB | missing | no delete command anywhere | S | high |
+| Delete thread (with confirm) | SB | have | main.blood Msg.DeleteThread (second press confirms); orchestrator.blood .DeleteThread | S | high |
 | Rename thread | SB, TAM | partial | main.blood:3431,4987 via ellipsis then Rename row; no inline/context rename | S | med |
 | Auto-generated title / regenerate title | TAM | partial | main.blood:2140 first ~32 chars of prompt; no model title, no regenerate | M | med |
 | Right-click context menu on thread | TAM; contextMenuFallback.ts | partial | none (no context menu anywhere) (updated 2026-12-31) | M | high |
 | Multi-select and bulk snooze/settle/delete/mark unread | threadSelectionStore.ts, SB | missing | none | M | med |
-| Copy thread path / branch / ID / reference | TAM | missing | none (Msg.CopyText used by settings only) | S | med |
+| Copy thread path / branch / ID / reference | TAM | partial | main.blood menu_copy (project path), menu_copy_id, Msg.CopyThreadRef; no branch | S | med |
 | Mark unread / unread "done" marker | TAM, Sidebar.logic.ts | partial | none (updated 2026-12-31) | M | high |
 | Status badge: Working | Sidebar.logic.ts | have | main.blood:3364-3366 | S | high |
 | Status badges: needs approval / needs input / plan ready / failed / connecting | Sidebar.logic.ts | partial | only Working, Settled, age (3366); approval card only for selected thread 3508 (updated 2026-12-31) | M | high |
@@ -41,9 +41,9 @@ Counts: have 8, partial 30, missing 109.
 | Drop files onto a thread row | sidebarPendingFileDropStore.ts | missing | none | S | low |
 | Sidebar search: titles | SB | partial | no search field in sidebar (thread_filter at 3357 never set by UI); "Search" opens palette | S | high |
 | Sidebar search: message content, highlights, recent searches | SB; shared/threadSearch.ts | missing | palette matches id/title/path/provider only (main.blood:913) | M | med |
-| Toggle / resize sidebar | components/AppSidebarLayout.tsx | missing | fixed 255 px (main.blood:3314) | S | med |
+| Toggle / resize sidebar | components/AppSidebarLayout.tsx | partial | main.blood Msg.ToggleSidebar (cmd+B); fixed 255 px, no resize | S | med |
 | Host pressure warning, update pill in sidebar | sidebar/SidebarHostPressureWarning.tsx, SidebarUpdatePill.tsx | missing | none | M | low |
-| "Boring sidebar" group-by-project mode and row layout settings | settings/SidebarNavigationSettings.tsx | missing | none | M | low |
+| "Boring sidebar" group-by-project mode and row layout settings | settings/SidebarNavigationSettings.tsx | partial | settings.blood General "Group by project" (Msg.ToggleGrouped); no row layout settings | M | low |
 
 ## Projects
 
@@ -97,7 +97,7 @@ Counts: have 8, partial 30, missing 109.
 | mod+shift+J toggle browser preview | shared/src/keybindings.ts | missing | none | S | med |
 | preview: mod+R, mod+L, mod+= / -, mod+0, mod+F | shared/src/keybindings.ts | missing | none | S | low |
 | mod+P file picker | shared/src/keybindings.ts | have | none (updated 2026-12-31) | S | high |
-| mod+shift+F project search | shared/src/keybindings.ts | missing | none | S | med |
+| mod+shift+F project search | shared/src/keybindings.ts | partial | main.blood draw_screen cmd+shift+f -> Msg.SearchFiles; bound to lowercase only (other shift chords bind both cases); untested | S | med |
 | mod+U usage | shared/src/keybindings.ts | partial (added 2026-12-31) | none | S | low |
 | mod+alt+A theme picker / mod+alt+shift+A appearance / mod+alt+shift+T theme editor | shared/src/keybindings.ts | missing | none | S | low |
 | Escape stop running turn (rewrite Esc only closes overlays, 3291) | shared/src/keybindings.ts | have | none (updated 2026-12-31) | S | high |
@@ -161,9 +161,9 @@ Counts: have 8, partial 30, missing 109.
 | Browser preview panel (URL bar, reload, zoom, find, tabs) | preview/PreviewView.tsx | missing | none | L | med |
 | Preview: dev server port discovery, device sizes, annotate, screenshot/record, agent control, mini player | preview/*.tsx, browser/*.ts | missing | none | L | med |
 | Device panel (iOS Simulator / Android) | device/DevicePanel.tsx | missing | none | L | low |
-| Plan view (proposed plan card, plan mode, tasks list, implement) | chat/ProposedPlanCard.tsx, chat/ThreadDetailsTasks.tsx | missing | no plan handling in any .blood file | M | high |
+| Plan view (proposed plan card, plan mode, tasks list, implement) | chat/ProposedPlanCard.tsx, chat/ThreadDetailsTasks.tsx | partial | main.blood ExitPlanMode card; questions.blood plan_text; toolnotes.blood call_notes TodoWrite list; no way to enter plan mode | M | high |
 | Subagents panel | chat/ThreadSubagentsPanel.tsx | missing | none | M | med |
-| Pull request / linked items panel | pullRequest/PullRequestDetailPanel.tsx, ThreadPullRequestsPanel.tsx | missing | none | L | med |
+| Pull request / linked items panel | pullRequest/PullRequestDetailPanel.tsx, ThreadPullRequestsPanel.tsx | partial | screens.blood draw_pulls detail + prdetail.blood pr_lines; full screen, no side panel or linked items | L | med |
 
 ## Open in editor, Mac app, notifications, window, links
 
@@ -172,8 +172,8 @@ Counts: have 8, partial 30, missing 109.
 | Open project in editor with picker of ~20 editors, remembered preference | chat/OpenInPicker.tsx, contracts/editor.ts | have | main.blood:4055 Cursor if installed else Finder; card only (updated 2026-12-31) | S | high |
 | Open a specific file (and line) in editor | editorPreferences.ts, markdownFileHostPath.ts | have | none (updated 2026-12-31) | S | high |
 | Mac app menu: app, Edit, Window | desktop/src/window/DesktopApplicationMenu.ts | have | framework default menu (strings in built binary: Hide, Quit, Undo..Select All, Minimize, Zoom, Full Screen) | S | med |
-| Mac menu: Settings… (cmd+,), File, View, Check for Updates | DesktopApplicationMenu.ts | missing | none; no cmd+, binding | S | high |
-| Text zoom cmd +/-/0 | DesktopApplicationMenu.ts | missing | none | S | med |
+| Mac menu: Settings… (cmd+,), File, View, Check for Updates | DesktopApplicationMenu.ts | partial | main.blood draw_screen binds cmd+, -> ToggleSettingsRail; no menu items | S | high |
+| Text zoom cmd +/-/0 | DesktopApplicationMenu.ts | partial | theme.blood text_scale via Appearance "Text size"; no shortcuts | S | med |
 | Edit menu extras: Paste as Text, Speech, spellcheck | DesktopApplicationMenu.ts, SpellCheckerLanguages.ts | missing | none | S | low |
 | Tray / menu bar icon | (none in original) | n/a | not applicable: original has no tray; not counted | S | low |
 | Desktop notifications (done, failed, needs approval/input), click opens thread, settings | ThreadNotificationCoordinator.tsx, settings/NotificationSettings.tsx | partial | none (updated 2026-12-31) | M | high |
@@ -182,7 +182,7 @@ Counts: have 8, partial 30, missing 109.
 | Remember window size/position | DesktopWindow.ts:215-560 | missing | fixed 1280x860 (main.blood:5818 ui.app.run); no frame autosave | S | med |
 | Full screen, minimise, zoom, close | DesktopWindow.ts | have | framework Window menu | S | low |
 | Hold cmd+Q to quit guard | desktop/src/window/QuitHold.ts | missing | plain Quit | S | med |
-| Keep Mac awake / no throttling while threads run | desktop/RunningThreadKeepAlive.tsx | missing | none | S | low |
+| Keep Mac awake / no throttling while threads run | desktop/RunningThreadKeepAlive.tsx | have | main.blood start_stream_on_state runs caffeinate; Msg.ToggleKeepAwake | S | low |
 | App stays alive and agents keep running with window closed; reopen from Dock | DesktopLifecycle.ts | partial | not verified in framework; no lifecycle code in app (inferred) | M | med |
 | Deep links / URL scheme (auth callback, open-url) | desktop/src/app/DesktopClerk.ts:162 | missing | Info.plist has no CFBundleURLTypes | S | low |
 | Open web links in app; t3 CLI opens project in app; install CLI command | DesktopWebLinks.ts, DesktopAppActivation.ts, DesktopCliShim.ts | missing | only https links to system browser (main.blood:3995) | M | low |
