@@ -1,0 +1,66 @@
+namespace blood_pi
+
+// Git worktrees for `-w`, kept under blood-grok's own folder.
+
+fn git(cwd: str, argv: [str]) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, cwd.clone())
+    for a in argv { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (false, "could not run git") }
+    let ok = res.status is .Code(0)
+    (ok, if ok { res.stdout.trim().clone() } else { res.stderr.trim().clone() })
+}
+
+fn valid_worktree_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("/") && !name.contains("..") && !name.starts_with("-")
+}
+
+pub fn worktrees_dir(home: str) -> str needs { std.sys.Env } {
+    "${state_dir(home)}/worktrees"
+}
+
+pub fn create_worktree(home: str, cwd: str, name: str, base: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (inside, root) = git(cwd, ["rev-parse", "--show-toplevel"])
+    if !inside { return .Err("--worktree needs a git repository") }
+    let parts = root.split("/")
+    let repo = parts[parts.len() - 1].clone()
+    let label = name.clone()
+    if label.is_empty() {
+        let (_, head) = git(cwd, ["rev-parse", "--short", "HEAD"])
+        label = "wt-$head-${std.sys.Process.pid()}"
+    }
+    if !valid_worktree_name(label) { return .Err("a worktree name may not contain '/' or '..'") }
+    let dir = "${worktrees_dir(home)}/$repo"
+    let path = "$dir/$label"
+    if file_exists(path) { return .Ok(path) }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let from = if base.is_empty() { "HEAD" } else { base.clone() }
+    if from.starts_with("-") { return .Err("not a valid ref: $from") }
+    let (ok, why) = git(cwd, ["worktree", "add", "--detach", path.clone(), from])
+    if !ok { return .Err(why) }
+    .Ok(path)
+}
+
+pub fn list_worktrees(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let base = worktrees_dir(home)
+    for repo in sorted_names(base) {
+        for name in sorted_names("$base/$repo") { out.push("$base/$repo/$name") }
+    }
+    out
+}
+
+// Removes only a worktree this program made, and only when git can do it safely.
+pub fn remove_worktree(home: str, name: str, force: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for path in list_worktrees(home) {
+        if path != name && !path.ends_with("/$name") { continue }
+        let argv: Vec<str> = ["worktree", "remove"]
+        if force { argv.push("--force") }
+        argv.push(path.clone())
+        let (ok, why) = git(path, argv.view_of())
+        if !ok { return .Err(why) }
+        return .Ok(path.clone())
+    }
+    .Err("no blood-grok worktree named '$name'")
+}

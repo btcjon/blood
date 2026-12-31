@@ -1,0 +1,921 @@
+namespace blood_pi
+
+pub fn usage_text() -> str {
+    let out = "blood-grok v$PI_VERSION — unofficial Grok coding agent, built on blood-pi\n\n"
+    out.push("Usage: blood-grok [options] [--] [@files...] [prompt]\n\n")
+    out.push("Commands:\n")
+    out.push("  install <source> [-l]     delegate to official pi install\n")
+    out.push("  remove <source> [-l]      delegate to official pi remove\n")
+    out.push("  uninstall <source> [-l]   delegate to official pi uninstall\n")
+    out.push("  update [source|self|pi]   delegate to official pi update\n")
+    out.push("  list                      delegate to official pi list (or read settings.json)\n")
+    out.push("  config [-l]               official pi config on TTY; read-only summary otherwise\n")
+    out.push("  auth <command>            delegate to official pi auth\n")
+    out.push("  mcp <list|add|remove|probe> manage or probe MCP stdio servers\n\n")
+    out.push("Options:\n")
+    out.push("  -p, --print [PROMPT]      run a single turn and exit\n")
+    out.push("  -c, --continue            continue the most recent saved session\n")
+    out.push("  -r, --resume [ID]         resume a session (latest if no ID)\n")
+    out.push("      --session PATH|ID     open a session by path or full/partial ID\n")
+    out.push("      --session-id ID       use existing session ID or create new\n")
+    out.push("      --fork [PATH|ID]      fork latest or specified session\n")
+    out.push("      --list-models [Q]     list supported models (optional filter)\n")
+    out.push("      --models PATTERNS     comma-separated model glob patterns\n")
+    out.push("      --model MODEL         model name (or provider/model)\n")
+    out.push("      --provider PROVIDER   provider (codex, anthropic, openai, google, ollama, local,\n                              azure-openai-responses, amazon-bedrock, cloudflare-workers-ai, cloudflare-ai-gateway)\n")
+    out.push("      --api-key KEY         provider API key (overrides env vars)\n")
+    out.push("      --codex-bin PATH      official codex CLI path (default: auto-detect codex)\n")
+    out.push("      --resume-id ID        resume an existing codex app-server thread ID\n")
+    out.push("      --effort, --thinking LEVEL override reasoning effort (omit for Codex default)\n")
+    out.push("      --base-url URL        override provider API base URL\n")
+    out.push("      --stream-cmd CMD      run local SSE stub command for streaming\n")
+    out.push("      --system, --system-prompt override system prompt\n")
+    out.push("      --append-system-prompt append text or file contents (repeatable)\n")
+    out.push("  -t, --tools [LIST]        allowlist or +name/-name delta tools (no arg enables extra)\n")
+    out.push(" -xt, --exclude-tools LIST  denylist tools (glob supported)\n")
+    out.push(" -nt, --no-tools            disable all tools\n")
+    out.push("-nbt, --no-builtin-tools    disable built-in tools\n")
+    out.push(" -nc, --no-context-files    skip AGENTS.md / CLAUDE.md loading\n")
+    out.push("  -e, --extension PATH      load extension via unmodified official Pi host\n")
+    out.push(" -ne, --no-extensions       disable extension forwarding\n")
+    out.push("      --no-mcp              disable built-in MCP support\n")
+    out.push("      --theme PATH          theme file path\n")
+    out.push("      --use-theme NAME      initial interactive theme (dark/light/nord)\n")
+    out.push("      --no-themes           ignore theme overrides\n")
+    out.push("  -m, --model MODEL         model (default grok-4.7)\n")
+    out.push("      --permission-mode M   default | auto | acceptEdits | dontAsk | bypassPermissions | plan\n")
+    out.push("      --always-approve      run every tool without asking\n")
+    out.push("      --allow RULE          e.g. 'Bash(git status*)', 'Edit(src/*)' (repeatable)\n")
+    out.push("      --deny RULE           block matching calls; deny wins (repeatable)\n")
+    out.push("      --disable-web-search  no web_search or x_search\n")
+    out.push("      --no-subagents        no task tool\n")
+    out.push("      --cwd DIR             work in DIR\n")
+    out.push("      --rules TEXT          extra rules for the system prompt\n")
+    out.push("      --sessions            list saved sessions; -r [ID] resumes one\n")
+    out.push("      --approval POLICY     ask | allow | deny (default: ask in TTY, deny in print/json/rpc)\n")
+    out.push("      --max-turns N         max agentic tool turns per prompt (default 20)\n")
+    out.push("      --mode MODE           interactive | text | print | json | rpc\n")
+    out.push("      --tui-mode MODE       fullscreen | regular\n")
+    out.push("      --verbose             verbose startup flag\n")
+    out.push("      --session-dir DIR     session storage dir (overrides PI_CODING_AGENT_SESSION_DIR)\n")
+    out.push("      --agent-dir DIR       config dir for settings/skills/prompts (overrides PI_CODING_AGENT_DIR)\n")
+    out.push("  -n, --name NAME           set session display name\n")
+    out.push("      --export IN [OUT]     export a JSONL session file to HTML/MD/JSONL and exit\n")
+    out.push("      --skill PATH          load extra skill file or directory\n")
+    out.push("      --no-skills, -ns      disable skills discovery\n")
+    out.push("      --prompt-template P   load extra prompt template file or directory\n")
+    out.push("      --no-prompt-templates, -np disable prompt template discovery\n")
+    out.push("      --no-session          do not save session JSONL to disk\n")
+    out.push("      --offline             run local engine without API calls (same as PI_OFFLINE=1)\n")
+    out.push("  -a, --approve             trust project-local files for this run\n")
+    out.push(" -na, --no-approve          ignore project-local .pi/settings.json and context files\n")
+    out.push("      --                    end option parsing; remaining args are prompt\n")
+    out.push("  -h, --help                show this help\n")
+    out.push("  -v, --version             show version\n")
+    out.push("\nTip: set a Blood Pi-only default provider without touching Pi settings.json:\n")
+    out.push("  blood-grok --no-session --print \"/settings default codex\"  (<agent_dir>/blood-pi.json)\n")
+    out
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, StdioProcSys } {
+        let args = std.os.args()
+        let cwd = process_cwd_real()
+        let home = std.sys.Env.var_non_empty("HOME") ?? "."
+
+        if run_grok_command(home, cwd, args.view_of()) is .Some(code) { return code }
+
+        // Subcommand routing matching Pi 1.11.0 CLI surface
+        if args.len() > 0 {
+            let sub = args[0]
+            if sub == "install" || sub == "remove" || sub == "uninstall" || sub == "list" || sub == "update" || sub == "mcp" || sub == "config" || sub == "auth" {
+                let agent_dir = std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent")
+                let local_scope = false
+                for ai in 1..args.len() {
+                    if args[ai] == "-l" || args[ai] == "--local" {
+                        local_scope = true
+                    }
+                }
+                let sub_wants_help = args.len() > 1 && (args[1] == "--help" || args[1] == "-h" || args[1] == "help")
+                if sub == "config" {
+                    if sub_wants_help {
+                        let pi_bin_h = detect_pi_host_bin(home)
+                        if !pi_bin_h.is_empty() {
+                            match pi_host_passthrough(pi_bin_h, cwd, args.view_of()) {
+                                .Ok(code) => return code,
+                                .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                            }
+                        }
+                        write_stdout("Usage: blood-pi config [-l]
+  Turn skills and prompt templates on or off (TTY); print merged settings otherwise.
+")?
+                        return 0
+                    }
+                    let is_tty_cfg = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+                    if !is_tty_cfg {
+                        let st = load_merged_settings(agent_dir, cwd)
+                        let tmp = AppState.new(cwd, "local", "blood-local")
+                        tmp.settings_sources = st.loaded_sources
+                        tmp.packages = st.packages
+                        tmp.mcp_servers = st.mcp_servers
+                        write_stdout("${format_settings_summary(tmp)}\n")?
+                        write_stdout("(Note: interactive 'pi config' requires a TTY; showing read-only merged settings.)\n")?
+                        return 0
+                    }
+                    match run_config_screen(agent_dir, cwd, local_scope) {
+                        .Ok(_) => return 0,
+                        .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                    }
+                }
+                // Official pi handles these when it is installed (it also runs extensions);
+                // otherwise blood-pi does them itself.
+                if sub == "install" || sub == "remove" || sub == "uninstall" || sub == "update" || sub == "list" {
+                    let host = detect_pi_host_bin(home)
+                    if !host.is_empty() {
+                        match pi_host_passthrough(host, cwd, args.view_of()) {
+                            .Ok(code) => return code,
+                            .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                        }
+                    }
+                    let trusted = true
+                    let target = ""
+                    let bad = ""
+                    for ai in 1..args.len() {
+                        let a = args[ai].clone()
+                        if a == "-na" || a == "--no-approve" {
+                            trusted = false
+                        } else if a == "-l" || a == "--local" || a == "-a" || a == "--approve" || a == "--extensions" {
+                        } else if a.starts_with("-") {
+                            bad = a
+                        } else {
+                            target = a
+                        }
+                    }
+                    if sub_wants_help {
+                        write_stdout("Usage: blood-grok install|remove <source> [-l]\n       blood-grok update [source]\n       blood-grok list\nSources: npm:name[@version], git:host/owner/repo[@ref], a git URL, or a local path.\nblood-grok update refreshes packages; it does not update blood-pi or pi.\n")?
+                        return 0
+                    }
+                    if !bad.is_empty() {
+                        std.sys.Stdio.eprintln("blood-grok $sub does not support $bad")
+                        return 1
+                    }
+                    if sub == "list" {
+                        write_stdout(package_list_report(agent_dir, cwd, trusted))?
+                        return 0
+                    }
+                    if sub == "update" {
+                        return if update_packages(agent_dir, cwd, target, trusted) { 0 } else { 1 }
+                    }
+                    if target.is_empty() {
+                        std.sys.Stdio.eprintln("Usage: blood-grok $sub <source> [-l]")
+                        return 1
+                    }
+                    let done = if sub == "install" {
+                        install_package(agent_dir, cwd, local_scope, target)
+                    } else {
+                        remove_package(agent_dir, cwd, local_scope, target)
+                    }
+                    if done { write_stdout("${if sub == "install" { "Installed" } else { "Removed" }} $target\n")? }
+                    return if done { 0 } else { 1 }
+                }
+                if sub == "auth" {
+                    let pi_bin = detect_pi_host_bin(home)
+                    if pi_bin.is_empty() { return native_auth(agent_dir, args.view_of()) }
+                    if args.len() > 1 && args[1] == "login" && !sub_wants_help {
+                        let argv: Vec<str> = [pi_bin.clone()]
+                        for a in args { argv.push(a.clone()) }
+                        return if run_on_tty(argv.view_of()) { 0 } else { 1 }
+                    }
+                    match pi_host_passthrough(pi_bin, cwd, args.view_of()) {
+                        .Ok(code) => return code,
+                        .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                    }
+                }
+                if sub == "mcp" {
+                    let mcmd = if args.len() > 1 { args[1] } else { "list" }
+                    if mcmd == "--help" || mcmd == "-h" || mcmd == "help" {
+                        write_stdout("Usage: blood-grok mcp <list|add|remove|probe>\n\n  list                      list configured MCP servers from settings.json\n  add <spec> [-l]           add an MCP server entry to settings.json\n  remove <spec> [-l]        remove an MCP server entry from settings.json\n  probe <cmd> [args...]     run stdio JSON-RPC initialize/tools/list/tools/call\n")?
+                        return 0
+                    }
+                    if mcmd == "list" {
+                        let st = load_merged_settings(agent_dir, cwd)
+                        if st.mcp_servers.is_empty() {
+                            write_stdout("No MCP servers configured in settings.json.\n")?
+                        } else {
+                            write_stdout("Configured MCP servers (${st.mcp_servers.len()}):\n")?
+                            for ms in st.mcp_servers {
+                                write_stdout("  $ms\n")?
+                            }
+                        }
+                        return 0
+                    }
+                    if mcmd == "add" {
+                        let spec = if args.len() > 2 && !args[2].starts_with("-") { args[2] } else { "" }
+                        match mcp_add_server(agent_dir, cwd, spec, local_scope) {
+                            .Ok(msg) => { write_stdout("$msg\n")?; return 0 }
+                            .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                        }
+                    }
+                    if mcmd == "remove" {
+                        let spec = if args.len() > 2 && !args[2].starts_with("-") { args[2] } else { "" }
+                        match mcp_remove_server(agent_dir, cwd, spec, local_scope) {
+                            .Ok(msg) => { write_stdout("$msg\n")?; return 0 }
+                            .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                        }
+                    }
+                    if mcmd == "probe" {
+                        let srv_argv: Vec<str> = []
+                        let call_tool = ""
+                        let call_args = "{}"
+                        let pi: u64 = 2
+                        while pi < args.len() {
+                            if args[pi] == "--call" && pi + 1 < args.len() {
+                                call_tool = args[pi + 1].clone()
+                                pi += 2
+                            } else if args[pi] == "--args" && pi + 1 < args.len() {
+                                call_args = args[pi + 1].clone()
+                                pi += 2
+                            } else {
+                                srv_argv.push(args[pi].clone())
+                                pi += 1
+                            }
+                        }
+                        if srv_argv.is_empty() {
+                            std.sys.Stdio.eprintln("Usage: blood-grok mcp probe <cmd> [args...] [--call <tool> --args <json>]")
+                            return 1
+                        }
+                        match mcp_stdio_probe(srv_argv.view_of(), cwd, call_tool, call_args) {
+                            .Ok(resp) => { write_stdout("$resp\n")?; return 0 }
+                            .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                        }
+                    }
+                    std.sys.Stdio.eprintln("Usage: blood-grok mcp <list|add|remove|probe>")
+                    return 1
+                }
+            }
+        }
+
+        let cfg = parse_cli_args(args.view_of())
+        if !cfg.prompt_file.is_empty() {
+            let body = read_or_empty(resolve_path(cwd, cfg.prompt_file))
+            if body.trim().is_empty() {
+                std.sys.Stdio.eprintln("error: could not read --prompt-file ${cfg.prompt_file}")
+                return 2
+            }
+            cfg.prompt = body.trim().clone()
+            if cfg.mode != .Json && cfg.mode != .Rpc { cfg.mode = .Print }
+        }
+        if !cfg.prompt_json.is_empty() {
+            cfg.prompt = prompt_from_blocks(cfg.prompt_json)
+            if cfg.prompt.is_empty() {
+                std.sys.Stdio.eprintln("error: --prompt-json holds no text block")
+                return 2
+            }
+            if cfg.mode != .Json && cfg.mode != .Rpc { cfg.mode = .Print }
+        }
+        if !cfg.system_prompt_file.is_empty() {
+            cfg.system_prompt = read_or_empty(resolve_path(cwd, cfg.system_prompt_file))
+            if cfg.system_prompt.is_empty() {
+                std.sys.Stdio.eprintln("error: could not read --system-prompt-file ${cfg.system_prompt_file}")
+                return 2
+            }
+        }
+        let cwd = if cfg.cwd.is_empty() { cwd.clone() } else { resolve_path(cwd, cfg.cwd) }
+        if cfg.worktree {
+            match create_worktree(home, cwd, cfg.worktree_name, cfg.worktree_ref) {
+                .Ok(path) => {
+                    std.sys.Stdio.eprintln("worktree: $path")
+                    cwd = path.clone()
+                }
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("error: $why")
+                    return 1
+                }
+            }
+        }
+
+        if cfg.show_help {
+            write_stdout(usage_text())?
+            return 0
+        }
+        if cfg.show_version {
+            write_stdout("blood-grok $PI_VERSION\n")?
+            return 0
+        }
+        if !cfg.unknown_flag.is_empty() {
+            std.sys.Stdio.eprintln("error: unknown option '${cfg.unknown_flag}'")
+            return 2
+        }
+
+        let agent_dir = if !cfg.agent_dir.is_empty() {
+            resolve_path(cwd, cfg.agent_dir)
+        } else {
+            std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent")
+        }
+        if !cfg.approve_project && trust_denied(agent_dir, cwd) { cfg.no_approve_project = true }
+        let settings = load_merged_settings_scoped(agent_dir, cwd, !cfg.no_approve_project)
+        let session_dir = if !cfg.session_dir.is_empty() {
+            resolve_path(cwd, cfg.session_dir)
+        } else if std.sys.Env.var_non_empty("PI_CODING_AGENT_SESSION_DIR") is .Some(env_sd) {
+            env_sd
+        } else if !settings.session_dir.is_empty() {
+            resolve_path(cwd, settings.session_dir)
+        } else if agent_dir != std.path.join(home, ".pi/agent") {
+            // A moved config folder takes its sessions with it, as in pi.
+            std.path.join(agent_dir, "sessions/${session_slug(cwd)}")
+        } else {
+            ""
+        }
+
+        if cfg.list_models {
+            let pats: Vec<str> = if !cfg.list_models_query.is_empty() {
+                split_csv_trimmed(cfg.list_models_query)
+            } else if !cfg.models_patterns.is_empty() {
+                split_csv_trimmed(cfg.models_patterns)
+            } else {
+                []
+            }
+            let matches = filter_models(builtin_model_catalog().view_of(), pats.view_of())
+            for m in matches {
+                write_stdout("$m\n")?
+            }
+            return 0
+        }
+
+        if !cfg.export_in.is_empty() {
+            let tmp_state = AppState.new(cwd, "local", "default")
+            tmp_state.home = home.clone()
+            let in_path = resolve_path(cwd, cfg.export_in)
+            if !load_session(in_path, mut tmp_state) {
+                std.sys.Stdio.eprintln("error: could not load session '$in_path'")
+                return 1
+            }
+            let out_path = if !cfg.export_out.is_empty() {
+                cfg.export_out.clone()
+            } else {
+                "${tmp_state.session_id}.html"
+            }
+            match export_session_to_path(out_path, tmp_state) {
+                .Ok(msg) => {
+                    write_stdout("$msg\n")?
+                    return 0
+                }
+                .Err(em) => {
+                    std.sys.Stdio.eprintln(em)
+                    return 1
+                }
+            }
+        }
+
+        if cfg.resume_session {
+            let list = list_sessions(home, cwd, session_dir)
+            if list.is_empty() {
+                write_stdout("No saved sessions found for $cwd.\n")?
+            } else {
+                write_stdout("Saved sessions (${list.len()}):\n")?
+                for info in list {
+                    let ntag = if !info.name.is_empty() { " [${info.name}]" } else { "" }
+                    write_stdout("  ${info.id}$ntag (${info.model}, ${info.message_count} msgs)  ${info.preview}\n")?
+                }
+            }
+            return 0
+        }
+
+        let stream_cmd = if !cfg.stream_cmd.is_empty() {
+            cfg.stream_cmd
+        } else {
+            std.sys.Env.var_non_empty("BLOOD_PI_STREAM_CMD") ?? ""
+        }
+        let env_offline = ascii_lower(std.sys.Env.var_non_empty("PI_OFFLINE") ?? "")
+        let is_offline = cfg.offline || env_offline == "1" || env_offline == "true" || env_offline == "yes"
+        let (cli_model_base, cli_model_thinking) = split_model_thinking_suffix(cfg.model)
+        let blood_defaults = load_blood_pi_defaults(agent_dir)
+        let (settings_eff_provider, settings_eff_model) = if !blood_defaults.default_provider.is_empty() || !blood_defaults.default_model.is_empty() {
+            resolve_effective_provider_model(
+                blood_defaults.default_provider,
+                blood_defaults.default_model,
+                settings.default_provider,
+                settings.default_model,
+            )
+        } else {
+            (settings.default_provider.clone(), settings.default_model.clone())
+        }
+        let (eff_provider, eff_model) = resolve_effective_provider_model(
+            cfg.provider,
+            cli_model_base,
+            settings_eff_provider,
+            settings_eff_model,
+        )
+        // blood-grok uses the xAI sign-in unless a provider or provider/model is asked for,
+        // whatever pi's own settings name.
+        let use_xai = cfg.provider.is_empty() && cfg.base_url.is_empty() && stream_cmd.is_empty() && !is_offline
+            && !cli_model_base.contains("/") && auth_entry_type(home, "xai") == "oauth"
+        let want_provider = if use_xai { "xai" } else { eff_provider }
+        let want_model = if !use_xai { eff_model } else if cli_model_base.is_empty() { GROK_DEFAULT_MODEL } else { cli_model_base.clone() }
+        let pstatus = detect_provider(
+            want_provider,
+            want_model,
+            cfg.base_url,
+            home,
+            cfg.codex_bin,
+            !stream_cmd.is_empty(),
+            is_offline,
+        )
+        if !cfg.provider.is_empty() && !is_known_provider(cfg.provider) && stream_cmd.is_empty() && cfg.base_url.is_empty() {
+            std.sys.Stdio.eprintln("Unknown provider '${cfg.provider}'. See --help, or give --base-url for an OpenAI-compatible server.")
+            return 1
+        }
+        let one_shot = cfg.mode == .Print || cfg.mode == .Json
+        let keyless = pstatus.provider == "codex" || pstatus.provider == "ollama" || pstatus.provider == "local"
+        if one_shot && !cfg.provider.is_empty() && !keyless && !pstatus.has_api_key && auth_entry_type(home, pstatus.provider) != "oauth" && !is_offline && stream_cmd.is_empty() && cfg.base_url.is_empty() {
+            std.sys.Stdio.eprintln("Warning: no API key for '${pstatus.provider}' (set ${pstatus.key_env_var} or /login). Answering in local mode, no model is called.")
+        }
+        let state = AppState.new(cwd, pstatus.provider, pstatus.model)
+        state.settings_sources = settings.loaded_sources.clone()
+        if !blood_defaults.source_path.is_empty() {
+            state.settings_sources.push(blood_defaults.source_path.clone())
+            state.blood_default_provider = blood_defaults.default_provider.clone()
+            state.blood_default_model = blood_defaults.default_model.clone()
+        }
+        state.packages = settings.packages.clone()
+        state.mcp_servers = settings.mcp_servers.clone()
+        state.scoped_models = if !cfg.models_patterns.is_empty() {
+            split_csv_trimmed(cfg.models_patterns)
+        } else {
+            settings.enabled_models.clone()
+        }
+        if settings.retry_max > 0 { state.retry_max = settings.retry_max }
+        if settings.retry_off { state.retry_max = 0 }
+        if settings.retry_delay_ms > 0 { state.retry_delay_ms = settings.retry_delay_ms }
+        state.compaction_enabled = !settings.compaction_off
+        if settings.compaction_reserve > 0 { state.compaction_reserve = settings.compaction_reserve }
+        if settings.compaction_keep > 0 { state.compaction_keep = settings.compaction_keep }
+        state.no_tools = cfg.no_tools
+        state.no_builtin_tools = cfg.no_builtin_tools
+        if !cfg.tools_spec.is_empty() {
+            state.enabled_tools = canonical_tools(cfg.tools_spec)
+        } else if !settings.default_tools.is_empty() {
+            state.enabled_tools = settings.default_tools.clone()
+        }
+        if !cfg.exclude_tools_spec.is_empty() {
+            state.excluded_tools = canonical_tools(cfg.exclude_tools_spec)
+        }
+        if settings.has_show_thinking {
+            state.show_thinking = settings.show_thinking
+        }
+        if settings.has_extra_tools && !cfg.extra_tools {
+            state.extra_tools = settings.extra_tools
+        }
+        if !cfg.no_themes {
+            if !cfg.use_theme.is_empty() {
+                let first_seg = match cfg.use_theme.split("/") {
+                    parts => if !parts.is_empty() { parts[0].clone() } else { cfg.use_theme.clone() },
+                }
+                if parse_theme(first_seg) is .Some(th) {
+                    state.theme = th
+                }
+            } else if !cfg.theme_path.is_empty() {
+                if parse_theme(cfg.theme_path) is .Some(th) {
+                    state.theme = th
+                } else {
+                    let tpath = resolve_path(cwd, cfg.theme_path)
+                    match load_custom_theme_file(tpath, palette_for(state.theme)) {
+                        .Ok(pal) => { state.custom_palette = .Some(pal) }
+                        .Err(em) => {
+                            if cfg.extension_paths.is_empty() {
+                                std.sys.Stdio.eprintln(em)
+                                return 1
+                            } else {
+                                std.sys.Stdio.eprintln("warning: $em (forwarding --theme to -e Pi host)")
+                            }
+                        }
+                    }
+                }
+            } else if !settings.theme.is_empty() {
+                if parse_theme(settings.theme) is .Some(th) {
+                    state.theme = th
+                }
+            }
+        }
+        state.home = home.clone()
+        state.session_dir = session_dir.clone()
+        state.agent_dir = agent_dir.clone()
+        state.key_remaps = load_key_remaps(agent_dir)
+        refresh_clock(mut state)
+        state.session_name = cfg.session_name.clone()
+        state.no_skills = cfg.no_skills
+        state.no_prompt_templates = cfg.no_prompt_templates
+        state.extra_skill_paths = cfg.skill_paths.clone()
+        state.extra_prompt_paths = cfg.prompt_template_paths.clone()
+        state.api_key = if !cfg.api_key.is_empty() { cfg.api_key.clone() } else { pstatus.api_key }
+        if !cfg.api_key.is_empty() {
+            state.has_api_key = true
+        }
+        state.extension_paths = cfg.extension_paths.clone()
+        state.no_extensions = cfg.no_extensions
+        state.no_mcp = cfg.no_mcp
+        state.no_context_files = cfg.no_context_files
+        state.theme_path = cfg.theme_path.clone()
+        state.no_themes = cfg.no_themes
+        state.approve_project = cfg.approve_project
+        state.no_approve_project = cfg.no_approve_project
+        state.verbose = cfg.verbose
+        state.tui_mode = cfg.tui_mode.clone()
+        state.base_url = pstatus.base_url
+        state.stream_cmd = stream_cmd
+        state.codex_bin = pstatus.codex_bin
+        state.codex_thread_id = cfg.codex_thread_id.clone()
+        state.reasoning_effort = if !cfg.reasoning_effort.is_empty() {
+            cfg.reasoning_effort.clone()
+        } else if !cli_model_thinking.is_empty() {
+            cli_model_thinking.clone()
+        } else {
+            settings.default_thinking_level.clone()
+        }
+        state.has_api_key = if !cfg.api_key.is_empty() { true } else { pstatus.has_api_key }
+        state.offline = is_offline
+        state.no_session = cfg.no_session
+        state.extra_tools = if cfg.extra_tools {
+            true
+        } else if settings.has_extra_tools {
+            settings.extra_tools
+        } else {
+            false
+        }
+        if pstatus.provider == "xai" || pstatus.provider == "grok" { state.extra_tools = true }
+        state.max_turns = cfg.max_turns
+        state.git_branch = detect_git_branch(cwd)
+        if !cfg.system_prompt.is_empty() {
+            state.base_instructions = cfg.system_prompt.trim()
+            state.system_prompt = cfg.system_prompt
+        }
+        let appended_sys = resolve_append_system_prompt(cwd, cfg.append_system_prompts.view_of())
+        if !appended_sys.is_empty() {
+            state.developer_instructions = appended_sys.trim()
+            state.system_prompt.push(appended_sys)
+        }
+        state.plugin_dirs = plugin_dirs(home, [])
+        if !cfg.no_context_files {
+            state.context_files = grok_rule_files(home, cwd, !cfg.no_approve_project)
+            let ctx_prompt = load_context_prompt(cwd, state.context_files.view_of())
+            if !ctx_prompt.is_empty() {
+                state.system_prompt.push(ctx_prompt)
+            }
+        }
+        state.skills = discover_skills(cwd, agent_dir, state.extra_skill_paths.view_of(), state.no_skills, !cfg.no_approve_project)
+        if !state.no_skills {
+            add_grok_skills(home, cwd, !cfg.no_approve_project, state.plugin_dirs.view_of(), mut state.skills)
+            state.system_prompt.push(skills_prompt(state.skills.view_of()))
+        }
+        state.prompt_templates = discover_prompt_templates(cwd, agent_dir, state.extra_prompt_paths.view_of(), state.no_prompt_templates, !cfg.no_approve_project)
+        drop_disabled_resources(mut state)
+        add_package_resources(mut state)
+
+        // Each new conversation gets its own file; resuming replaces this id.
+        state.session_id = new_session_id()
+        let session_path = default_session_path(home, cwd, state.session_id, session_dir)
+        let loaded_session = false
+        if cfg.fork_last {
+            let src_opt = if !cfg.fork_target.is_empty() {
+                resolve_session_target(home, cwd, session_dir, cfg.fork_target)
+            } else {
+                latest_session_path(home, cwd, session_dir)
+            }
+            if src_opt is .Some(latest) {
+                loaded_session = load_session(latest, mut state)
+                if !cfg.session_name.is_empty() {
+                    state.session_name = cfg.session_name.clone()
+                }
+                state.session_id = if !cfg.session_id_opt.is_empty() {
+                    cfg.session_id_opt.clone()
+                } else {
+                    "${state.session_id}-fork"
+                }
+                session_path = default_session_path(home, cwd, state.session_id, session_dir)
+            } else if !cfg.fork_target.is_empty() {
+                std.sys.Stdio.eprintln("error: session '${cfg.fork_target}' not found")
+                return 1
+            }
+        } else if !cfg.session_id_opt.is_empty() {
+            state.session_id = cfg.session_id_opt.clone()
+            session_path = default_session_path(home, cwd, state.session_id, session_dir)
+            loaded_session = load_session(session_path, mut state)
+        } else if !cfg.session_open.is_empty() {
+            if resolve_session_target(home, cwd, session_dir, cfg.session_open) is .Some(found) {
+                loaded_session = load_session(found, mut state)
+                session_path = found
+            } else {
+                std.sys.Stdio.eprintln("error: session '${cfg.session_open}' not found")
+                return 1
+            }
+        } else if cfg.continue_last {
+            if latest_session_path(home, cwd, session_dir) is .Some(latest) {
+                loaded_session = load_session(latest, mut state)
+                if !cfg.session_name.is_empty() {
+                    state.session_name = cfg.session_name.clone()
+                }
+                session_path = latest
+            }
+        }
+        if loaded_session {
+            if !cfg.provider.is_empty() {
+                let cli_p_low = ascii_lower(cfg.provider.trim())
+                let ses_p_low = ascii_lower(state.provider.trim())
+                if cli_p_low != ses_p_low {
+                    state.provider = pstatus.provider.clone()
+                    state.model = pstatus.model.clone()
+                    state.codex_thread_id = ""
+                    state.codex_fork_from = ""
+                } else if !cfg.model.is_empty() {
+                    state.model = pstatus.model.clone()
+                }
+            } else if !cfg.model.is_empty() {
+                state.provider = pstatus.provider.clone()
+                state.model = pstatus.model.clone()
+            }
+            if !cfg.codex_thread_id.is_empty() {
+                state.codex_thread_id = cfg.codex_thread_id.clone()
+                state.codex_fork_from = ""
+            } else if cfg.fork_last && !state.codex_thread_id.is_empty() {
+                state.codex_fork_from = state.codex_thread_id.clone()
+                state.codex_thread_id = ""
+            }
+        }
+
+        let is_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        let use_color = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+
+        state.approval_policy = if !cfg.approval_policy.is_empty() {
+            match parse_approval_policy(cfg.approval_policy) {
+                .Some(pol) => pol,
+                .None => {
+                    std.sys.Stdio.eprintln("error: unknown approval policy '${cfg.approval_policy}' (use ask, allow, or deny)")
+                    return 2
+                }
+            }
+        } else if !settings.approval_policy.is_empty() {
+            parse_approval_policy(settings.approval_policy) ?? .Ask
+        } else if cfg.mode == .Interactive && is_tty {
+            .Ask
+        } else {
+            .DenyMutating
+        }
+
+        for r in cfg.allow_rules { state.allow_rules.push(r.clone()) }
+        for r in cfg.deny_rules { state.deny_rules.push(r.clone()) }
+        let configured = load_permission_rules(home, cwd, folder_trusted(home, cwd))
+        for r in configured.allow { state.allow_rules.push(r.clone()) }
+        for r in configured.ask { state.ask_rules.push(r.clone()) }
+        for r in configured.deny { state.deny_rules.push(r.clone()) }
+        state.no_web = cfg.no_web
+        state.no_subagents = cfg.no_subagents
+        match cfg.permission_mode {
+            "" => (),
+            "default" => { state.approval_policy = if cfg.mode == .Interactive && is_tty { .Ask } else { .DenyMutating } }
+            "acceptEdits" => { approve_for_session(mut state, "write"); approve_for_session(mut state, "edit") }
+            "auto" => {
+                state.auto_mode = true
+                state.approval_policy = if cfg.mode == .Interactive && is_tty { .Ask } else { .DenyMutating }
+            }
+            "bypassPermissions" => { state.approval_policy = .AllowAll }
+            "dontAsk" => { state.approval_policy = .DenyMutating }
+            "plan" => {
+                if cfg.no_plan {
+                    std.sys.Stdio.eprintln("error: --no-plan and --permission-mode plan conflict")
+                    return 2
+                }
+                set_plan_mode(mut state, true)
+            }
+            _ => {
+                std.sys.Stdio.eprintln("error: unsupported permission mode '${cfg.permission_mode}' (use default, auto, acceptEdits, dontAsk, bypassPermissions, or plan)")
+                return 2
+            }
+        }
+
+        state.no_memory = cfg.no_memory
+        state.memory_flush = cfg.memory_flush
+        state.cli_key = !cfg.api_key.is_empty()
+        state.agents = load_agents(home, cwd, !cfg.no_approve_project, state.plugin_dirs.view_of())
+        state.interactive = cfg.mode == .Interactive && is_tty
+        if !state.no_memory { state.system_prompt.push(memory_prompt(home, cwd)) }
+        if cfg.trust { record_trust(home, cwd) }
+        state.json_schema = cfg.json_schema.clone()
+        state.verbatim = cfg.verbatim
+        if !cfg.output_format.is_empty() {
+            if !known_output_format(cfg.output_format) {
+                std.sys.Stdio.eprintln("error: unknown output format '${cfg.output_format}' (use plain, json, streaming-json, or stream-json)")
+                return 2
+            }
+            state.output_format = cfg.output_format.clone()
+        }
+        if !cfg.json_schema.is_empty() {
+            if try_json(cfg.json_schema) is .None {
+                std.sys.Stdio.eprintln("error: --json-schema is not valid JSON")
+                return 2
+            }
+            if state.output_format.is_empty() { state.output_format = "json" }
+            state.system_prompt.push("\n\nYour final answer must be only JSON that matches this schema:\n${cfg.json_schema}")
+        }
+        if !cfg.agents_json.is_empty() && !agents_from_json(cfg.agents_json, mut state.agents) {
+            std.sys.Stdio.eprintln("error: --agents is not a JSON object")
+            return 2
+        }
+        if !cfg.agent_name.is_empty() {
+            let found = false
+            for a in state.agents {
+                if ascii_lower(a.name) != ascii_lower(cfg.agent_name) { continue }
+                found = true
+                if !a.prompt.is_empty() { state.system_prompt.push("\n\n${a.prompt}") }
+                if !a.tools.is_empty() { state.enabled_tools = a.tools.clone() }
+                if !a.model.is_empty() && cfg.model.is_empty() { state.model = a.model.clone() }
+                if a.permission_mode == "plan" { set_plan_mode(mut state, true) }
+            }
+            if !found && agent_from_file(resolve_path(cwd, cfg.agent_name)) is .Some(def) {
+                found = true
+                state.system_prompt.push("\n\n${def.prompt}")
+                if !def.tools.is_empty() { state.enabled_tools = def.tools.clone() }
+            }
+            if !found {
+                std.sys.Stdio.eprintln("error: no agent named '${cfg.agent_name}'")
+                return 2
+            }
+        }
+        for d in cfg.add_dirs {
+            let full = resolve_path(cwd, d)
+            state.system_prompt.push("\n\nAlso work in this folder: $full")
+        }
+        let box_name = if !cfg.sandbox.is_empty() { cfg.sandbox.clone() } else { std.sys.Env.var_non_empty("GROK_SANDBOX") ?? "" }
+        if !box_name.is_empty() {
+            let profile = if box_name == "enabled" { "workspace" } else if box_name == "disabled" { "off" } else { box_name.clone() }
+            match sandbox_profile(profile, home, cwd, cfg.add_dirs.view_of()) {
+                .Some(box) => { state.sandbox = box.clone() }
+                .None => {
+                    std.sys.Stdio.eprintln("error: unknown sandbox profile '$box_name'")
+                    return 2
+                }
+            }
+        }
+        state.hooks = load_hooks(home, cwd, !cfg.no_approve_project, state.plugin_dirs.view_of())
+        defer { session_end_hooks(state) }
+
+        match cfg.mode {
+            .Print => {
+                let raw_prompt = prompt_with_stdin(cfg.prompt.clone(), !cfg.at_files.is_empty())?
+                let prompt = match attach_at_files(mut state, cfg.at_files.view_of(), raw_prompt) {
+                    .Ok(p) => p,
+                    .Err(em) => {
+                        std.sys.Stdio.eprintln(em)
+                        return 1
+                    }
+                }
+                if prompt.trim() == "/share" {
+                    match share_session_via_gh(state) {
+                        .Ok(msg) => { write_stdout("$msg\n")?; return 0 }
+                        .Err(em) => { std.sys.Stdio.eprintln(em); return 1 }
+                    }
+                }
+                if pi_hosts_extensions(state) {
+                    let pi_bin = detect_pi_host_bin(home)
+                    match pi_host_run_prompt_with_state(pi_bin, state, prompt) {
+                        .Ok(host_out) => {
+                            write_stdout("$host_out\n")?
+                            return 0
+                        }
+                        .Err(em) => {
+                            std.sys.Stdio.eprintln(em)
+                            return 1
+                        }
+                    }
+                }
+                if state.provider == "codex" && !state.offline && state.stream_cmd.is_empty() {
+                    let cs = CodexSession.new_empty()
+                    let res = run_codex_turn_non_tty(prompt, mut state, mut cs)
+                    codex_shutdown(mut cs)
+                    if !state.no_session {
+                        let _ = save_session(session_path, state) catch { std.sys.IoError { .. } => () }
+                    }
+                    match res {
+                        .Ok(out) => {
+                            write_stdout("$out\n")?
+                        }
+                        .Err(em) => {
+                            std.sys.Stdio.eprintln(em)
+                            return 1
+                        }
+                    }
+                } else {
+                    stream_start(state)
+                    let out = process_input(prompt, mut state)
+                    if !state.output_format.is_empty() && state.output_format != "plain" {
+                        let turns: u64 = 0
+                        for m in state.messages {
+                            if m.role == .Assistant { turns += 1 }
+                        }
+                        print_result(state, out, turns)
+                    } else if !state.run_failed {
+                        write_stdout("$out\n")?
+                    }
+                    if !state.no_session {
+                        let _ = save_session(session_path, state) catch { std.sys.IoError { .. } => () }
+                    }
+                    if state.run_failed {
+                        std.sys.Stdio.eprintln(out)
+                        return 1
+                    }
+                }
+            }
+            .Json => {
+                let raw_prompt = prompt_with_stdin(cfg.prompt.clone(), !cfg.at_files.is_empty())?
+                let prompt = match attach_at_files(mut state, cfg.at_files.view_of(), raw_prompt) {
+                    .Ok(p) => p,
+                    .Err(em) => {
+                        std.sys.Stdio.eprintln(em)
+                        return 1
+                    }
+                }
+                let rc = run_json_events(mut state, prompt, session_path)
+                if rc != 0 {
+                    return rc
+                }
+            }
+            .Rpc => {
+                let rc = run_rpc_loop(mut state, session_path)?
+                if rc != 0 {
+                    return rc
+                }
+            }
+            .Interactive => {
+                if !cfg.prompt.is_empty() || !cfg.at_files.is_empty() {
+                    let init_prompt = match attach_at_files(mut state, cfg.at_files.view_of(), cfg.prompt) {
+                        .Ok(p) => p,
+                        .Err(em) => {
+                            std.sys.Stdio.eprintln(em)
+                            return 1
+                        }
+                    }
+                    if pi_hosts_extensions(state) {
+                        let pi_bin = detect_pi_host_bin(home)
+                        match pi_host_run_prompt_with_state(pi_bin, state, init_prompt) {
+                            .Ok(host_out) => {
+                                let _ = state.add_message(.User, init_prompt)
+                                let _ = state.add_message(.Assistant, host_out)
+                            }
+                            .Err(em) => {
+                                std.sys.Stdio.eprintln(em)
+                            }
+                        }
+                    } else if state.provider == "codex" && !state.offline && state.stream_cmd.is_empty() {
+                        let cs = CodexSession.new_empty()
+                        let res = run_codex_turn_non_tty(init_prompt, mut state, mut cs)
+                        codex_shutdown(mut cs)
+                        if res is .Err(em) {
+                            std.sys.Stdio.eprintln(em)
+                        }
+                    } else {
+                        let _ = process_input(init_prompt, mut state)
+                    }
+                }
+                if is_tty {
+                    run_interactive_tty(mut state, use_color, session_path)?
+                } else {
+                    run_interactive_piped(mut state, use_color, session_path)?
+                }
+            }
+        }
+        0
+    }
+}
+
+// Piped text goes ahead of the prompt argument, as in pi.
+fn prompt_with_stdin(prompt: str, has_files: bool) -> str needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if std.sys.Stdio.is_tty(0) && (!prompt.is_empty() || has_files) {
+        return prompt.clone()
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    // With a prompt already given, a pipe that stays open and silent must not hang the run.
+    if !std.sys.Stdio.is_tty(0) && (!prompt.is_empty() || has_files) {
+        let first = std.sys.read_fd_within(0i32, "stdin", mut buf, 3000000000u64, false) catch {
+            std.sys.IoError { .. } => return prompt.clone()
+        }
+        if first == 0 { return prompt.clone() }
+    }
+    let rest = std.sys.Stdio.read_all_bytes(1048576)?
+    buf.push_bytes(rest.view_of())
+    let piped = buf.into_str_lossy()
+    if prompt.is_empty() {
+        piped.clone()
+    } else if piped.trim().is_empty() {
+        prompt.clone()
+    } else {
+        "${piped.trim()}\n\n$prompt"
+    }
+}

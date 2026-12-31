@@ -1,0 +1,173 @@
+namespace blood_pi
+
+// Project trust, as pi does it: a folder's .pi settings, MCP servers, extensions,
+// skills, prompts and themes load only after the user trusts the folder.
+// Decisions are shared with pi in <agent_dir>/trust.json.
+
+pub fn real_path(path: str) -> str needs { StdioProcSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let input = str_bytes_raw(path)
+    let n = StdioProcSys.bc_realpath(input.view_of(), mut buf.items.slice_mut(0u64, 4096u64))
+    if n <= 0i64 { return path.clone() }
+    decode_utf8_bytes_lossy(buf[0u64..n.to_u64()])
+}
+
+fn parent_dir(path: str) -> str {
+    std.path.parent(path) catch { NotFound { .. } => path.clone() }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn has_trust_resources(cwd: str, home: str) -> bool needs { std.sys.Fs } {
+    for entry in ["settings.json", "mcp.json", "extensions", "skills", "prompts", "themes", "SYSTEM.md", "APPEND_SYSTEM.md"] {
+        if there(std.path.join(cwd, ".pi/$entry")) { return true }
+    }
+    let user_skills = std.path.join(home, ".agents/skills")
+    let dir = cwd.clone()
+    while true {
+        let skills = std.path.join(dir, ".agents/skills")
+        if skills != user_skills && there(skills) { return true }
+        let up = parent_dir(dir)
+        if up == dir || up.is_empty() { break }
+        dir = up
+    }
+    false
+}
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+// The saved decision of this folder or its nearest parent.
+fn saved_trust(agent_dir: str, cwd: str) -> Option<bool> needs { std.sys.Fs } {
+    let store = read_or_empty(std.path.join(agent_dir, "trust.json"))
+    let doc = std.json.Value.parse(if store.trim().is_empty() { "{}" } else { store }) catch {
+        std.json.Bad { .. } => return .Some(false)
+    }
+    // Lines that older blood-pi versions saved, "yes|no<TAB>directory", only
+    // ever spoke for that one folder.
+    let old: Option<bool> = .None
+    for line in read_or_empty(std.path.join(agent_dir, "blood-pi-trust")).split("\n") {
+        if line == "no\t$cwd" { old = .Some(false) }
+        if line == "yes\t$cwd" { old = .Some(true) }
+    }
+    let dir = cwd.clone()
+    while true {
+        if doc.get_view(dir) is .Some(v) {
+            if v.as_bool() is .Some(decision) { return .Some(decision) }
+        }
+        if dir == cwd && old.is_some() { return old }
+        let up = parent_dir(dir)
+        if up == dir || up.is_empty() { break }
+        dir = up
+    }
+    .None
+}
+
+// Save decisions; .None removes a folder's own entry.
+pub fn save_trust_entry(agent_dir: str, dir: str, decision: Option<bool>) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(agent_dir, "trust.json")
+    let raw = read_or_empty(path)
+    let doc = std.json.Value.parse(if raw.trim().is_empty() { "{}" } else { raw }) catch {
+        std.json.Bad { .. } => return false
+    }
+    let names: Vec<str> = []
+    match doc {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+        }
+        _ => return false,
+    }
+    if !names.contains(dir) { names.push(dir.clone()) }
+    names.sort()
+    let lines: Vec<str> = []
+    for name in names {
+        let value: Option<bool> = if name == dir {
+            decision
+        } else if doc.get_view(name) is .Some(v) {
+            v.as_bool()
+        } else {
+            .None
+        }
+        if value is .Some(yes) { lines.push("  ${json_string(name.clone())}: $yes") }
+    }
+    let _ = std.sys.Fs.make_dir_all(agent_dir) catch { std.sys.IoError { .. } => () }
+    let body = if lines.is_empty() { "{}\n" } else { "{\n${std.text.join(lines, ",\n")}\n}\n" }
+    let saved = true
+    std.sys.write_text(path, body) catch { std.sys.IoError { .. } => { saved = false } }
+    saved
+}
+
+fn default_project_trust(agent_dir: str) -> str needs { std.sys.Fs } {
+    let doc = std.json.Value.parse(read_or_empty(std.path.join(agent_dir, "settings.json"))) catch {
+        std.json.Bad { .. } => return "ask"
+    }
+    json_str_field(doc, "defaultProjectTrust")
+}
+
+fn read_answer() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let got = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => return "" }
+    if got == 0 { return "" }
+    (buf.to_str() catch { std.Malformed { .. } => "" }).trim().clone()
+}
+
+fn ask_trust(agent_dir: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let up = parent_dir(cwd)
+    std.sys.Stdio.eprintln("Trust project folder?\n$cwd\n\nThis allows blood-pi to load .pi settings and resources, install missing project packages, and execute project extensions and MCP servers.\n")
+    std.sys.Stdio.eprintln("  1) Trust\n  2) Trust parent folder ($up)\n  3) Trust (this session only)\n  4) Do not trust\n  5) Do not trust (this session only)\nChoice [1-5, Enter = 5]:")
+    match read_answer() {
+        "1" => { let _ = save_trust_entry(agent_dir, cwd, .Some(true)); true }
+        "2" => {
+            let _ = save_trust_entry(agent_dir, up, .Some(true))
+            let _ = save_trust_entry(agent_dir, cwd, .None)
+            true
+        }
+        "3" => true,
+        "4" => { let _ = save_trust_entry(agent_dir, cwd, .Some(false)); false }
+        _ => false,
+    }
+}
+
+// Command-line choice, then the saved decision, then defaultProjectTrust.
+// `can_ask` is true only when a person is at the terminal.
+pub fn resolve_project_trust(
+    agent_dir: str,
+    cwd: str,
+    home: str,
+    choice: Option<bool>,
+    can_ask: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, StdioProcSys } {
+    if choice is .Some(c) { return c }
+    let cwd = real_path(cwd)
+    let saved = saved_trust(agent_dir, cwd)
+    if !has_trust_resources(cwd, real_path(home)) { return saved ?? true }
+    if saved is .Some(decision) { return decision }
+    match default_project_trust(agent_dir) {
+        "always" => true,
+        "never" => false,
+        _ => can_ask && ask_trust(agent_dir, cwd),
+    }
+}
+
+// /cd moves to another folder: its own decision applies, and project tools reload.
+pub fn retrust_after_cd(mut s: AppState) needs { std.sys.Fs, StdioProcSys } {
+    // The real folder decides, so a link inside a trusted folder gives no trust.
+    let dir = real_path(std.path.normalize(s.cwd))
+    s.cwd = dir.clone()
+    let fallback = !has_trust_resources(dir, real_path(s.home)) || default_project_trust(s.agent_dir) == "always"
+    distrust_project(mut s)
+    s.no_approve_project = !(saved_trust(s.agent_dir, dir) ?? fallback)
+}
+
+// Stop using the project's files, servers and extensions.
+pub fn distrust_project(mut s: AppState) {
+    s.approve_project = false
+    s.no_approve_project = true
+    s.mcp_tools = []
+    s.mcp_servers_live = []
+    s.mcp_ready = false
+    s.ext_ready = false
+}

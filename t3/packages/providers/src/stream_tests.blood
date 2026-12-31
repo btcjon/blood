@@ -1,0 +1,111 @@
+namespace providers
+
+test "stream_command delivers partial chunk before exit and aborts on cancel" {
+    provide { std.sys.Host } {
+        let cancel_flag = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move cancel_flag)
+        let seen = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move seen)
+        let res = stream_command(
+            "sh",
+            ["-c", "echo chunk1; sleep 5; echo chunk2"],
+            200_000_000,
+            { chunk =>
+                std.sync.Shared.with_mutex(seen, { mut s => s.push(chunk) })
+                if chunk.contains("chunk1") {
+                    std.sync.Shared.with_mutex(cancel_flag, { mut c => c = true })
+                }
+            },
+            { => std.sync.Shared.with_mutex(cancel_flag, { c => c }) },
+        )?
+        let collected = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+        assert res.cancelled
+        assert res.chunks_received >= 1
+        assert collected.contains("chunk1")
+        assert !collected.contains("chunk2")
+    }
+}
+
+test "stream_command waits past poll timeout for delayed first byte" {
+    provide { std.sys.Host } {
+        let seen = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move seen)
+        let res = stream_command(
+            "/bin/sh",
+            ["-c", "sleep 0.8; echo T3_DELAYED_PROVIDER_OK"],
+            150_000_000,
+            { chunk =>
+                std.sync.Shared.with_mutex(seen, { mut s => s.push(chunk) })
+            },
+            { => false },
+        )?
+        let collected = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+        assert !res.cancelled
+        assert res.exit_code == 0
+        assert collected.contains("T3_DELAYED_PROVIDER_OK")
+    }
+}
+
+test "stream_command preserves split multi-byte utf8 across reads" {
+    provide { std.sys.Host } {
+        let seen = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move seen)
+        // Emit UTF-8 bytes for "é" (0xC3 0xA9) split across two writes separated by a pause.
+        let res = stream_command(
+            "/bin/sh",
+            ["-c", "printf 'caf\\303'; sleep 0.25; printf '\\251\\n'"],
+            100_000_000,
+            { chunk =>
+                std.sync.Shared.with_mutex(seen, { mut s => s.push(chunk) })
+            },
+            { => false },
+        )?
+        let collected = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+        assert !res.cancelled
+        assert res.exit_code == 0
+        assert collected.trim() == "café"
+    }
+}
+
+test "stream_command isolates stderr on non-zero exit" {
+    provide { std.sys.Host } {
+        let seen = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move seen)
+        let res = stream_command(
+            "/bin/sh",
+            ["-c", "echo out_ok; echo err_boom >&2; exit 7"],
+            150_000_000,
+            { chunk =>
+                std.sync.Shared.with_mutex(seen, { mut s => s.push(chunk) })
+            },
+            { => false },
+        )?
+        let collected = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+        assert !res.cancelled
+        assert res.exit_code == 7
+        assert collected.contains("out_ok")
+        assert !collected.contains("err_boom")
+        assert res.stderr_output.contains("err_boom")
+    }
+}
+
+test "stream_command_in propagates cwd into spawned process" {
+    provide { std.sys.Host } {
+        let seen = std.sync.Shared.new_mutex<str>("")
+        defer std.sync.Shared.release_mutex(move seen)
+        let res = stream_command_in(
+            "/bin/sh",
+            ["-c", "pwd"],
+            "/tmp",
+            150_000_000,
+            { chunk =>
+                std.sync.Shared.with_mutex(seen, { mut s => s.push(chunk) })
+            },
+            { => false },
+        )?
+        let collected = std.sync.Shared.with_mutex(seen, { s => s.clone() })
+        assert !res.cancelled
+        assert res.exit_code == 0
+        assert collected.contains("/tmp")
+    }
+}

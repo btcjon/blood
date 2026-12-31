@@ -1,0 +1,116 @@
+namespace blood_pi
+
+test "streaming SSE fixtures parse partial text and split tool-call args" {
+    provide { std.sys.SystemFs } {
+        let a_raw = std.sys.Fs.read_text("fixtures/anthropic_stream.sse")?
+        let a_st = StreamState.new("anthropic")
+        let _ = feed_sse_chunk(mut a_st, a_raw)
+        let a_rep = finalize_stream(mut a_st)
+        assert !a_rep.is_error
+        assert a_rep.thinking == "Inspect package manifest."
+        assert a_rep.text == "Let me read that file."
+        assert a_rep.tool_calls.len() == 1
+        assert a_rep.tool_calls[0].id == "toolu_01"
+        assert a_rep.tool_calls[0].name == "read"
+        assert a_rep.tool_calls[0].path == "package.blood"
+        assert a_rep.tokens_in == 18
+        assert a_rep.tokens_out == 34
+
+        let o_raw = std.sys.Fs.read_text("fixtures/openai_stream.sse")?
+        let o_st = StreamState.new("openai")
+        let pos: u64 = 0
+        while pos < o_raw.len() {
+            let next = std.num.min(pos + 23, o_raw.len())
+            let _ = feed_sse_chunk(mut o_st, o_raw[pos..next])
+            pos = next
+        }
+        let o_rep = finalize_stream(mut o_st)
+        assert !o_rep.is_error
+        assert o_rep.text == "Checking workspace..."
+        assert o_rep.tool_calls.len() == 1
+        assert o_rep.tool_calls[0].id == "call_oai_1"
+        assert o_rep.tool_calls[0].path == "main.blood"
+        assert o_rep.tool_calls[0].limit == 5
+        assert o_rep.tokens_in == 22
+        assert o_rep.tokens_out == 19
+
+        let g_raw = std.sys.Fs.read_text("fixtures/gemini_stream.sse")?
+        let g_st = StreamState.new("google")
+        let _ = feed_sse_chunk(mut g_st, g_raw)
+        let g_rep = finalize_stream(mut g_st)
+        assert !g_rep.is_error
+        assert g_rep.text == "Reading the file now."
+        assert g_rep.tool_calls.len() == 1
+        assert g_rep.tool_calls[0].name == "read"
+        assert g_rep.tool_calls[0].path == "package.blood"
+        assert g_rep.tool_calls[0].offset == 1
+        assert g_rep.tool_calls[0].limit == 3
+        assert g_rep.tokens_in == 14
+        assert g_rep.tokens_out == 21
+    }
+}
+
+test "streaming SSE error fixtures and cancellation preserve partial text" {
+    provide { std.sys.SystemFs } {
+        let ae = std.sys.Fs.read_text("fixtures/anthropic_error.sse")?
+        let ast = StreamState.new("anthropic")
+        let _ = feed_sse_chunk(mut ast, ae)
+        let ar = finalize_stream(mut ast)
+        assert ar.is_error
+        assert ar.text.contains("synthetic overload")
+
+        let oe = std.sys.Fs.read_text("fixtures/openai_error.sse")?
+        let ost = StreamState.new("openai")
+        let _ = feed_sse_chunk(mut ost, oe)
+        let orep = finalize_stream(mut ost)
+        assert orep.is_error
+        assert orep.text.contains("synthetic rate limit")
+
+        let ge = std.sys.Fs.read_text("fixtures/gemini_error.sse")?
+        let gst = StreamState.new("google")
+        let _ = feed_sse_chunk(mut gst, ge)
+        let grep = finalize_stream(mut gst)
+        assert grep.is_error
+        assert grep.text.contains("synthetic gemini outage")
+
+        let cst = StreamState.new("openai")
+        let _ = feed_sse_chunk(mut cst, "data: {\"choices\":[{\"delta\":{\"content\":\"kept \"}}]}\n\n")
+        let _ = feed_sse_chunk(mut cst, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_inc\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]}}]}\n\n")
+        cancel_stream(mut cst)
+        let _ = feed_sse_chunk(mut cst, "data: {\"choices\":[{\"delta\":{\"content\":\"dropped\"}}]}\n\n")
+        let crep = finalize_stream(mut cst)
+        assert !crep.is_error
+        assert crep.text == "kept "
+        assert crep.tool_calls.is_empty()
+        assert crep.stop_reason == "cancelled"
+    }
+}
+
+test "streaming complete tool-result round trip builds valid turn-2 payloads" {
+    provide { std.sys.MemFs, std.sys.Process.Test, StdioProcSys } {
+        let _ = tool_write("/repo", "package.blood", "Package { name: \"demo\" }\n")
+
+        let s = AppState.new("/repo", "anthropic", "claude-sonnet-4-5")
+        let _ = s.add_message(.User, "read package.blood")
+        let tc = ToolCall { id: "toolu_01", name: "read", path: "package.blood" }
+        let _ = s.add_message(.Assistant, "Let me read it.", "", .Some(tc.clone()), [tc.clone()])
+        let tr = execute_tool("/repo", tc)
+        assert !tr.is_error
+        assert tr.output.contains("demo")
+        let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+        let active = branch_path(s.messages.view_of(), s.branch_head)
+
+        let a_p2 = build_anthropic_payload(s, active.view_of(), true)
+        assert a_p2.contains("\"tool_result\"")
+        assert a_p2.contains("\"toolu_01\"")
+        assert a_p2.contains("demo")
+
+        let o_p2 = build_openai_payload(s, active.view_of(), true)
+        assert o_p2.contains("\"role\":\"tool\"")
+        assert o_p2.contains("\"tool_call_id\":\"toolu_01\"")
+
+        let g_p2 = build_gemini_payload(s, active.view_of())
+        assert g_p2.contains("\"functionResponse\"")
+        assert g_p2.contains("demo")
+    }
+}

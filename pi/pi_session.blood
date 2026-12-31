@@ -1,0 +1,738 @@
+namespace blood_pi
+
+// Official pi session files (version 3 JSONL). Saving only appends, so entries
+// blood-pi does not model (labels, extension data, system patches) survive.
+
+// pi's directory name for a project: "--Users-me-project--".
+pub fn session_slug(cwd: str) -> str {
+    let body = if cwd.starts_with("/") { cwd[1..cwd.len()].clone() } else { cwd.clone() }
+    "--${body.replace("/", "-").replace("\\", "-").replace(":", "-")}--"
+}
+
+fn legacy_session_slug(cwd: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(cwd.len())
+    for i in 0..cwd.len() {
+        let b = cwd.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "default" }
+    if s.is_empty() { "default" } else { s }
+}
+
+pub fn new_session_id() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    // A time-ordered (version 7) UUID, as pi makes: milliseconds first.
+    let script = "t=$$(printf '%012x' $$(( $$(date +%s) * 1000 ))); u=$$(uuidgen | tr 'A-F' 'a-f'); printf '%.8s-%s-7%s' \"$$t\" \"$${t#????????}\" \"$${u#???????????????}\""
+    for a in ["-c", script] { std.sys.arg(mut cmd, a) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "session-${std.sys.Process.pid()}" }
+    let id = res.stdout.trim().clone()
+    if id.is_empty() { "session-${std.sys.Process.pid()}" } else { id }
+}
+
+pub fn refresh_clock(mut s: AppState) needs { std.sys.Process } {
+    let cmd = std.sys.command("date")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "+%Y-%m-%dT%H:%M:%S.000Z %s")
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    let parts = res.stdout.trim().split(" ")
+    if parts.len() != 2 { return }
+    s.clock_iso = parts[0].clone()
+    let secs = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    s.clock_ms = secs * 1000
+    if s.entry_nonce == "bp" {
+        s.entry_nonce = "bp${parts[1]}-${std.sys.Process.pid()}"
+    }
+}
+
+pub fn is_pi_session(raw: str) -> bool {
+    let lines = raw.split("\n")
+    if lines.is_empty() { return false }
+    let head = std.json.Value.parse(lines[0]) catch { std.json.Bad { .. } => return false }
+    json_str_field(head, "type") == "session"
+}
+
+fn entry_id_of(s: AppState, m: Message) -> str {
+    if !m.entry_id.is_empty() { return m.entry_id.clone() }
+    "${s.entry_nonce}-${m.id}"
+}
+
+fn write_text_block(mut w: std.json.Writer, text: str) {
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+}
+
+fn write_tool_call(mut w: std.json.Writer, tc: ToolCall) {
+    w.begin_object()
+    w.field_str("type", "toolCall")
+    w.field_str("id", tc.id)
+    w.field_str("name", tc.name)
+    if !tc.args_json.is_empty() {
+        // Swapped for the raw object after the line is written.
+        w.field_str("arguments", "@args:${tc.id}")
+        w.end_object()
+        return
+    }
+    w.key("arguments")
+    w.begin_object()
+    if !tc.path.is_empty() { w.field_str("path", tc.path) }
+    if !tc.content.is_empty() { w.field_str("content", tc.content) }
+    if !tc.old_text.is_empty() { w.field_str("oldText", tc.old_text) }
+    if !tc.new_text.is_empty() { w.field_str("newText", tc.new_text) }
+    if !tc.command.is_empty() { w.field_str("command", tc.command) }
+    if !tc.pattern.is_empty() { w.field_str("pattern", tc.pattern) }
+    if tc.offset > 0 { w.field_u64("offset", tc.offset) }
+    if tc.limit > 0 { w.field_u64("limit", tc.limit) }
+    w.end_object()
+    w.end_object()
+}
+
+fn calls_of(m: Message) -> Vec<ToolCall> {
+    if !m.tool_calls.is_empty() { return m.tool_calls.clone() }
+    let out: Vec<ToolCall> = []
+    if m.tool_call is .Some(tc) { out.push(tc.clone()) }
+    out
+}
+
+fn compaction_line(s: AppState, m: Message, parent: str, first_kept: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "compaction")
+    w.field_str("id", entry_id_of(s, m))
+    w.key("parentId")
+    if parent.is_empty() { w.null() } else { w.str(parent) }
+    w.field_str("timestamp", s.clock_iso)
+    w.field_str("summary", json_member_str(m.compaction, "summary"))
+    w.field_str("firstKeptEntryId", first_kept)
+    w.field_u64("tokensBefore", std.num.parse_u64(json_member(m.compaction, "tokensBefore")) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 })
+    w.field_str("details", "@details")
+    w.end_object()
+    let details = json_member(m.compaction, "details")
+    w.finish().replace("\"@details\"", if details.is_empty() { "{}" } else { details })
+}
+
+// pi keeps what a codemode script stored in its own entry ahead of the result.
+fn entry_line(s: AppState, m: Message, parent: str, call_ids: [str]) -> str {
+    if m.tool_result is .Some(tr) {
+        if !tr.store.is_empty() {
+            let id = "${entry_id_of(s, m)}s"
+            let above = if parent.is_empty() { "null" } else { json_string(parent) }
+            let stored = "{\"type\":\"custom\",\"id\":${json_string(id)},\"parentId\":$above,\"timestamp\":${json_string(s.clock_iso)},\"customType\":\"codemode-store\",\"data\":${tr.store}}"
+            return "$stored\n${message_line(s, m, id, call_ids)}"
+        }
+    }
+    message_line(s, m, parent, call_ids)
+}
+
+fn message_line(s: AppState, m: Message, parent: str, call_ids: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let paired = if m.tool_result is .Some(tr) { !tr.tool_call_id.is_empty() && has_str(call_ids, tr.tool_call_id) } else { false }
+    let note = m.role == .System || (m.role == .Tool && !paired)
+    w.field_str("type", if note { "custom" } else { "message" })
+    w.field_str("id", entry_id_of(s, m))
+    w.key("parentId")
+    if parent.is_empty() { w.null() } else { w.str(parent) }
+    w.field_str("timestamp", s.clock_iso)
+    if note {
+        w.field_str("customType", "blood-pi-note")
+        w.key("data")
+        w.begin_object()
+        w.field_str("content", m.content)
+        if m.tool_result is .Some(tr) {
+            w.field_str("toolName", tr.name)
+        }
+        w.end_object()
+        w.end_object()
+        return w.finish()
+    }
+    w.key("message")
+    w.begin_object()
+    if m.bash is .Some(b) {
+        w.field_str("role", "bashExecution")
+        w.field_str("command", b.command)
+        w.field_str("output", b.output)
+        if !b.cancelled { w.field_u64("exitCode", b.exit_code) }
+        w.key("cancelled")
+        w.bool(b.cancelled)
+        w.key("truncated")
+        w.bool(b.truncated)
+        if !b.full_output_path.is_empty() { w.field_str("fullOutputPath", b.full_output_path) }
+        w.field_u64("timestamp", s.clock_ms)
+        w.end_object()
+        w.end_object()
+        return w.finish()
+    }
+    match m.role {
+        .Tool => {
+            w.field_str("role", "toolResult")
+            if m.tool_result is .Some(tr) {
+                w.field_str("toolCallId", tr.tool_call_id)
+                w.field_str("toolName", tr.name)
+                w.key("isError")
+                w.bool(tr.is_error)
+            }
+            w.key("content")
+            w.begin_array()
+            write_text_block(mut w, m.content)
+            for img in m.images {
+                w.begin_object()
+                w.field_str("type", "image")
+                w.field_str("data", image_data(img))
+                w.field_str("mimeType", image_media_type(img))
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .Assistant => {
+            w.field_str("role", "assistant")
+            w.key("content")
+            w.begin_array()
+            write_thinking_blocks(mut w, m)
+            if !m.content.is_empty() { write_text_block(mut w, m.content) }
+            let calls = calls_of(m)
+            for tc in calls { write_tool_call(mut w, tc) }
+            w.end_array()
+            let (wrote_by, wrote_model) = reply_origin(s, m)
+            w.field_str("api", pi_api_name(s, wrote_by, wrote_model))
+            w.field_str("provider", wrote_by)
+            w.field_str("model", wrote_model)
+            if !m.signature.is_empty() { w.field_str("bpSignature", m.signature) }
+            w.field_str("stopReason", if !m.stop_reason.is_empty() { m.stop_reason.clone() } else if calls.is_empty() { "stop" } else { "toolUse" })
+            if !m.error_message.is_empty() { w.field_str("errorMessage", m.error_message) }
+            w.field_str("usage", "@usage:${m.id}")
+        }
+        _ => {
+            w.field_str("role", "user")
+            w.key("content")
+            if m.images.is_empty() {
+                w.str(m.content)
+            } else {
+                w.begin_array()
+                write_text_block(mut w, m.content)
+                for img in m.images {
+                    w.begin_object()
+                    w.field_str("type", "image")
+                    w.field_str("data", image_data(img))
+                    w.field_str("mimeType", image_media_type(img))
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            if !m.codex_turn_id.is_empty() { w.field_str("codexTurnId", m.codex_turn_id) }
+        }
+    }
+    w.field_u64("timestamp", s.clock_ms)
+    w.end_object()
+    w.end_object()
+    let line = w.finish()
+    for tc in calls_of(m) {
+        if !tc.args_json.is_empty() { line = line.replace("\"@args:${tc.id}\"", tc.args_json) }
+    }
+    if m.role == .Assistant { line = line.replace("\"@usage:${m.id}\"", usage_json(s, m)) }
+    line
+}
+
+// The provider and model that wrote an assistant message.
+fn reply_origin(s: AppState, m: Message) -> (str, str) {
+    let model = if m.model.is_empty() { s.model.clone() } else { m.model.clone() }
+    let slash = m.origin.find("/") catch { NotFound { .. } => return (s.provider.clone(), model) }
+    (m.origin[0..slash].clone(), m.origin[(slash + 1)..m.origin.len()].clone())
+}
+
+// pi's usage record. Costs are dollars; the split is priced per part.
+fn usage_json(s: AppState, m: Message) -> str {
+    let (provider, model) = reply_origin(s, m)
+    let info = model_info(s.models_json, provider, model)
+    let priced = m.cost > 0
+    let cin: u64 = if priced { usage_cost(info, m.tokens_in, 0, 0, 0) } else { 0 }
+    let cout: u64 = if priced { usage_cost(info, 0, m.tokens_out, 0, 0) } else { 0 }
+    let cread: u64 = if priced { usage_cost(info, 0, 0, m.cache_read, 0) } else { 0 }
+    let cwrite: u64 = if priced { usage_cost(info, 0, 0, 0, m.cache_write) } else { 0 }
+    let total = m.tokens_in + m.tokens_out + m.cache_read + m.cache_write
+    "{\"input\":${m.tokens_in},\"output\":${m.tokens_out},\"cacheRead\":${m.cache_read},\"cacheWrite\":${m.cache_write},\"totalTokens\":$total,\"cost\":{\"input\":${dollars_text(cin)},\"output\":${dollars_text(cout)},\"cacheRead\":${dollars_text(cread)},\"cacheWrite\":${dollars_text(cwrite)},\"total\":${dollars_text(m.cost)}}}"
+}
+
+fn thinking_block(mut w: std.json.Writer, text: str, signature: str, redacted: bool) {
+    w.begin_object()
+    w.field_str("type", "thinking")
+    w.field_str("thinking", text)
+    if !signature.is_empty() { w.field_str("thinkingSignature", signature) }
+    if redacted {
+        w.key("redacted")
+        w.bool(true)
+    }
+    w.end_object()
+}
+
+// One block per signed item, the way pi stores them.
+fn write_thinking_blocks(mut w: std.json.Writer, m: Message) {
+    if m.signature.starts_with("[{") {
+        let doc = std.json.Value.parse(m.signature) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let wrote_text = false
+        for i in 0..doc.len() {
+            let .Some(item) = doc.at_view(i) else { continue }
+            match json_str_field(item, "type") {
+                "thinking" => {
+                    thinking_block(mut w, json_str_field(item, "thinking"), json_str_field(item, "signature"), false)
+                    wrote_text = true
+                }
+                "redacted_thinking" => thinking_block(mut w, "[Reasoning redacted]", json_str_field(item, "data"), true),
+                _ => {
+                    thinking_block(mut w, if wrote_text { "" } else { m.thinking.clone() }, item.encode(), false)
+                    wrote_text = true
+                }
+            }
+        }
+        if wrote_text || m.thinking.is_empty() { return }
+    }
+    if !m.thinking.is_empty() {
+        let field = if m.signature.starts_with("reasoning") { m.signature.clone() } else { "" }
+        thinking_block(mut w, m.thinking, field, false)
+    }
+}
+
+// Rebuild replay data from a session pi wrote.
+fn signature_from_blocks(content: std.json.Value, api: str) -> str {
+    let items: Vec<str> = []
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        if json_str_field(b, "type") != "thinking" { continue }
+        let signature = json_str_field(b, "thinkingSignature")
+        if signature.is_empty() { continue }
+        if api == "anthropic-messages" {
+            if json_bool_field(b.to_owned(), "redacted") ?? false {
+                items.push("{\"type\":\"redacted_thinking\",\"data\":${json_string(signature)}}")
+            } else {
+                items.push("{\"type\":\"thinking\",\"thinking\":${json_string(json_str_field(b, "thinking"))},\"signature\":${json_string(signature)}}")
+            }
+        } else if signature.starts_with("{") {
+            items.push(signature)
+        } else if signature.starts_with("reasoning") {
+            return signature
+        }
+    }
+    if items.is_empty() { "" } else { "[${std.text.join(items, ",")}]" }
+}
+
+fn pi_api_name(s: AppState, provider: str, model: str) -> str {
+    if provider == "codex" { return "openai-codex-responses" }
+    let api = model_info(s.models_json, provider, model).api
+    if api.is_empty() { "openai-completions" } else { api }
+}
+
+fn has_str(list: [str], want: str) -> bool {
+    for x in list {
+        if x == want { return true }
+    }
+    false
+}
+
+fn state_line(s: AppState, id: str, parent: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "custom")
+    w.field_str("id", id)
+    w.key("parentId")
+    if parent.is_empty() { w.null() } else { w.str(parent) }
+    w.field_str("timestamp", s.clock_iso)
+    w.field_str("customType", "blood-pi")
+    w.key("data")
+    w.begin_object()
+    w.field_str("provider", s.provider)
+    w.field_str("model", s.model)
+    w.field_str("codexThreadId", s.codex_thread_id)
+    w.field_str("name", s.session_name)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// The full file text after adding whatever `old` does not hold yet.
+pub fn append_pi_session(old: str, s: AppState) -> str {
+    let out = old.clone()
+    let have: Vec<str> = []
+    let leaf = ""
+    let last_state = ""
+    if out.is_empty() {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "session")
+        w.field_u64("version", 3)
+        w.field_str("id", s.session_id)
+        w.field_str("timestamp", s.clock_iso)
+        w.field_str("cwd", s.cwd)
+        if !s.parent_session.is_empty() { w.field_str("parentSession", s.parent_session) }
+        w.end_object()
+        out = w.finish()
+        out.push("\n")
+    } else {
+        for line in old.split("\n") {
+            let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+            if json_str_field(v, "type") == "session" { continue }
+            let id = json_str_field(v, "id")
+            if id.is_empty() { continue }
+            have.push(id.clone())
+            leaf = id
+            if json_str_field(v, "customType") == "blood-pi" {
+                if v.get_view("data") is .Some(d) {
+                    last_state = "${json_str_field(d, "provider")}\t${json_str_field(d, "model")}\t${json_str_field(d, "codexThreadId")}\t${json_str_field(d, "name")}"
+                }
+            }
+        }
+        if !out.ends_with("\n") { out.push("\n") }
+    }
+    // Every branch is kept, as pi keeps the whole tree.
+    let call_ids: Vec<str> = []
+    let ids: Map<u64, str> = Map.new<u64, str>()
+    for m in s.messages {
+        for tc in calls_of(m) { call_ids.push(tc.id.clone()) }
+        ids.insert(m.id, entry_id_of(s, m))
+    }
+    // pi records the model and thinking level as entries on the path, so they
+    // go in front of the first new message after a change.
+    let pending = state_changes(old, s)
+    for m in s.messages {
+        let id = entry_id_of(s, m)
+        if has_str(have.view_of(), id) { continue }
+        // A dropped retry placeholder has nothing to keep.
+        let empty = m.role == .Assistant && m.content.is_empty() && m.thinking.is_empty() && calls_of(m).is_empty() && m.stop_reason.is_empty()
+        if empty && m.id != s.branch_head { continue }
+        let parent = (ids.lookup(m.parent_id) ?? "").clone()
+        for change in pending {
+            let cid = fresh_id(s, have.view_of())
+            out.push(change_line(s, change, cid, parent))
+            out.push("\n")
+            have.push(cid.clone())
+            parent = cid.clone()
+        }
+        pending = []
+        if m.compaction.is_empty() {
+            out.push(entry_line(s, m, parent, call_ids.view_of()))
+        } else {
+            let first = std.num.parse_u64(json_member(m.compaction, "firstKeptId")) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            out.push(compaction_line(s, m, parent, ids.lookup(first) ?? ""))
+        }
+        out.push("\n")
+        have.push(id.clone())
+        leaf = id
+    }
+    let parent = (ids.lookup(s.branch_head) ?? "").clone()
+    let changed = !pending.is_empty()
+    for change in pending {
+        let cid = fresh_id(s, have.view_of())
+        out.push(change_line(s, change, cid, parent))
+        out.push("\n")
+        have.push(cid.clone())
+        parent = cid.clone()
+        leaf = cid.clone()
+    }
+    let state = "${s.provider}\t${s.model}\t${s.codex_thread_id}\t${s.session_name}"
+    // pi resumes at the last entry, so record the head whenever it is not last.
+    let at_head = leaf == parent || last_state_points_at(out, leaf, parent)
+    if state != last_state || !at_head || changed {
+        let id = fresh_id(s, have.view_of())
+        out.push(state_line(s, id, parent))
+        out.push("\n")
+    }
+    out
+}
+
+fn fresh_id(s: AppState, have: [str]) -> str {
+    let n = have.len()
+    let id = "${s.entry_nonce}-s$n"
+    while has_str(have, id) {
+        n += 1
+        id = "${s.entry_nonce}-s$n"
+    }
+    id
+}
+
+// "model" / "thinking" for whatever differs from what the file last recorded.
+fn state_changes(old: str, s: AppState) -> Vec<str> {
+    let model = ""
+    let level = ""
+    for line in old.split("\n") {
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+        match json_str_field(v, "type") {
+            "model_change" => model = "${json_str_field(v, "provider")}/${json_str_field(v, "modelId")}",
+            "thinking_level_change" => level = json_str_field(v, "thinkingLevel"),
+            "message" => {
+                if v.get_view("message") is .Some(m) {
+                    if json_str_field(m, "role") == "assistant" { model = "${json_str_field(m, "provider")}/${json_str_field(m, "model")}" }
+                }
+            }
+            _ => (),
+        }
+    }
+    let out: Vec<str> = []
+    if model != "${s.provider}/${s.model}" { out.push("model") }
+    if level != thinking_label(s) { out.push("thinking") }
+    out
+}
+
+pub fn thinking_label(s: AppState) -> str {
+    if s.reasoning_effort.is_empty() { "off" } else { s.reasoning_effort.clone() }
+}
+
+fn change_line(s: AppState, kind: str, id: str, parent: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", if kind == "model" { "model_change" } else { "thinking_level_change" })
+    w.field_str("id", id)
+    w.key("parentId")
+    if parent.is_empty() { w.null() } else { w.str(parent) }
+    w.field_str("timestamp", s.clock_iso)
+    if kind == "model" {
+        w.field_str("provider", s.provider)
+        w.field_str("modelId", s.model)
+    } else {
+        w.field_str("thinkingLevel", thinking_label(s))
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn last_state_points_at(raw: str, leaf: str, parent: str) -> bool {
+    for line in raw.split("\n") {
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+        if json_str_field(v, "id") == leaf && json_str_field(v, "customType") == "blood-pi" {
+            return json_str_field(v, "parentId") == parent
+        }
+    }
+    false
+}
+
+fn block_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text.clone() }
+    let out = ""
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        if json_str_field(b, "type") == "text" { out.push(json_str_field(b, "text")) }
+    }
+    out
+}
+
+fn call_from_block(b: std.json.Value) -> ToolCall {
+    let args: std.json.Value = std.json.Value.Null
+    if b.get_view("arguments") is .Some(a) { args = a.to_owned() }
+    let tc = tool_call_from_json(json_str_field(b, "id"), json_str_field(b, "name"), args)
+    if tc.old_text.is_empty() { tc.old_text = json_str_field(args, "oldText") }
+    if tc.new_text.is_empty() { tc.new_text = json_str_field(args, "newText") }
+    if args.get_view("edits") is .Some(edits) {
+        if edits.at_view(0) is .Some(first) {
+            tc.old_text = json_str_field(first, "oldText")
+            tc.new_text = json_str_field(first, "newText")
+        }
+    }
+    tc
+}
+
+fn push_entry(mut s: AppState, m: Message) -> u64 {
+    let copy = m.clone()
+    let id = s.next_id
+    copy.id = id
+    s.next_id += 1
+    s.messages.push(copy.clone())
+    id
+}
+
+fn blank(role: Role, parent: u64, entry_id: str, content: str) -> Message {
+    Message { id: 0, parent_id: parent, role, content: content.clone(), entry_id: entry_id.clone() }
+}
+
+// What the model is told about a user-run command, in pi's words.
+pub fn bash_context_text(b: BashRecord) -> str {
+    let text = "Ran `${b.command}`\n"
+    if b.output.is_empty() { text.push("(no output)") } else { text.push("```\n${b.output}\n```") }
+    if b.cancelled {
+        text.push("\n\n(command cancelled)")
+    } else if b.exit_code != 0 {
+        text.push("\n\nCommand exited with code ${b.exit_code}")
+    }
+    if b.truncated && !b.full_output_path.is_empty() { text.push("\n\n[Output truncated. Full output: ${b.full_output_path}]") }
+    text
+}
+
+// Load a pi session file into the state. The head is the last entry in the file.
+pub fn decode_pi_session(raw: str, mut s: AppState) -> bool {
+    let lines = raw.split("\n")
+    if !is_pi_session(raw) { return false }
+    let head = std.json.Value.parse(lines[0]) catch { std.json.Bad { .. } => return false }
+    s.session_id = json_str_field(head, "id")
+    s.session_name = ""
+    s.codex_thread_id = ""
+    s.codex_fork_from = ""
+    s.messages.clear()
+    s.next_id = 1
+    s.tokens_in = 0
+    s.tokens_out = 0
+    s.cache_read = 0
+    s.cache_write = 0
+    s.cost = 0
+    // entry id -> message that a child of that entry hangs from
+    let at: Map<str, u64> = Map.new<str, u64>()
+    let leaf: u64 = 0
+    let pending_store = ""
+    for i in 1..lines.len() {
+        let v = std.json.Value.parse(lines[i]) catch { std.json.Bad { .. } => continue }
+        let id = json_str_field(v, "id")
+        if id.is_empty() { continue }
+        let parent = at.lookup(json_str_field(v, "parentId")) ?? 0u64
+        let node = parent
+        match json_str_field(v, "type") {
+            "message" => {
+                let .Some(body) = v.get_view("message") else { continue }
+                let empty: std.json.Value = std.json.Value.Null
+                let content: std.json.Value = empty
+                if body.get_view("content") is .Some(c) { content = c.to_owned() }
+                match json_str_field(body, "role") {
+                    "user" => {
+                        let m = blank(.User, parent, id.clone(), block_text(content))
+                        m.codex_turn_id = json_str_field(body, "codexTurnId")
+                        for j in 0..content.len() {
+                            let .Some(b) = content.at_view(j) else { continue }
+                            if json_str_field(b, "type") == "image" {
+                                m.images.push("${json_str_field(b, "mimeType")};${json_str_field(b, "data")}")
+                            }
+                        }
+                        node = push_entry(mut s, m)
+                    }
+                    "assistant" => {
+                        let m = blank(.Assistant, parent, id.clone(), block_text(content))
+                        for j in 0..content.len() {
+                            let .Some(b) = content.at_view(j) else { continue }
+                            match json_str_field(b, "type") {
+                                "thinking" => m.thinking.push(json_str_field(b, "thinking")),
+                                "toolCall" => m.tool_calls.push(call_from_block(b)),
+                                _ => (),
+                            }
+                        }
+                        if !m.tool_calls.is_empty() { m.tool_call = .Some(m.tool_calls[0].clone()) }
+                        m.model = json_str_field(body, "model")
+                        let why = json_str_field(body, "stopReason")
+                        if why == "error" || why == "aborted" {
+                            m.stop_reason = why
+                            m.error_message = json_str_field(body, "errorMessage")
+                        }
+                        let prov = json_str_field(body, "provider")
+                        if !prov.is_empty() { s.provider = prov.clone() }
+                        if !m.model.is_empty() { s.model = m.model.clone() }
+                        if body.get_view("usage") is .Some(u) {
+                            m.tokens_in = json_u64_field(u, "input")
+                            m.tokens_out = json_u64_field(u, "output")
+                            m.cache_read = json_u64_field(u, "cacheRead")
+                            m.cache_write = json_u64_field(u, "cacheWrite")
+                            if u.get_view("cost") is .Some(c) {
+                                if c.get_view("total") is .Some(total) { m.cost = dollars_to_pico(total.encode()) }
+                            }
+                        }
+                        if !prov.is_empty() && !m.model.is_empty() { m.origin = "$prov/${m.model}" }
+                        m.signature = json_str_field(body, "bpSignature")
+                        if m.signature.is_empty() { m.signature = signature_from_blocks(content, json_str_field(body, "api")) }
+                        s.cache_read += m.cache_read
+                        s.cache_write += m.cache_write
+                        s.cost += m.cost
+                        s.tokens_in += m.tokens_in
+                        s.tokens_out += m.tokens_out
+                        node = push_entry(mut s, m)
+                    }
+                    "toolResult" => {
+                        let text = block_text(content)
+                        let m = blank(.Tool, parent, id.clone(), text.clone())
+                        m.tool_result = .Some(ToolResult {
+                            tool_call_id: json_str_field(body, "toolCallId"),
+                            name: json_str_field(body, "toolName"),
+                            output: text,
+                            is_error: json_bool_field(body, "isError") ?? false,
+                        })
+                        for i in 0..content.len() {
+                            let .Some(c) = content.at_view(i) else { continue }
+                            if json_str_field(c, "type") == "image" {
+                                m.images.push("${json_str_field(c, "mimeType")};${json_str_field(c, "data")}")
+                            }
+                        }
+                        if m.tool_result is .Some(tr) {
+                            let with = tr.clone()
+                            with.images = m.images.clone()
+                            m.tool_result = .Some(with)
+                        }
+                        if m.tool_result is .Some(tr) {
+                            let with = tr.clone()
+                            // A script's stored values are an entry of their own, just before.
+                            if with.name == "codemode" {
+                                with.store = pending_store.clone()
+                                pending_store = ""
+                            }
+                            m.tool_result = .Some(with)
+                        }
+                        node = push_entry(mut s, m)
+                    }
+                    "bashExecution" => {
+                        let record = BashRecord {
+                            command: json_str_field(body, "command"),
+                            output: json_str_field(body, "output"),
+                            exit_code: json_u64_field(body, "exitCode"),
+                            cancelled: json_bool_field(body, "cancelled") ?? false,
+                            truncated: json_bool_field(body, "truncated") ?? false,
+                            full_output_path: json_str_field(body, "fullOutputPath"),
+                        }
+                        let m = blank(.User, parent, id.clone(), bash_context_text(record))
+                        m.bash = .Some(record)
+                        node = push_entry(mut s, m)
+                    }
+                    _ => (),
+                }
+            }
+            "compaction" => {
+                let summary = json_str_field(v, "summary")
+                let first_kept = json_str_field(v, "firstKeptEntryId")
+                let first: u64 = 0
+                for j in 0..s.messages.len() {
+                    if s.messages[j].entry_id == first_kept { first = s.messages[j].id }
+                }
+                let details = if v.get_view("details") is .Some(d) { d.encode() } else { "{}" }
+                let tokens = if v.get_view("tokensBefore") is .Some(t) { t.encode() } else { "0" }
+                let marker = blank(.User, parent, id.clone(), "$SUMMARY_PREFIX\n\n<summary>\n$summary\n</summary>")
+                marker.compaction = "{\"summary\":${json_string(summary.clone())},\"firstKeptId\":$first,\"tokensBefore\":$tokens,\"details\":$details}"
+                node = push_entry(mut s, marker)
+            }
+            "branch_summary" => {
+                let text = "Summary of an abandoned branch:\n${json_str_field(v, "summary")}"
+                node = push_entry(mut s, blank(.User, parent, id.clone(), text))
+            }
+            "custom_message" => {
+                let text = if v.get_view("content") is .Some(c) { block_text(c) } else { "" }
+                node = push_entry(mut s, blank(.User, parent, id.clone(), text))
+            }
+            "custom" => {
+                let kind = json_str_field(v, "customType")
+                if v.get_view("data") is .Some(d) {
+                    if kind == "codemode-store" {
+                        pending_store = std.json.encode<std.json.Value>(d.to_owned())
+                    } else if kind == "blood-pi-note" {
+                        node = push_entry(mut s, blank(.System, parent, id.clone(), json_str_field(d, "content")))
+                    } else if kind == "blood-pi" {
+                        s.provider = json_str_field(d, "provider")
+                        s.model = json_str_field(d, "model")
+                        s.codex_thread_id = json_str_field(d, "codexThreadId")
+                        s.session_name = json_str_field(d, "name")
+                    }
+                }
+            }
+            "model_change" => {
+                s.provider = json_str_field(v, "provider")
+                s.model = json_str_field(v, "modelId")
+            }
+            "thinking_level_change" => s.reasoning_effort = json_str_field(v, "thinkingLevel"),
+            "session_info" => s.session_name = json_str_field(v, "name"),
+            _ => (),
+        }
+        at.insert(id.clone(), node)
+        leaf = node
+    }
+    s.branch_head = leaf
+    true
+}

@@ -1,0 +1,3 @@
+data: {"id":"chatcmpl_err","choices":[{"index":0,"delta":{"content":"Halfway "},"finish_reason":null}]}
+
+data: {"error":{"message":"synthetic rate limit"}}

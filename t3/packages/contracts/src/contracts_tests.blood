@@ -1,0 +1,32 @@
+namespace contracts
+
+test "command accessors return ids" {
+    let cmd = ThreadCommand.CreateThread {
+        command_id: "cmd-1"
+        thread_id: "thr-1"
+        workspace_path: "/tmp/repo"
+        provider_instance_id: "inst-claude-1"
+        permission_mode: .Ask
+    }
+    assert cmd.command_id() == "cmd-1"
+    assert cmd.thread_id() == "thr-1"
+}
+
+test "default provider capabilities enable core features" {
+    let caps = ProviderCapabilities {}
+    assert caps.streaming
+    assert caps.tool_approvals
+    assert caps.mid_thread_handoff
+    assert caps.git_worktree
+}
+
+test "json roundtrip for ThreadCommand" {
+    let cmd = ThreadCommand.SendUserMessage {
+        command_id: "cmd-json-1"
+        thread_id: "thr-42"
+        body: "Implement outbox worker"
+    }
+    let encoded = encode_command(cmd.clone())
+    let decoded = decode_command(encoded)?
+    assert decoded == cmd
+}

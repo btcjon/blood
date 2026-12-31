@@ -1,0 +1,1822 @@
+namespace formats
+
+pub struct FormatReport {
+    format_name: str,
+    category: str,
+    detail: str,
+    size_bytes: u64,
+    limitation: str,
+}
+
+pub struct PngHeader {
+    width: u64,
+    height: u64,
+    bit_depth: u64,
+    color_type: u64,
+    size_bytes: u64,
+}
+
+pub struct ImageDiffReport {
+    a_format: str,
+    b_format: str,
+    dimension_match: bool,
+    decoded_ok: bool,
+    total_pixels: u64,
+    exact_pixels: u64,
+    mismatched_pixels: u64,
+    max_delta: u8,
+    pixel_parity_pct: u64,
+    detail: str,
+    limitation: str,
+}
+
+pub fn has_prefix(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() + (data[off + 1].to_u64() * 256)
+}
+
+pub fn read_u16_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() * 256) + data[off + 1].to_u64()
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        + (data[off + 1].to_u64() * 256)
+        + (data[off + 2].to_u64() * 65536)
+        + (data[off + 3].to_u64() * 16777216)
+}
+
+pub fn read_u32_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() * 16777216)
+        + (data[off + 1].to_u64() * 65536)
+        + (data[off + 2].to_u64() * 256)
+        + data[off + 3].to_u64()
+}
+
+test "Mach-O ARM64 command metadata and truncation" {
+    let data: Vec<u8> = []
+    for _ in 0..40u64 { data.push(0) }
+    data[0] = 0xCF; data[1] = 0xFA; data[2] = 0xED; data[3] = 0xFE
+    data[4] = 0x0C; data[7] = 0x01 // CPU_TYPE_ARM64
+    data[16] = 1; data[20] = 8 // one eight-byte command
+    data[32] = 0x1B; data[36] = 8
+    let complete = inspect_native_sections(data)
+    assert complete.detail.contains("arm64; 1/1 cmds")
+    assert !complete.detail.contains("truncated")
+    data[20] = 16 // declared command area exceeds available bytes
+    let short = inspect_native_sections(data)
+    assert short.detail.contains("truncated")
+    data[20] = 8
+    data[16] = 2 // second command is missing
+    let missing = inspect_native_sections(data)
+    assert missing.detail.contains("1/2 cmds (truncated)")
+}
+
+priv fn elf_machine_name(m: u64) -> str {
+    if m == 0x3E { "x86_64" }
+    else if m == 0xB7 { "arm64" }
+    else if m == 0x03 { "x86" }
+    else if m == 0xF3 { "riscv" }
+    else { "machine-0x${m}" }
+}
+
+priv fn macho_cpu_name(c: u64) -> str {
+    if c == 0x0100000C { "arm64" }
+    else if c == 0x01000007 { "x86_64" }
+    else if c == 0x00000007 { "x86" }
+    else if c == 0x0000000C { "arm" }
+    else { "cpu-${c}" }
+}
+
+pub fn parse_png_header(data: [u8]) -> Option<PngHeader> {
+    if data.len() < 26 {
+        return .None
+    }
+    if !has_prefix(data, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return .None
+    }
+    if data[12] != 0x49 || data[13] != 0x48 || data[14] != 0x44 || data[15] != 0x52 {
+        return .None
+    }
+    .Some(PngHeader {
+        width: read_u32_be(data, 16),
+        height: read_u32_be(data, 20),
+        bit_depth: data[24].to_u64(),
+        color_type: data[25].to_u64(),
+        size_bytes: data.len(),
+    })
+}
+
+pub fn compare_image_bytes(a: [u8], b: [u8]) -> ImageDiffReport {
+    let ra = inspect_format_bytes(a)
+    let rb = inspect_format_bytes(b)
+
+    let img_a = try {
+        image.decode(a, image.Caps {})?
+    } catch {
+        _ => {
+            return ImageDiffReport {
+                a_format: ra.format_name.clone(),
+                b_format: rb.format_name.clone(),
+                dimension_match: false,
+                decoded_ok: false,
+                total_pixels: 0,
+                exact_pixels: 0,
+                mismatched_pixels: 0,
+                max_delta: 0,
+                pixel_parity_pct: 0,
+                detail: "Failed to decode first image (${ra.format_name}, ${a.len()}B)",
+                limitation: "Pixel comparison unavailable because image A could not be decoded.",
+            }
+        }
+    }
+
+    let img_b = try {
+        image.decode(b, image.Caps {})?
+    } catch {
+        _ => {
+            return ImageDiffReport {
+                a_format: ra.format_name.clone(),
+                b_format: rb.format_name.clone(),
+                dimension_match: false,
+                decoded_ok: false,
+                total_pixels: 0,
+                exact_pixels: 0,
+                mismatched_pixels: 0,
+                max_delta: 0,
+                pixel_parity_pct: 0,
+                detail: "Failed to decode second image (${rb.format_name}, ${b.len()}B)",
+                limitation: "Pixel comparison unavailable because image B could not be decoded.",
+            }
+        }
+    }
+
+    if img_a.w != img_b.w || img_a.h != img_b.h {
+        let total_a = img_a.w.to_u64() * img_a.h.to_u64()
+        let total_b = img_b.w.to_u64() * img_b.h.to_u64()
+        return ImageDiffReport {
+            a_format: ra.format_name.clone(),
+            b_format: rb.format_name.clone(),
+            dimension_match: false,
+            decoded_ok: true,
+            total_pixels: if total_a >= total_b { total_a } else { total_b },
+            exact_pixels: 0,
+            mismatched_pixels: if total_a >= total_b { total_a } else { total_b },
+            max_delta: 255,
+            pixel_parity_pct: 0,
+            detail: "${img_a.w}x${img_a.h} (${ra.format_name}) vs ${img_b.w}x${img_b.h} (${rb.format_name}) — dimension mismatch",
+            limitation: "Decoded dimensions differ; exact pixel-by-pixel diff requires matching width and height.",
+        }
+    }
+
+    let report = try {
+        image.diff(img_a, img_b, image.DiffOptions.exact())?
+    } catch {
+        _ => {
+            return ImageDiffReport {
+                a_format: ra.format_name.clone(),
+                b_format: rb.format_name.clone(),
+                dimension_match: true,
+                decoded_ok: false,
+                total_pixels: 0,
+                exact_pixels: 0,
+                mismatched_pixels: 0,
+                max_delta: 0,
+                pixel_parity_pct: 0,
+                detail: "Pixel diff engine returned an error on ${img_a.w}x${img_a.h}",
+                limitation: "Could not complete RGBA8 pixel comparison.",
+            }
+        }
+    }
+
+    let total = report.total_pixels()
+    let pct = if total == 0 { 100u64 } else { (report.exact * 100) / total }
+    ImageDiffReport {
+        a_format: ra.format_name.clone(),
+        b_format: rb.format_name.clone(),
+        dimension_match: true,
+        decoded_ok: true,
+        total_pixels: total,
+        exact_pixels: report.exact,
+        mismatched_pixels: report.mismatched,
+        max_delta: report.max_delta,
+        pixel_parity_pct: pct,
+        detail: "${img_a.w}x${img_a.h}: ${report.exact}/${total} exact pixels, ${report.mismatched} mismatched, max channel delta ${report.max_delta}",
+        limitation: "Exact RGBA8 decoded pixel diff (tolerance 0).",
+    }
+}
+
+pub fn inspect_format_bytes(data: [u8]) -> FormatReport {
+    let n = data.len()
+    if n == 0 {
+        return FormatReport {
+            format_name: "empty",
+            category: "unknown",
+            detail: "Zero-byte input",
+            size_bytes: 0,
+            limitation: "No bytes available to inspect.",
+        }
+    }
+    if has_prefix(data, [0x7F, 0x45, 0x4C, 0x46]) {
+        let bits = if n > 4 {
+            if data[4] == 2 { "64-bit" } else if data[4] == 1 { "32-bit" } else { "unknown-class" }
+        } else { "truncated" }
+        let is_le = n > 5 && data[5] == 1
+        let endian = if n > 5 {
+            if data[5] == 1 { "little-endian" } else if data[5] == 2 { "big-endian" } else { "unknown-endian" }
+        } else { "truncated" }
+        let machine = if n >= 20 {
+            let m = if is_le { read_u16_le(data, 18) } else { read_u16_be(data, 18) }
+            ", ${elf_machine_name(m)}"
+        } else { "" }
+        return FormatReport {
+            format_name: "ELF",
+            category: "native",
+            detail: "${bits}, ${endian}${machine}",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0xCF, 0xFA, 0xED, 0xFE]) {
+        let cpu = if n >= 8 { ", ${macho_cpu_name(read_u32_le(data, 4))}" } else { "" }
+        let ncmds = if n >= 20 { ", ${read_u32_le(data, 16)} load cmds" } else { "" }
+        return FormatReport {
+            format_name: "Mach-O",
+            category: "native",
+            detail: "64-bit, little-endian${cpu}${ncmds}",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0xFE, 0xED, 0xFA, 0xCF]) {
+        return FormatReport {
+            format_name: "Mach-O",
+            category: "native",
+            detail: "64-bit, big-endian",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0xCE, 0xFA, 0xED, 0xFE]) {
+        let cpu = if n >= 8 { ", ${macho_cpu_name(read_u32_le(data, 4))}" } else { "" }
+        return FormatReport {
+            format_name: "Mach-O",
+            category: "native",
+            detail: "32-bit, little-endian${cpu}",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0xCA, 0xFE, 0xBA, 0xBE]) {
+        if n >= 8 {
+            let v = read_u32_be(data, 4)
+            if v <= 20 {
+                return FormatReport {
+                    format_name: "Mach-O Universal",
+                    category: "native",
+                    detail: "fat binary with ${v} arch slice(s)",
+                    size_bytes: n,
+                    limitation: "Read-only fat header metadata only.",
+                }
+            }
+            let major = read_u16_be(data, 6)
+            return FormatReport {
+                format_name: "JVM Class",
+                category: "java",
+                detail: "Java class major version ${major}",
+                size_bytes: n,
+                limitation: "Read-only class header metadata only.",
+            }
+        }
+        return FormatReport {
+            format_name: "Mach-O Universal / JVM Class",
+            category: "native/java",
+            detail: "Magic 0xCAFEBABE (truncated)",
+            size_bytes: n,
+            limitation: "Fewer than 8 bytes available for disambiguation.",
+        }
+    }
+    if has_prefix(data, [0x4D, 0x5A]) {
+        let pe_info = if n >= 64 {
+            let pe_off = read_u32_le(data, 60)
+            if pe_off + 6 <= n && data[pe_off] == 0x50 && data[pe_off + 1] == 0x45 {
+                let m = read_u16_le(data, pe_off + 4)
+                let arch = if m == 0x8664 { "x86_64" } else if m == 0xAA64 { "arm64" } else if m == 0x014C { "x86" } else { "machine-${m}" }
+                ", PE header at 0x${pe_off}, ${arch}"
+            } else { "" }
+        } else { "" }
+        return FormatReport {
+            format_name: "PE/MZ",
+            category: "native",
+            detail: "DOS/Windows MZ header${pe_info}",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0x00, 0x61, 0x73, 0x6D]) {
+        let ver = if n >= 8 { "version ${read_u32_le(data, 4)}" } else { "version truncated" }
+        return FormatReport {
+            format_name: "WebAssembly",
+            category: "wasm",
+            detail: ver,
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00]) {
+        let page = if n >= 18 {
+            let ps = read_u16_be(data, 16)
+            let real_ps = if ps == 1 { 65536u64 } else { ps }
+            ", page size ${real_ps} bytes"
+        } else { "" }
+        return FormatReport {
+            format_name: "SQLite3",
+            category: "database",
+            detail: "SQLite format 3 database${page}",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    if has_prefix(data, [0x50, 0x4B, 0x03, 0x04]) {
+        let first_name_info = if n >= 30 {
+            let fname_len = read_u16_le(data, 26)
+            if 30 + fname_len <= n && fname_len > 0 && fname_len <= 128 {
+                let name = try { std.text.from_utf8_slice(data[30..30 + fname_len])? } catch { _ => "" }
+                if !name.is_empty() { ", first entry '${name}'" } else { "" }
+            } else { "" }
+        } else { "" }
+        return FormatReport {
+            format_name: "ZIP/APK/JAR",
+            category: "archive",
+            detail: "ZIP local file header${first_name_info}",
+            size_bytes: n,
+            limitation: "Read-only first local header metadata only; no extraction performed.",
+        }
+    }
+    if has_prefix(data, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let dims = if n >= 26 && data[12] == 0x49 && data[13] == 0x48 && data[14] == 0x44 && data[15] == 0x52 {
+            let w = read_u32_be(data, 16)
+            let h = read_u32_be(data, 20)
+            let depth = data[24].to_u64()
+            ", ${w}x${h} px, ${depth}-bit"
+        } else { "" }
+        return FormatReport {
+            format_name: "PNG",
+            category: "media",
+            detail: "Portable Network Graphics${dims}",
+            size_bytes: n,
+            limitation: "Read-only IHDR metadata only.",
+        }
+    }
+    if has_prefix(data, [0x42, 0x4D]) {
+        return FormatReport {
+            format_name: "BMP",
+            category: "media",
+            detail: "Bitmap image",
+            size_bytes: n,
+            limitation: "Read-only header metadata only.",
+        }
+    }
+    let first = data[0]
+    if first == 0x7B || first == 0x5B {
+        return FormatReport {
+            format_name: "JSON",
+            category: "data",
+            detail: "Starts with '{' or '['",
+            size_bytes: n,
+            limitation: "Prefix heuristic only.",
+        }
+    }
+    if has_prefix(data, [0x3C, 0x21, 0x44, 0x4F]) || has_prefix(data, [0x3C, 0x68, 0x74, 0x6D]) || has_prefix(data, [0x3C, 0x48, 0x54, 0x4D]) {
+        return FormatReport {
+            format_name: "HTML",
+            category: "web",
+            detail: "HTML document prefix",
+            size_bytes: n,
+            limitation: "Prefix heuristic only.",
+        }
+    }
+    FormatReport {
+        format_name: "unknown",
+        category: "unknown",
+        detail: "No recognized header signature",
+        size_bytes: n,
+        limitation: "Only common container/binary/web signatures are registered.",
+    }
+}
+
+pub struct VisualOverlayResult {
+    report: ImageDiffReport,
+    diff_png: Vec<u8>,
+    has_overlay: bool,
+    has_bbox: bool,
+    min_x: u64,
+    min_y: u64,
+    max_x: u64,
+    max_y: u64,
+}
+
+pub fn compare_image_with_overlay(a: [u8], b: [u8]) -> VisualOverlayResult {
+    let base = compare_image_bytes(a, b)
+    if !base.decoded_ok || !base.dimension_match {
+        return VisualOverlayResult {
+            report: base,
+            diff_png: [],
+            has_overlay: false,
+            has_bbox: false,
+            min_x: 0,
+            min_y: 0,
+            max_x: 0,
+            max_y: 0,
+        }
+    }
+
+    let img_a = try { image.decode(a, image.Caps {})? } catch {
+        _ => {
+            return VisualOverlayResult {
+                report: base, diff_png: [], has_overlay: false, has_bbox: false,
+                min_x: 0, min_y: 0, max_x: 0, max_y: 0,
+            }
+        }
+    }
+    let img_b = try { image.decode(b, image.Caps {})? } catch {
+        _ => {
+            return VisualOverlayResult {
+                report: base, diff_png: [], has_overlay: false, has_bbox: false,
+                min_x: 0, min_y: 0, max_x: 0, max_y: 0,
+            }
+        }
+    }
+
+    let w = img_a.w.to_u64()
+    let h = img_a.h.to_u64()
+    let out_px: Vec<u8> = []
+    let has_bbox = false
+    let min_x = w
+    let min_y = h
+    let max_x = 0u64
+    let max_y = 0u64
+
+    for y in 0..h {
+        for x in 0..w {
+            let off = ((y * w) + x) * 4u64
+            let ra = img_a.pixels[off]
+            let ga = img_a.pixels[off + 1]
+            let ba = img_a.pixels[off + 2]
+            let aa = img_a.pixels[off + 3]
+            let rb = img_b.pixels[off]
+            let gb = img_b.pixels[off + 1]
+            let bb = img_b.pixels[off + 2]
+            let ab = img_b.pixels[off + 3]
+
+            if ra == rb && ga == gb && ba == bb && aa == ab {
+                let gray = ((ra.to_u64() + ga.to_u64() + ba.to_u64()) / 6u64).to_u8()
+                out_px.push(gray)
+                out_px.push(gray)
+                out_px.push(gray)
+                out_px.push(255)
+            } else {
+                out_px.push(255)
+                out_px.push(0)
+                out_px.push(128)
+                out_px.push(255)
+                if !has_bbox {
+                    has_bbox = true
+                    min_x = x
+                    min_y = y
+                    max_x = x
+                    max_y = y
+                } else {
+                    if x < min_x { min_x = x }
+                    if y < min_y { min_y = y }
+                    if x > max_x { max_x = x }
+                    if y > max_y { max_y = y }
+                }
+            }
+        }
+    }
+
+    let detail = if has_bbox {
+        "${base.detail}, bbox=(${min_x},${min_y})-(${max_x},${max_y})"
+    } else {
+        base.detail.clone()
+    }
+    let updated = ImageDiffReport {
+        a_format: base.a_format,
+        b_format: base.b_format,
+        dimension_match: base.dimension_match,
+        decoded_ok: base.decoded_ok,
+        total_pixels: base.total_pixels,
+        exact_pixels: base.exact_pixels,
+        mismatched_pixels: base.mismatched_pixels,
+        max_delta: base.max_delta,
+        pixel_parity_pct: base.pixel_parity_pct,
+        detail,
+        limitation: base.limitation,
+    }
+
+    let overlay_img = image.Image { w: img_a.w, h: img_a.h, pixels: out_px }
+    let encoded = try { image.png_encode(overlay_img)? } catch {
+        _ => {
+            return VisualOverlayResult {
+                report: updated, diff_png: [], has_overlay: false,
+                has_bbox, min_x, min_y, max_x, max_y,
+            }
+        }
+    }
+
+    VisualOverlayResult {
+        report: updated,
+        diff_png: encoded,
+        has_overlay: true,
+        has_bbox,
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    }
+}
+
+test "decoded pixel comparison: equal-different-encoding = 100%, different-uniform-colors = 0%" {
+    // Build two 4x4 uniform RGBA8 images in memory
+    let blue_pixels: Vec<u8> = []
+    let red_pixels: Vec<u8> = []
+    for _ in 0..16u64 {
+        blue_pixels.push(0); blue_pixels.push(0); blue_pixels.push(255); blue_pixels.push(255)
+        red_pixels.push(255); red_pixels.push(0); red_pixels.push(0); red_pixels.push(255)
+    }
+    let img_blue = image.Image { w: 4, h: 4, pixels: blue_pixels }
+    let img_red = image.Image { w: 4, h: 4, pixels: red_pixels }
+
+    // Same pixels encoded in TWO different formats: PNG vs BMP
+    let as_bmp = image.bmp_encode(img_blue)?
+    let as_png = image.png_encode(img_blue)?
+    let eq_diff_enc = compare_image_bytes(as_png, as_bmp)
+    assert eq_diff_enc.decoded_ok
+    assert eq_diff_enc.dimension_match
+    assert eq_diff_enc.mismatched_pixels == 0
+    assert eq_diff_enc.pixel_parity_pct == 100
+
+    // Two uniform images with entirely different colors (blue vs red)
+    let red_png = image.png_encode(img_red)?
+    let diff_colors = compare_image_bytes(as_png, red_png)
+    assert diff_colors.decoded_ok
+    assert diff_colors.dimension_match
+    assert diff_colors.exact_pixels == 0
+    assert diff_colors.mismatched_pixels == 16
+    assert diff_colors.pixel_parity_pct == 0
+    assert diff_colors.max_delta == 255
+}
+
+test "visual diff overlay highlights mismatched region and computes exact bounding box" {
+    let px_a: Vec<u8> = []
+    let px_b: Vec<u8> = []
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            px_a.push(10); px_a.push(20); px_a.push(30); px_a.push(255)
+            if x >= 1 && x <= 2 && y >= 1 && y <= 2 {
+                px_b.push(200); px_b.push(200); px_b.push(200); px_b.push(255)
+            } else {
+                px_b.push(10); px_b.push(20); px_b.push(30); px_b.push(255)
+            }
+        }
+    }
+    let enc_a = image.png_encode(image.Image { w: 4, h: 4, pixels: px_a })?
+    let enc_b = image.png_encode(image.Image { w: 4, h: 4, pixels: px_b })?
+    let ov = compare_image_with_overlay(enc_a, enc_b)
+    assert ov.report.decoded_ok
+    assert ov.report.dimension_match
+    assert ov.report.mismatched_pixels == 4
+    assert ov.report.pixel_parity_pct == 75
+    assert ov.has_bbox
+    assert ov.min_x == 1
+    assert ov.min_y == 1
+    assert ov.max_x == 2
+    assert ov.max_y == 2
+    assert ov.has_overlay
+    assert ov.report.detail.contains("bbox=(1,1)-(2,2)")
+
+    let decoded = image.decode(ov.diff_png, image.Caps {})?
+    assert decoded.w == 4
+    assert decoded.h == 4
+    // Pixel (1,1) is offset 20 -> magenta highlight (255, 0, 128, 255)
+    assert decoded.pixels[20] == 255
+    assert decoded.pixels[21] == 0
+    assert decoded.pixels[22] == 128
+    assert decoded.pixels[23] == 255
+
+    // Dimension mismatch returns no overlay and no bbox
+    let px_wide: Vec<u8> = []
+    for _ in 0..32u64 {
+        px_wide.push(10); px_wide.push(20); px_wide.push(30); px_wide.push(255)
+    }
+    let enc_wide = image.png_encode(image.Image { w: 8, h: 4, pixels: px_wide })?
+    let mm = compare_image_with_overlay(enc_a, enc_wide)
+    assert mm.report.decoded_ok
+    assert !mm.report.dimension_match
+    assert !mm.has_overlay
+    assert !mm.has_bbox
+    assert mm.diff_png.is_empty()
+}
+
+// --- Extended Pure-Blood Read-Only Format & Container Parsers (P1.1 - P1.5) ---
+
+priv fn read_u32_be_safe(data: [u8], off: u64) -> u64 {
+    if off + 4 > data.len() { return 0u64 }
+    read_u32_be(data, off)
+}
+
+priv fn read_u32_le_safe(data: [u8], off: u64) -> u64 {
+    if off + 4 > data.len() { return 0u64 }
+    read_u32_le(data, off)
+}
+
+priv fn read_u64_le_safe(data: [u8], off: u64) -> u64 {
+    if off + 8 > data.len() { return 0u64 }
+    read_u32_le(data, off) + (read_u32_le(data, off + 4) * 4294967296u64)
+}
+
+priv fn read_cstr_bounded(data: [u8], off: u64, max_len: u64) -> str {
+    if off >= data.len() { return "" }
+    let limit = if off + max_len < data.len() { off + max_len } else { data.len() }
+    let end = off
+    while end < limit && data[end] != 0 {
+        end = end + 1
+    }
+    try { std.text.from_utf8_slice(data[off..end])? } catch { _ => "" }
+}
+
+priv fn zip_method_name(m: u64) -> str {
+    if m == 0 { "store" }
+    else if m == 8 { "deflate" }
+    else if m == 12 { "bzip2" }
+    else if m == 14 { "lzma" }
+    else if m == 93 || m == 20 { "zstd" }
+    else if m == 95 { "xz" }
+    else { "m${m}" }
+}
+
+// The end-of-central-directory record sits at the tail, behind a comment of up to 64 KiB.
+priv fn zip_directory_start(data: [u8]) -> Option<(u64, u64)> {
+    if data.len() < 22 { return .None }
+    let at = data.len() - 22
+    let lowest = if data.len() > 65557 { data.len() - 65557 } else { 0u64 }
+    loop {
+        if data[at] == 0x50 && data[at + 1] == 0x4B && data[at + 2] == 0x05 && data[at + 3] == 0x06 {
+            let total = read_u16_le(data, at + 10)
+            let start = read_u32_le(data, at + 16)
+            if total != 0xFFFF && start != 0xFFFFFFFF && start <= at {
+                return .Some((start, total))
+            }
+            return .None
+        }
+        if at == lowest { return .None }
+        at = at - 1
+    }
+}
+
+priv fn list_zip_directory(data: [u8], start: u64, total: u64, cap: u64) -> FormatReport {
+    let off = start
+    let summary = ""
+    let shown = 0u64
+    let has_manifest = false
+    let has_dex = false
+    let has_arsc = false
+    let broken = false
+    for _ in 0..total {
+        if off + 46 > data.len() || data[off] != 0x50 || data[off + 1] != 0x4B || data[off + 2] != 0x01 || data[off + 3] != 0x02 {
+            broken = true
+            break
+        }
+        let method = read_u16_le(data, off + 10)
+        let comp_sz = read_u32_le(data, off + 20)
+        let uncomp_sz = read_u32_le(data, off + 24)
+        let name_len = read_u16_le(data, off + 28)
+        let skip = read_u16_le(data, off + 30) + read_u16_le(data, off + 32)
+        if off + 46 + name_len > data.len() {
+            broken = true
+            break
+        }
+        let name = std.text.from_utf8_slice(data[off + 46..off + 46 + name_len]) catch { _ => "<non-utf8>" }
+        if name == "AndroidManifest.xml" { has_manifest = true }
+        if name.ends_with(".dex") { has_dex = true }
+        if name == "resources.arsc" { has_arsc = true }
+        if shown < cap {
+            if shown > 0 { summary.push(", ") }
+            summary.push("${name} (${zip_method_name(method)}, ${comp_sz}/${uncomp_sz}B)")
+            shown = shown + 1
+        }
+        off = off + 46 + name_len + skip
+    }
+    let markers = if has_manifest || has_dex || has_arsc {
+        " | apk_markers=[manifest=${has_manifest}, dex=${has_dex}, arsc=${has_arsc}]"
+    } else { "" }
+    let note = if broken { " (directory damaged)" } else if shown < total { " (showing $shown)" } else { "" }
+    FormatReport {
+        format_name: "ZIP/APK/JAR",
+        category: "archive",
+        detail: "${total} entry(s)${note}: ${summary}${markers}",
+        size_bytes: data.len(),
+        limitation: "Read-only central directory listing (cap ${cap}, no extraction, no ZIP64).",
+    }
+}
+
+pub fn list_zip_entries(data: [u8], max_entries: u64) -> FormatReport {
+    if !has_prefix(data, [0x50, 0x4B, 0x03, 0x04]) {
+        return FormatReport {
+            format_name: "not-zip",
+            category: "archive",
+            detail: "Input does not start with a ZIP local file header (PK\\x03\\x04).",
+            size_bytes: data.len(),
+            limitation: "Local header walk requires a standard ZIP/APK/JAR prefix.",
+        }
+    }
+    if zip_directory_start(data) is .Some(start) {
+        return list_zip_directory(data, start.0, start.1, if max_entries == 0 { 64u64 } else { max_entries })
+    }
+    let off = 0u64
+    let count = 0u64
+    let truncated = false
+    let summary = ""
+    let has_manifest = false
+    let has_dex = false
+    let has_arsc = false
+    let cap = if max_entries == 0 { 64u64 } else { max_entries }
+
+    while off + 30 <= data.len() {
+        if data[off] != 0x50 || data[off + 1] != 0x4B || data[off + 2] != 0x03 || data[off + 3] != 0x04 {
+            break
+        }
+        if count >= cap {
+            truncated = true
+            break
+        }
+        let method = read_u16_le(data, off + 8)
+        let comp_sz = read_u32_le(data, off + 18)
+        let uncomp_sz = read_u32_le(data, off + 22)
+        let fname_len = read_u16_le(data, off + 26)
+        let extra_len = read_u16_le(data, off + 28)
+        let name_start = off + 30
+        if name_start + fname_len > data.len() {
+            truncated = true
+            break
+        }
+        let name = try { std.text.from_utf8_slice(data[name_start..name_start + fname_len])? } catch { _ => "<non-utf8>" }
+        if name == "AndroidManifest.xml" { has_manifest = true }
+        if name.ends_with(".dex") { has_dex = true }
+        if name == "resources.arsc" { has_arsc = true }
+
+        if count > 0 { summary.push(", ") }
+        summary.push("${name} (${zip_method_name(method)}, ${comp_sz}/${uncomp_sz}B)")
+        count = count + 1
+
+        let next_off = name_start + fname_len + extra_len + comp_sz
+        if next_off <= off || next_off > data.len() {
+            truncated = true
+            break
+        }
+        off = next_off
+    }
+
+    let markers = if has_manifest || has_dex || has_arsc {
+        " | apk_markers=[manifest=${has_manifest}, dex=${has_dex}, arsc=${has_arsc}]"
+    } else { "" }
+    let trunc_note = if truncated { " (truncated)" } else { "" }
+    FormatReport {
+        format_name: "ZIP/APK/JAR",
+        category: "archive",
+        detail: "${count} entry(s)${trunc_note}: ${summary}${markers}",
+        size_bytes: data.len(),
+        limitation: "Read-only local file header walk (cap ${cap}, no extraction; data-descriptor entries may stop walk early).",
+    }
+}
+
+pub fn inspect_android_apk(data: [u8]) -> FormatReport {
+    let rep = list_zip_entries(data, 64u64)
+    if rep.format_name != "ZIP/APK/JAR" {
+        return FormatReport {
+            format_name: "not-apk",
+            category: "android",
+            detail: "Input is not a ZIP/APK container.",
+            size_bytes: data.len(),
+            limitation: "Android APK inspection requires a ZIP container.",
+        }
+    }
+    let has_apk = rep.detail.contains("apk_markers=")
+    FormatReport {
+        format_name: if has_apk { "APK" } else { "ZIP (no APK markers)" },
+        category: "android",
+        detail: rep.detail,
+        size_bytes: data.len(),
+        limitation: "Marker-based local header inspection only; binary AndroidManifest.xml decoding and signature verification require external tools.",
+    }
+}
+
+priv fn read_uleb128(data: [u8], off: u64) -> (u64, u64, bool) {
+    let val = 0u64
+    let shift = 0u64
+    let cur = off
+    for _ in 0..5u64 {
+        if cur >= data.len() {
+            return (0u64, cur, false)
+        }
+        let b = data[cur].to_u64()
+        cur = cur + 1
+        let low = b % 128u64
+        if shift == 0 { val = val + low }
+        else if shift == 7 { val = val + (low * 128u64) }
+        else if shift == 14 { val = val + (low * 16384u64) }
+        else if shift == 21 { val = val + (low * 2097152u64) }
+        else { val = val + (low * 268435456u64) }
+        if b < 128u64 {
+            return (val, cur, true)
+        }
+        shift = shift + 7
+    }
+    (val, cur, false)
+}
+
+priv fn wasm_section_name(id: u64) -> str {
+    if id == 0 { "Custom" }
+    else if id == 1 { "Type" }
+    else if id == 2 { "Import" }
+    else if id == 3 { "Function" }
+    else if id == 4 { "Table" }
+    else if id == 5 { "Memory" }
+    else if id == 6 { "Global" }
+    else if id == 7 { "Export" }
+    else if id == 8 { "Start" }
+    else if id == 9 { "Element" }
+    else if id == 10 { "Code" }
+    else if id == 11 { "Data" }
+    else if id == 12 { "DataCount" }
+    else { "Sec#${id}" }
+}
+
+pub fn inspect_wasm_sections(data: [u8]) -> FormatReport {
+    if data.len() < 8 || !has_prefix(data, [0x00, 0x61, 0x73, 0x6D]) {
+        return FormatReport {
+            format_name: "not-wasm",
+            category: "wasm",
+            detail: "Input does not have a valid WebAssembly magic header.",
+            size_bytes: data.len(),
+            limitation: "Requires >= 8 bytes starting with \\x00asm.",
+        }
+    }
+    let ver = read_u32_le(data, 4)
+    let off = 8u64
+    let count = 0u64
+    let truncated = false
+    let summary = ""
+    while off < data.len() && count < 64u64 {
+        let sec_id = data[off].to_u64()
+        off = off + 1
+        let (sec_len, next_off, ok) = read_uleb128(data, off)
+        if !ok || next_off + sec_len > data.len() {
+            truncated = true
+            break
+        }
+        let label = wasm_section_name(sec_id)
+        if sec_id == 0 {
+            let (name_len, name_start, nok) = read_uleb128(data, next_off)
+            if nok && name_start + name_len <= next_off + sec_len {
+                let cname = try { std.text.from_utf8_slice(data[name_start..name_start + name_len])? } catch { _ => "?" }
+                label = "Custom('${cname}')"
+            }
+        }
+        if count > 0 { summary.push(", ") }
+        summary.push("${label}(${sec_len}B)")
+        count = count + 1
+        off = next_off + sec_len
+    }
+    let trunc_note = if truncated { " (truncated)" } else { "" }
+    FormatReport {
+        format_name: "WebAssembly",
+        category: "wasm",
+        detail: "v${ver}, ${count} section(s)${trunc_note}: ${summary}",
+        size_bytes: data.len(),
+        limitation: "Read-only section table scan (cap 64 sections); does not decode instructions or validate bodies.",
+    }
+}
+
+priv fn java_release_for_major(major: u64) -> str {
+    if major == 45 { "JDK 1.1" }
+    else if major >= 46 && major <= 52 { "Java ${major - 44}" }
+    else if major >= 53 && major <= 72 { "Java ${major - 44}" }
+    else { "major-${major}" }
+}
+
+pub fn inspect_java_class(data: [u8]) -> FormatReport {
+    // Universal Mach-O binaries share the magic; real class files start at major version 45.
+    if data.len() < 10 || !has_prefix(data, [0xCA, 0xFE, 0xBA, 0xBE]) || read_u16_be(data, 6) < 45 {
+        return FormatReport {
+            format_name: "not-java-class",
+            category: "java",
+            detail: "Input does not start with 0xCAFEBABE (>= 10 bytes).",
+            size_bytes: data.len(),
+            limitation: "Requires a valid JVM .class file header.",
+        }
+    }
+    let minor = read_u16_be(data, 4)
+    let major = read_u16_be(data, 6)
+    let cp_count = read_u16_be(data, 8)
+    let off = 10u64
+    let idx = 1u64
+    let utf8_hits = 0u64
+    let preview = ""
+    let truncated = false
+    while idx < cp_count && off < data.len() {
+        let tag = data[off].to_u64()
+        off = off + 1
+        if tag == 1 {
+            if off + 2 > data.len() { truncated = true; break }
+            let ln = read_u16_be(data, off)
+            off = off + 2
+            if off + ln > data.len() { truncated = true; break }
+            if utf8_hits < 6 {
+                let txt = try { std.text.from_utf8_slice(data[off..off + ln])? } catch { _ => "?" }
+                if utf8_hits > 0 { preview.push(", ") }
+                preview.push("'${txt}'")
+            }
+            utf8_hits = utf8_hits + 1
+            off = off + ln
+        } else if tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20 {
+            off = off + 2
+        } else if tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18 {
+            off = off + 4
+        } else if tag == 5 || tag == 6 {
+            off = off + 8
+            idx = idx + 1
+        } else if tag == 15 {
+            off = off + 3
+        } else {
+            truncated = true
+            break
+        }
+        idx = idx + 1
+    }
+    let tnote = if truncated { " (cp scan truncated)" } else { "" }
+    FormatReport {
+        format_name: "JVM Class",
+        category: "java",
+        detail: "${java_release_for_major(major)} (${major}.${minor}), cp_count=${cp_count}, utf8=${utf8_hits}${tnote}, sample=[${preview}]",
+        size_bytes: data.len(),
+        limitation: "Read-only header & constant-pool UTF-8 preview only (first 6 entries); no bytecode decompilation.",
+    }
+}
+
+pub fn inspect_asar_header(data: [u8]) -> FormatReport {
+    if data.len() < 17 {
+        return FormatReport {
+            format_name: "not-asar",
+            category: "electron",
+            detail: "Input too short for ASAR pickle header (< 17 bytes).",
+            size_bytes: data.len(),
+            limitation: "Requires standard Electron ASAR pickle framing.",
+        }
+    }
+    let p_size = read_u32_le(data, 0)
+    let hdr_size = read_u32_le(data, 4)
+    let str_size = read_u32_le(data, 12)
+    if p_size != 4 || hdr_size == 0 || str_size == 0 || 16 + str_size > data.len() || data[16] != 0x7B {
+        return FormatReport {
+            format_name: "not-asar",
+            category: "electron",
+            detail: "Pickle framing mismatch (p_size=${p_size}, hdr_size=${hdr_size}, str_size=${str_size}).",
+            size_bytes: data.len(),
+            limitation: "Expected pickle size 4 and JSON object header at byte 16.",
+        }
+    }
+    let listing = asar_listing(data, str_size)
+    FormatReport {
+        format_name: "Electron ASAR",
+        category: "electron",
+        detail: "json_header=${str_size}B, ${listing}",
+        size_bytes: data.len(),
+        limitation: "Read-only ASAR file list from the header (first 40 names); no extraction performed.",
+    }
+}
+
+pub fn inspect_pe_clr(data: [u8]) -> FormatReport {
+    if data.len() < 64 || !has_prefix(data, [0x4D, 0x5A]) {
+        return FormatReport {
+            format_name: "not-pe",
+            category: "dotnet",
+            detail: "Input does not start with MZ DOS header (>= 64 bytes).",
+            size_bytes: data.len(),
+            limitation: "Requires valid PE/MZ container.",
+        }
+    }
+    let pe_off = read_u32_le(data, 60)
+    if pe_off + 24 > data.len() || data[pe_off] != 0x50 || data[pe_off + 1] != 0x45 || data[pe_off + 2] != 0 || data[pe_off + 3] != 0 {
+        return FormatReport {
+            format_name: "MZ (no PE header)",
+            category: "dotnet",
+            detail: "PE signature missing or out of bounds at offset 0x${pe_off}.",
+            size_bytes: data.len(),
+            limitation: "Read-only PE header check only.",
+        }
+    }
+    let machine = read_u16_le(data, pe_off + 4)
+    let opt_sz = read_u16_le(data, pe_off + 20)
+    let opt_off = pe_off + 24
+    if opt_off + 2 > data.len() || opt_sz < 2 {
+        return FormatReport {
+            format_name: "PE (truncated optional header)",
+            category: "dotnet",
+            detail: "machine=0x${machine}, SizeOfOptionalHeader=${opt_sz}",
+            size_bytes: data.len(),
+            limitation: "Optional header too short to inspect CLR directory.",
+        }
+    }
+    let magic = read_u16_le(data, opt_off)
+    let is_pe32plus = magic == 0x020B
+    let dd14_rel = if is_pe32plus { 112u64 + (14u64 * 8u64) } else { 96u64 + (14u64 * 8u64) }
+    let has_clr = false
+    let clr_rva = 0u64
+    let clr_sz = 0u64
+    if opt_sz >= dd14_rel + 8 && opt_off + dd14_rel + 8 <= data.len() {
+        clr_rva = read_u32_le(data, opt_off + dd14_rel)
+        clr_sz = read_u32_le(data, opt_off + dd14_rel + 4)
+        has_clr = clr_rva != 0 && clr_sz != 0
+    }
+    let pe_kind = if is_pe32plus { "PE32+" } else { "PE32" }
+    FormatReport {
+        format_name: if has_clr { ".NET PE/CLI" } else { "Native PE" },
+        category: "dotnet",
+        detail: "${pe_kind}, machine=0x${machine}, opt_hdr=${opt_sz}B, clr_dir_rva=${clr_rva}, clr_dir_size=${clr_sz}",
+        size_bytes: data.len(),
+        limitation: "Read-only optional header & CLR DataDirectory[14] bounds check; no CIL/metadata table decoding.",
+    }
+}
+
+pub fn inspect_native_sections(data: [u8]) -> FormatReport {
+    // A universal (fat) binary wraps one Mach-O per CPU; a Java class shares the magic
+    // but has a version number where the small architecture count would be.
+    if has_prefix(data, [0xCA, 0xFE, 0xBA, 0xBE]) && data.len() >= 8 {
+        let count = read_u32_be(data, 4)
+        if count > 0 && count < 20 && 8 + count * 20 <= data.len() {
+            let names = ""
+            let pick_off = 0u64
+            let pick_len = 0u64
+            let pick_name = ""
+            for i in 0..count {
+                let at = 8 + i * 20
+                let cpu = read_u32_be(data, at)
+                let name = if cpu == 0x0100000C { "arm64" } else if cpu == 0x01000007 { "x86_64" } else { "cpu $cpu" }
+                if i > 0 { names.push(", ") }
+                names.push(name)
+                if pick_len == 0 || cpu == 0x0100000C {
+                    pick_off = read_u32_be(data, at + 8)
+                    pick_len = read_u32_be(data, at + 12)
+                    pick_name = name.clone()
+                }
+            }
+            if pick_off > 0 && pick_off + pick_len <= data.len() && !has_prefix(data[pick_off..pick_off + pick_len], [0xCA, 0xFE, 0xBA, 0xBE]) {
+                let inner = inspect_native_sections(data[pick_off..pick_off + pick_len])
+                return FormatReport {
+                    format_name: "Universal ${inner.format_name}",
+                    category: inner.category,
+                    detail: "architectures: $names; showing $pick_name: ${inner.detail}",
+                    size_bytes: data.len(),
+                    limitation: inner.limitation,
+                }
+            }
+        }
+    }
+    // ELF64 little-endian section headers
+    if has_prefix(data, [0x7F, 0x45, 0x4C, 0x46]) && data.len() >= 64 && data[4] == 2 && data[5] == 1 {
+        let e_shoff = read_u64_le_safe(data, 40)
+        let e_shentsize = read_u16_le(data, 58)
+        let e_shnum = read_u16_le(data, 60)
+        let e_shstrndx = read_u16_le(data, 62)
+        if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shoff + (e_shnum * e_shentsize) > data.len() {
+            return FormatReport {
+                format_name: "ELF64",
+                category: "native",
+                detail: "Section table absent or out of bounds (shoff=${e_shoff}, shnum=${e_shnum}, shentsize=${e_shentsize}).",
+                size_bytes: data.len(),
+                limitation: "Read-only ELF64 section header table parser only.",
+            }
+        }
+        let strtab_off = 0u64
+        let strtab_sz = 0u64
+        if e_shstrndx < e_shnum {
+            let str_sh = e_shoff + (e_shstrndx * e_shentsize)
+            strtab_off = read_u64_le_safe(data, str_sh + 24)
+            strtab_sz = read_u64_le_safe(data, str_sh + 32)
+        }
+        let cap = if e_shnum > 24 { 24u64 } else { e_shnum }
+        let names = ""
+        for i in 0..cap {
+            let sh = e_shoff + (i * e_shentsize)
+            let sh_name_off = read_u32_le_safe(data, sh)
+            let sh_size = read_u64_le_safe(data, sh + 32)
+            let name = if strtab_sz > 0 && sh_name_off < strtab_sz && strtab_off + sh_name_off < data.len() {
+                read_cstr_bounded(data, strtab_off + sh_name_off, 48u64)
+            } else { "#${i}" }
+            if i > 0 { names.push(", ") }
+            names.push("${name}(${sh_size}B)")
+        }
+        let tnote = if e_shnum > cap { " (showing ${cap}/${e_shnum})" } else { "" }
+        return FormatReport {
+            format_name: "ELF64 Sections",
+            category: "native",
+            detail: "${e_shnum} section(s)${tnote}: ${names}",
+            size_bytes: data.len(),
+            limitation: "Read-only ELF64 section headers only (little-endian); no disassembly or symbol lifting.",
+        }
+    }
+    // Mach-O 64-bit little-endian load commands & LC_SEGMENT_64 sections
+    if has_prefix(data, [0xCF, 0xFA, 0xED, 0xFE]) && data.len() >= 32 {
+        let ncmds = read_u32_le(data, 16)
+        let sizeofcmds = read_u32_le(data, 20)
+        let off = 32u64
+        let cmds_end = if 32 + sizeofcmds <= data.len() { 32 + sizeofcmds } else { data.len() }
+        let seen = 0u64
+        let summary = ""
+        let truncated = 32 + sizeofcmds > data.len()
+        while seen < ncmds && off + 8 <= cmds_end {
+            let cmd = read_u32_le(data, off)
+            let cmdsize = read_u32_le(data, off + 4)
+            if cmdsize < 8 || off + cmdsize > cmds_end {
+                truncated = true
+                break
+            }
+            if cmd == 0x19 && cmdsize >= 72 {
+                let segname = read_cstr_bounded(data, off + 8, 16u64)
+                let nsects = read_u32_le(data, off + 64)
+                if !summary.is_empty() { summary.push(", ") }
+                summary.push("seg:${segname}[${nsects}]")
+            } else if (cmd == 0x0C || cmd == 0x0D) && cmdsize >= 24 {
+                let path_off = read_u32_le(data, off + 8)
+                if path_off < cmdsize {
+                    let lib = read_cstr_bounded(data, off + path_off, cmdsize - path_off)
+                    if !summary.is_empty() { summary.push(", ") }
+                    summary.push("dylib:${lib}")
+                }
+            } else if cmd == 0x1B && cmdsize >= 24 {
+                if !summary.is_empty() { summary.push(", ") }
+                summary.push("LC_UUID")
+            } else if cmd == 0x32 && cmdsize >= 24 {
+                if !summary.is_empty() { summary.push(", ") }
+                summary.push("LC_BUILD_VERSION")
+            }
+            off = off + cmdsize
+            seen = seen + 1
+            if seen >= 64 { break }
+        }
+        if seen < ncmds { truncated = true }
+        let tnote = if truncated { " (truncated)" } else { "" }
+        let arch = macho_cpu_name(read_u32_le(data, 4))
+        return FormatReport {
+            format_name: "Mach-O 64 Load Commands",
+            category: "native",
+            detail: "${arch}; ${seen}/${ncmds} cmds${tnote}: ${summary}",
+            size_bytes: data.len(),
+            limitation: "Read-only little-endian Mach-O64 load command metadata only (cap 64 cmds); no disassembly or decompilation.",
+        }
+    }
+    FormatReport {
+        format_name: "unsupported-native",
+        category: "native",
+        detail: "Input is neither little-endian ELF64 nor 64-bit Mach-O.",
+        size_bytes: data.len(),
+        limitation: "Only ELF64-LE section tables and Mach-O64-LE load commands are parsed natively.",
+    }
+}
+
+pub fn inspect_sqlite_header(data: [u8]) -> FormatReport {
+    if data.len() < 100 || !has_prefix(data, [0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00]) {
+        return FormatReport {
+            format_name: "not-sqlite3",
+            category: "database",
+            detail: "Input does not start with a 100-byte SQLite format 3 header.",
+            size_bytes: data.len(),
+            limitation: "Requires >= 100 bytes with valid SQLite3 magic.",
+        }
+    }
+    let ps_raw = read_u16_be(data, 16)
+    let page_size = if ps_raw == 1 { 65536u64 } else { ps_raw }
+    let write_ver = data[18].to_u64()
+    let read_ver = data[19].to_u64()
+    let db_pages = read_u32_be(data, 28)
+    let free_pages = read_u32_be(data, 36)
+    let schema_cookie = read_u32_be(data, 40)
+    let enc_code = read_u32_be(data, 56)
+    let enc_name = if enc_code == 1 { "UTF-8" } else if enc_code == 2 { "UTF-16le" } else if enc_code == 3 { "UTF-16be" } else { "unknown(${enc_code})" }
+    let user_ver = read_u32_be(data, 60)
+    FormatReport {
+        format_name: "SQLite3",
+        category: "database",
+        detail: "page_size=${page_size}B, pages=${db_pages}, freelist=${free_pages}, encoding=${enc_name}, fmt=${write_ver}/${read_ver}, schema_cookie=${schema_cookie}, user_version=${user_ver}",
+        size_bytes: data.len(),
+        limitation: "Read-only 100-byte database header inspection only; no table rows read.",
+    }
+}
+
+priv fn count_substr(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count = 0u64
+    let pos = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let rest = haystack[pos..haystack.len()]
+        let found = try { rest.find(needle)? } catch { _ => break }
+        count = count + 1
+        pos = pos + found + needle.len()
+        if count >= 10000 { break }
+    }
+    count
+}
+
+pub fn inspect_js_bundle_text(text: str) -> FormatReport {
+    let lines = text.lines().len()
+    let imports = count_substr(text, "import ")
+    let exports = count_substr(text, "export ")
+    let req_calls = count_substr(text, "require(")
+    let https_urls = count_substr(text, "https://")
+    let http_urls = count_substr(text, "http://")
+    let has_map = text.contains("sourceMappingURL=")
+    FormatReport {
+        format_name: "JS/Web Bundle",
+        category: "web",
+        detail: "lines=${lines}, bytes=${text.len()}, import=${imports}, export=${exports}, require=${req_calls}, https=${https_urls}, http=${http_urls}, sourcemap=${has_map}",
+        size_bytes: text.len(),
+        limitation: "Bounded lexical scan only; no JS AST parsing, execution, or external source-map fetching.",
+    }
+}
+
+pub fn inspect_media_header(data: [u8]) -> FormatReport {
+    if has_prefix(data, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if parse_png_header(data) is .Some(h) {
+            return FormatReport {
+                format_name: "PNG",
+                category: "media",
+                detail: "${h.width}x${h.height} px, ${h.bit_depth}-bit, color_type=${h.color_type}",
+                size_bytes: data.len(),
+                limitation: "Read-only PNG IHDR metadata only.",
+            }
+        }
+    }
+    if has_prefix(data, [0x42, 0x4D]) && data.len() >= 30 {
+        let w = read_u32_le(data, 18)
+        let h = read_u32_le(data, 22)
+        let bpp = read_u16_le(data, 28)
+        return FormatReport {
+            format_name: "BMP",
+            category: "media",
+            detail: "${w}x${h} px, ${bpp}-bit",
+            size_bytes: data.len(),
+            limitation: "Read-only BMP DIB header metadata only.",
+        }
+    }
+    if has_prefix(data, [0xFF, 0xD8, 0xFF]) {
+        return inspect_jpeg(data)
+    }
+    FormatReport {
+        format_name: "unsupported-media",
+        category: "media",
+        detail: "Input is not a recognized PNG, BMP or JPEG image.",
+        size_bytes: data.len(),
+        limitation: "Only PNG, BMP and JPEG headers are parsed.",
+    }
+}
+
+test "extended pure-blood parsers: zip/apk, wasm, java, asar, pe/clr, elf64, macho64, sqlite, js, media" {
+    // 1. Synthetic ZIP with AndroidManifest.xml + classes.dex
+    let zip: Vec<u8> = []
+    let entry_names = ["AndroidManifest.xml", "classes.dex"]
+    let entry_payloads = ["AXML", "DEX"]
+    for ei in 0..2u64 {
+        let name = entry_names[ei]
+        let payload = entry_payloads[ei]
+        zip.push(0x50); zip.push(0x4B); zip.push(0x03); zip.push(0x04)
+        for _ in 0..4u64 { zip.push(0) } // ver, flags
+        zip.push(0); zip.push(0) // method=0 (store)
+        for _ in 0..8u64 { zip.push(0) } // time, date, crc
+        let plen = payload.len().to_u8()
+        zip.push(plen); zip.push(0); zip.push(0); zip.push(0) // comp
+        zip.push(plen); zip.push(0); zip.push(0); zip.push(0) // uncomp
+        let nlen = name.len().to_u8()
+        zip.push(nlen); zip.push(0) // fname_len
+        zip.push(0); zip.push(0) // extra_len
+        for i in 0..name.len() { zip.push(name.byte(i)) }
+        for i in 0..payload.len() { zip.push(payload.byte(i)) }
+    }
+    let zrep = list_zip_entries(zip, 10u64)
+    assert zrep.detail.contains("2 entry(s)")
+    assert zrep.detail.contains("AndroidManifest.xml")
+    assert zrep.detail.contains("classes.dex")
+    let arep = inspect_android_apk(zip)
+    assert arep.format_name == "APK"
+
+    // 2. Synthetic WASM module with Type(1) + Custom("name")
+    let wasm: Vec<u8> = [
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x01, 0x00,
+        0x00, 0x05, 0x04, 0x6E, 0x61, 0x6D, 0x65,
+    ]
+    let wrep = inspect_wasm_sections(wasm)
+    assert wrep.detail.contains("v1, 2 section(s)")
+    assert wrep.detail.contains("Type(1B)")
+    assert wrep.detail.contains("Custom('name')")
+
+    // 3. Synthetic JVM .class (Java 17 = major 61) with 1 UTF-8 constant "Hello"
+    let cls: Vec<u8> = [
+        0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 61, 0x00, 0x02,
+        0x01, 0x00, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F,
+    ]
+    let crep = inspect_java_class(cls)
+    assert crep.detail.contains("Java 17")
+    assert crep.detail.contains("'Hello'")
+
+    // 4. Synthetic Electron ASAR header
+    let json_hdr = "{\"files\":{\"a.js\":{}}}"
+    let asar: Vec<u8> = [4, 0, 0, 0, 32, 0, 0, 0, 28, 0, 0, 0, json_hdr.len().to_u8(), 0, 0, 0]
+    for i in 0..json_hdr.len() { asar.push(json_hdr.byte(i)) }
+    let srep = inspect_asar_header(asar)
+    assert srep.format_name == "Electron ASAR"
+    assert srep.detail.contains("files=1") && srep.detail.contains("a.js")
+
+    // 5. Synthetic PE32 with CLR DataDirectory[14]
+    let pe: Vec<u8> = []
+    for _ in 0..320u64 { pe.push(0) }
+    pe[0] = 0x4D; pe[1] = 0x5A; pe[60] = 0x40
+    pe[0x40] = 0x50; pe[0x41] = 0x45
+    pe[0x40 + 4] = 0x4C; pe[0x40 + 5] = 0x01 // x86
+    pe[0x40 + 20] = 224 // SizeOfOptionalHeader
+    pe[0x40 + 24] = 0x0B; pe[0x40 + 25] = 0x01 // PE32 magic
+    let dd14 = 0x40 + 24 + 96 + (14 * 8)
+    pe[dd14] = 0x00; pe[dd14 + 1] = 0x20 // clr_rva = 0x2000
+    pe[dd14 + 4] = 0x48 // clr_size = 72
+    let prep = inspect_pe_clr(pe)
+    assert prep.format_name == ".NET PE/CLI"
+    assert prep.detail.contains("clr_dir_size=72")
+
+    // 6. Synthetic ELF64 with 2 sections (.shstrtab)
+    let elf: Vec<u8> = []
+    for _ in 0..256u64 { elf.push(0) }
+    elf[0] = 0x7F; elf[1] = 0x45; elf[2] = 0x4C; elf[3] = 0x46; elf[4] = 2; elf[5] = 1
+    elf[40] = 64 // e_shoff = 64
+    elf[58] = 64 // e_shentsize = 64
+    elf[60] = 2  // e_shnum = 2
+    elf[62] = 1  // e_shstrndx = 1
+    // Section 1 header at 128
+    elf[128] = 1 // sh_name = 1 (".shstrtab")
+    elf[128 + 24] = 192 // sh_offset = 192
+    elf[128 + 32] = 16  // sh_size = 16
+    let sn = ".shstrtab"
+    for i in 0..sn.len() { elf[193 + i] = sn.byte(i) }
+    let erep = inspect_native_sections(elf)
+    assert erep.format_name == "ELF64 Sections"
+    assert erep.detail.contains(".shstrtab(16B)")
+
+    // 7. Synthetic Mach-O 64-bit with LC_SEGMENT_64 ("__TEXT")
+    let mo: Vec<u8> = []
+    for _ in 0..120u64 { mo.push(0) }
+    mo[0] = 0xCF; mo[1] = 0xFA; mo[2] = 0xED; mo[3] = 0xFE
+    mo[16] = 1  // ncmds = 1
+    mo[20] = 72 // sizeofcmds = 72
+    mo[32] = 0x19 // LC_SEGMENT_64
+    mo[36] = 72   // cmdsize = 72
+    let seg = "__TEXT"
+    for i in 0..seg.len() { mo[40 + i] = seg.byte(i) }
+    mo[32 + 64] = 2 // nsects = 2
+    let mrep = inspect_native_sections(mo)
+    assert mrep.format_name == "Mach-O 64 Load Commands"
+    assert mrep.detail.contains("seg:__TEXT[2]")
+
+    // 8. Synthetic SQLite3 100-byte header
+    let sq: Vec<u8> = []
+    for _ in 0..100u64 { sq.push(0) }
+    let magic = "SQLite format 3"
+    for i in 0..magic.len() { sq[i] = magic.byte(i) }
+    sq[16] = 0x10; sq[17] = 0x00 // 4096
+    sq[18] = 2; sq[19] = 2
+    sq[31] = 5 // db_pages = 5
+    sq[59] = 1 // UTF-8
+    let qrep = inspect_sqlite_header(sq)
+    assert qrep.format_name == "SQLite3"
+    assert qrep.detail.contains("page_size=4096B")
+    assert qrep.detail.contains("encoding=UTF-8")
+
+    // 9. JS lexical scan
+    let jrep = inspect_js_bundle_text("import x from 'a';\nconst u = 'https://example.com';\n//# sourceMappingURL=app.js.map\n")
+    assert jrep.detail.contains("import=1")
+    assert jrep.detail.contains("https=1")
+    assert jrep.detail.contains("sourcemap=true")
+
+    // 10. Clean-room media header info
+    let px: Vec<u8> = [0, 0, 255, 255]
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: px })?
+    let med = inspect_media_header(png)
+    assert med.format_name == "PNG"
+    assert med.detail.contains("1x1 px")
+}
+
+priv fn plist_xml_string_value(xml: str, key_name: str) -> str {
+    let needle = "<key>${key_name}</key>"
+    let pos = try { xml.find(needle)? } catch { _ => return "" }
+    let after = xml[pos + needle.len()..xml.len()]
+    let s_start = try { after.find("<string>")? } catch { _ => return "" }
+    let val_rest = after[s_start + 8..after.len()]
+    let s_end = try { val_rest.find("</string>")? } catch { _ => return "" }
+    // Ensure we didn't jump past another <key>
+    let between = after[0..s_start]
+    if between.contains("<key>") {
+        return ""
+    }
+    val_rest[0..s_end].trim().clone()
+}
+
+pub fn inspect_apple_plist_xml(text: str) -> FormatReport {
+    if !text.contains("<plist") && !text.contains("<dict>") {
+        return FormatReport {
+            format_name: "not-xml-plist",
+            category: "apple",
+            detail: "Input does not appear to be an XML property list (binary plists require plutil -p).",
+            size_bytes: text.len(),
+            limitation: "Read-only XML Info.plist key extraction only; binary plists and code signatures are not decoded here.",
+        }
+    }
+    let keys = [
+        "CFBundleName",
+        "CFBundleIdentifier",
+        "CFBundleShortVersionString",
+        "CFBundleVersion",
+        "CFBundleExecutable",
+        "LSMinimumSystemVersion",
+        "CFBundlePackageType",
+    ]
+    let out = ""
+    let found = 0u64
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let v = plist_xml_string_value(text, k)
+        if !v.is_empty() {
+            if found > 0 { out.push(", ") }
+            out.push("${k}=${v}")
+            found = found + 1
+        }
+    }
+    FormatReport {
+        format_name: "Apple Info.plist (XML)",
+        category: "apple",
+        detail: if found > 0 { "${found} key(s): ${out}" } else { "XML plist parsed; no standard CFBundle keys found." },
+        size_bytes: text.len(),
+        limitation: "Read-only XML Info.plist metadata only; no code-signature validation.",
+    }
+}
+
+test "apple xml plist metadata parser" {
+    let sample = "<?xml version=\"1.0\"?><plist><dict><key>CFBundleName</key><string>REA Craft</string><key>CFBundleIdentifier</key><string>org.blood-rea-craft.workbench</string><key>CFBundleShortVersionString</key><string>0.4.0</string></dict></plist>"
+    let rep = inspect_apple_plist_xml(sample)
+    assert rep.format_name == "Apple Info.plist (XML)"
+    assert rep.detail.contains("CFBundleName=REA Craft")
+    assert rep.detail.contains("CFBundleIdentifier=org.blood-rea-craft.workbench")
+    assert rep.detail.contains("CFBundleShortVersionString=0.4.0")
+
+    let missing_key = inspect_apple_plist_xml("<plist><dict><key>Foo</key><string>Bar</string></dict></plist>")
+    assert missing_key.detail.contains("no standard CFBundle keys found")
+
+    let bad = inspect_apple_plist_xml("not a plist")
+    assert bad.format_name == "not-xml-plist"
+}
+
+test "universal binaries are not Java classes; zip listing uses the central directory" {
+    let fat: [u8; 12] = [0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2, 0, 0, 0, 0]
+    assert inspect_java_class(fat).format_name == "not-java-class"
+    // A streamed entry: sizes are zero in the local header and real in the directory.
+    let zip: Vec<u8> = [0x50, 0x4B, 3, 4]
+    for _ in 0..26 { zip.push(0) }
+    let start = zip.len()
+    for b in [0x50u8, 0x4B, 1, 2] { zip.push(b) }
+    for i in 4..46 { zip.push(if i == 20 { 7u8 } else if i == 24 { 5u8 } else if i == 28 { 1u8 } else { 0u8 }) }
+    zip.push(0x61)
+    let size = zip.len() - start
+    for b in [0x50u8, 0x4B, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0] { zip.push(b) }
+    for n in [size, start] {
+        zip.push(n.to_u8())
+        for _ in 0..3 { zip.push(0) }
+    }
+    zip.push(0); zip.push(0)
+    assert list_zip_entries(zip.slice(0u64, zip.len()), 64u64).detail.contains("a (store, 7/5B)")
+}
+
+fn report(name: str, category: str, detail: str, size: u64, limitation: str) -> FormatReport {
+    FormatReport { format_name: name.clone(), category: category.clone(), detail: detail.clone(), size_bytes: size, limitation: limitation.clone() }
+}
+
+// Width and height come from the first start-of-frame segment.
+pub fn inspect_jpeg(data: [u8]) -> FormatReport {
+    let limit = "Read-only JPEG frame header only."
+    if !has_prefix(data, [0xFF, 0xD8, 0xFF]) {
+        return report("not-jpeg", "media", "Input does not start with a JPEG marker.", data.len(), limit)
+    }
+    let off = 2u64
+    while off + 9 < data.len() {
+        if data[off] != 0xFF { break }
+        let marker = data[off + 1]
+        if marker == 0xFF {
+            off = off + 1
+            continue
+        }
+        if marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+            let h = read_u16_be(data, off + 5)
+            let w = read_u16_be(data, off + 7)
+            return report("JPEG", "media", "${w}x${h} px, ${data[off + 4]}-bit, components=${data[off + 9]}", data.len(), limit)
+        }
+        off = off + 2 + read_u16_be(data, off + 2)
+    }
+    report("JPEG", "media", "no frame header found", data.len(), limit)
+}
+
+priv fn capture_protocol(data: [u8], at: u64, len: u64, link: u64) -> u64 {
+    // 0 other, 1 TCP, 2 UDP, 3 ICMP, 4 ARP; Ethernet (1) and raw IP (101) only.
+    let ip = at
+    let kind = 0u64
+    if link == 1 {
+        if len < 14 { return 0 }
+        kind = read_u16_be(data, at + 12)
+        ip = at + 14
+    } else if link == 101 && len > 0 {
+        kind = if data[at] / 16 == 6 { 0x86DDu64 } else { 0x0800u64 }
+    }
+    if kind == 0x0806 { return 4 }
+    let proto = if kind == 0x0800 && ip + 20 <= at + len {
+        data[ip + 9]
+    } else if kind == 0x86DD && ip + 40 <= at + len {
+        data[ip + 6]
+    } else {
+        0u8
+    }
+    if proto == 6 { 1 } else if proto == 17 { 2 } else if proto == 1 || proto == 58 { 3 } else { 0 }
+}
+
+// Counts only: no addresses or payloads are reported.
+pub fn summarize_capture(data: [u8]) -> FormatReport {
+    let limit = "Classic pcap only (not pcapng); packet counts by protocol, no payloads or addresses."
+    let little = has_prefix(data, [0xD4, 0xC3, 0xB2, 0xA1]) || has_prefix(data, [0x4D, 0x3C, 0xB2, 0xA1])
+    let big = has_prefix(data, [0xA1, 0xB2, 0xC3, 0xD4]) || has_prefix(data, [0xA1, 0xB2, 0x3C, 0x4D])
+    if (!little && !big) || data.len() < 24 {
+        return report("not-pcap", "network", "Input is not a classic pcap capture.", data.len(), limit)
+    }
+    let link = if little { read_u32_le(data, 20) } else { read_u32_be(data, 20) }
+    let off = 24u64
+    let packets = 0u64
+    let bytes = 0u64
+    let first = 0u64
+    let last = 0u64
+    let seen: [u64; 5] = [0, 0, 0, 0, 0]
+    let cut = false
+    while off + 16 <= data.len() {
+        let ts = if little { read_u32_le(data, off) } else { read_u32_be(data, off) }
+        let len = if little { read_u32_le(data, off + 8) } else { read_u32_be(data, off + 8) }
+        if off + 16 + len > data.len() {
+            cut = true
+            break
+        }
+        if packets == 0 { first = ts }
+        last = ts
+        packets = packets + 1
+        bytes = bytes + len
+        let p = capture_protocol(data, off + 16, len, link)
+        seen[p] = seen[p] + 1
+        off = off + 16 + len
+    }
+    let span = if last >= first { last - first } else { 0u64 }
+    let note = if cut { " (last packet truncated)" } else { "" }
+    report("pcap", "network", "packets=$packets bytes=$bytes seconds=$span linktype=$link tcp=${seen[1]} udp=${seen[2]} icmp=${seen[3]} arp=${seen[4]} other=${seen[0]}$note", data.len(), limit)
+}
+
+priv fn signature_at(data: [u8], at: u64) -> str {
+    let rest = data[at..data.len()]
+    if has_prefix(rest, [0x1F, 0x8B, 0x08]) { "gzip" }
+    else if has_prefix(rest, [0x68, 0x73, 0x71, 0x73]) { "squashfs" }
+    else if has_prefix(rest, [0x27, 0x05, 0x19, 0x56]) { "uImage" }
+    else if has_prefix(rest, [0x7F, 0x45, 0x4C, 0x46]) { "ELF" }
+    else if has_prefix(rest, [0x50, 0x4B, 0x03, 0x04]) { "ZIP" }
+    else if has_prefix(rest, [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) { "xz" }
+    else if has_prefix(rest, [0xD0, 0x0D, 0xFE, 0xED]) { "device-tree" }
+    else { "" }
+}
+
+priv fn block_class(data: [u8], at: u64, end: u64) -> str {
+    let seen: Vec<bool> = []
+    for _ in 0..256u64 { seen.push(false) }
+    let distinct = 0u64
+    let printable = 0u64
+    for i in at..end {
+        let b = data[i]
+        if !seen[b.to_u64()] {
+            seen[b.to_u64()] = true
+            distinct = distinct + 1
+        }
+        if (b >= 32 && b < 127) || b == 9 || b == 10 || b == 13 { printable = printable + 1 }
+    }
+    if distinct == 1 && (data[at] == 0 || data[at] == 0xFF) { "padding" }
+    else if printable * 100 >= (end - at) * 95 { "text" }
+    else if distinct >= 250 { "dense (compressed or encrypted)" }
+    else { "binary" }
+}
+
+// Known container headers on 4-byte boundaries, and what each 4 KiB block looks like.
+pub fn firmware_regions(data: [u8]) -> FormatReport {
+    let limit = "Signature and byte-variety scan of the first 32 MiB; headers are not validated and nothing is extracted."
+    let end = if data.len() > 33554432 { 33554432u64 } else { data.len() }
+    let found = ""
+    let hits = 0u64
+    let at = 0u64
+    while at + 8 <= end && hits < 32 {
+        let name = signature_at(data, at)
+        if !name.is_empty() {
+            found.push(" $name@$at")
+            hits = hits + 1
+        }
+        at = at + 4
+    }
+    let regions = ""
+    let count = 0u64
+    let prev = ""
+    let start = 0u64
+    let off = 0u64
+    while off < end {
+        let stop = if off + 4096 > end { end } else { off + 4096 }
+        let class = block_class(data, off, stop)
+        if class != prev {
+            if !prev.is_empty() && count < 32 {
+                regions.push(" [$start..$off $prev]")
+                count = count + 1
+            }
+            prev = class.clone()
+            start = off
+        }
+        off = stop
+    }
+    if !prev.is_empty() && count < 32 { regions.push(" [$start..$end $prev]") }
+    report("firmware-regions", "firmware", "signatures:${if found.is_empty() { " none" } else { found }}; regions:$regions", data.len(), limit)
+}
+
+pub fn asset_kind(name: str) -> u64 {
+    // 0 other, 1 image, 2 audio, 3 model, 4 video, 5 data, 6 archive
+    let n = name.lower()
+    let kinds: [(str, u64)] = [(".png", 1), (".jpg", 1), (".jpeg", 1), (".dds", 1), (".tga", 1), (".bmp", 1), (".ktx", 1), (".webp", 1), (".wav", 2), (".ogg", 2), (".mp3", 2), (".flac", 2), (".aiff", 2), (".caf", 2), (".m4a", 2), (".fsb", 2), (".bank", 2), (".obj", 3), (".fbx", 3), (".gltf", 3), (".glb", 3), (".mesh", 3), (".mp4", 4), (".webm", 4), (".bik", 4), (".json", 5), (".xml", 5), (".csv", 5), (".bytes", 5), (".zip", 6), (".pak", 6), (".pck", 6), (".assets", 6), (".bundle", 6), (".wad", 6)]
+    for k in kinds {
+        if n.ends_with(k.0) { return k.1 }
+    }
+    0
+}
+
+pub fn asset_summary(names: [str], sizes: [u64]) -> str {
+    let labels: [str; 7] = ["other", "image", "audio", "model", "video", "data", "archive"]
+    let count: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let total: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    for i in 0..names.len() {
+        let k = asset_kind(names[i])
+        count[k] = count[k] + 1
+        total[k] = total[k] + sizes[i]
+    }
+    let out = "${names.len()} file(s):"
+    for k in 0..7u64 {
+        if count[k] > 0 { out.push(" ${labels[k]}=${count[k]} (${total[k]}B)") }
+    }
+    out
+}
+
+test "jpeg size, pcap counts and firmware signatures" {
+    let jpg: [u8; 13] = [0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 3, 0, 4, 3, 0]
+    assert inspect_jpeg(jpg).detail.starts_with("4x3 px")
+    let cap: Vec<u8> = [0xD4, 0xC3, 0xB2, 0xA1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 101, 0, 0, 0]
+    for b in [7u8, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 20, 0, 0, 0] { cap.push(b) }
+    for i in 0..20u64 { cap.push(if i == 0 { 0x45u8 } else if i == 9 { 17u8 } else { 0u8 }) }
+    assert summarize_capture(cap.slice(0u64, cap.len())).detail.contains("packets=1 bytes=20 seconds=0 linktype=101 tcp=0 udp=1")
+    let fw: [u8; 12] = [0, 0, 0, 0, 0x68, 0x73, 0x71, 0x73, 0, 0, 0, 0]
+    assert firmware_regions(fw).detail.contains("squashfs@4")
+    assert asset_kind("A/B.PNG") == 1
+}
+
+priv fn walk_asar(v: std.json.Value, prefix: str, mut names: Vec<str>, mut total: u64, mut count: u64, depth: u64) {
+    if depth > 32 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] != "files" { continue }
+                match values[i] {
+                    .Object { keys: inner, values: kids } => {
+                        for j in 0..inner.len() {
+                            let path = if prefix.is_empty() { inner[j].clone() } else { "$prefix/${inner[j]}" }
+                            let size = asar_entry_size(kids[j])
+                            if asar_is_dir(kids[j]) {
+                                walk_asar(kids[j], path, mut names, mut total, mut count, depth + 1)
+                            } else {
+                                count = count + 1
+                                total = total + size
+                                if names.len() < 40 { names.push("$path (${size}B)") }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn asar_is_dir(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == "files" { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn asar_entry_size(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "size" {
+                    match values[i] {
+                        .Number { value } => return std.text.parse_u64(value.text) ?? 0u64,
+                        _ => return 0u64,
+                    }
+                }
+            }
+            0u64
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn asar_listing(data: [u8], str_size: u64) -> str {
+    let text = try { std.text.from_utf8_slice(data[16..16 + str_size])? } catch { _ => return "header is not UTF-8" }
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return "header is not valid JSON" }
+    let names: Vec<str> = []
+    let total = 0u64
+    let count = 0u64
+    walk_asar(root, "", mut names, mut total, mut count, 0u64)
+    let out = "files=$count, content=${total}B"
+    for n in names { out.push("\n  $n") }
+    out
+}
+
+// One entry point: pick the parser from the file's first bytes and name.
+pub fn identify(path: str, data: [u8]) -> FormatReport {
+    let low = path.lower()
+    if data.len() >= 17 && low.ends_with(".asar") { return inspect_asar_header(data) }
+    if has_prefix(data, [0x50, 0x4B, 0x03, 0x04]) {
+        if low.ends_with(".apk") { return inspect_android_apk(data) }
+        return list_zip_entries(data, 40u64)
+    }
+    if has_prefix(data, [0xCA, 0xFE, 0xBA, 0xBE]) && low.ends_with(".class") { return inspect_java_class(data) }
+    if has_prefix(data, [0x4D, 0x5A]) { return inspect_pe_clr(data) }
+    if has_prefix(data, [0x00, 0x61, 0x73, 0x6D]) { return inspect_wasm_sections(data) }
+    if has_prefix(data, [0x53, 0x51, 0x4C, 0x69, 0x74, 0x65]) { return inspect_sqlite_header(data) }
+    if low.ends_with(".pcap") { return summarize_capture(data) }
+    if has_prefix(data, [0x89, 0x50, 0x4E, 0x47]) || has_prefix(data, [0xFF, 0xD8, 0xFF]) || has_prefix(data, [0x42, 0x4D]) {
+        return inspect_media_header(data)
+    }
+    if has_prefix(data, [0x7F, 0x45, 0x4C, 0x46]) || has_prefix(data, [0xCF, 0xFA, 0xED, 0xFE]) || has_prefix(data, [0xCA, 0xFE, 0xBA, 0xBE]) {
+        let sections = inspect_native_sections(data)
+        if !sections.format_name.starts_with("unsupported") { return sections }
+    }
+    if low.ends_with(".js") || low.ends_with(".mjs") || low.ends_with(".cjs") {
+        try {
+            return inspect_js_bundle_text(std.text.from_utf8_slice(data)?)
+        } catch { std.Malformed { .. } => () }
+    }
+    inspect_format_bytes(data)
+}
+
+test "identify picks asar listing and java class" {
+    let json = "{\"files\":{\"a\":{\"files\":{\"b.js\":{\"size\":3,\"offset\":\"0\"}}}}}"
+    let n = json.len()
+    let raw: Vec<u8> = []
+    for v in [4u64, n + 8, n + 4, n] {
+        let x = v
+        for _ in 0..4u64 {
+            raw.push((x % 256).to_u8())
+            x = x / 256
+        }
+    }
+    for i in 0..n { raw.push(json.byte(i)) }
+    let r = identify("app.asar", raw.slice(0u64, raw.len()))
+    assert r.format_name == "Electron ASAR"
+    assert r.detail.contains("files=1, content=3B")
+    assert r.detail.contains("a/b.js (3B)")
+}

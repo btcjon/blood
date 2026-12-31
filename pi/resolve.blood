@@ -1,0 +1,322 @@
+namespace blood_pi
+
+// Credentials and per-request settings, resolved on the main thread before a
+// request: config values ($VAR, !command), auth.json, models.json, environment.
+
+// Everything a request needs beyond the conversation. Copied to stream workers.
+@derive(Eq, Show)
+pub struct RequestConfig {
+    pub info: ModelInfo = ModelInfo {},
+    // Resolved "Name: value" lines from models.json and the catalog.
+    pub headers: Vec<str> = [],
+    // --base-url or OPENAI_BASE_URL: an OpenAI-compatible server outside pi's config.
+    pub flag_base: str = "",
+    // The provider --base-url and --api-key were given for.
+    pub flag_provider: str = "",
+    pub flag_key: str = "",
+    // OPENAI_BASE_URL, while the provider is openai.
+    pub env_base: str = "",
+    // A header or key in models.json that could not be resolved.
+    pub config_error: str = "",
+    // A summary request carries no tools.
+    pub omit_tools: bool = false,
+    // settings compaction.modelOverrides for this model; 0 = not set.
+    pub compaction_reserve: u64 = 0,
+    pub compaction_keep: u64 = 0,
+    pub auth_for: str = "",
+    pub bearer: bool = false,
+    pub budgets: str = "",
+    pub long_cache: bool = false,
+    pub no_cache: bool = false,
+    pub idle_secs: u64 = 300,
+    // Settings for Azure/Cloudflare/Vertex that may come from the credential.
+    pub azure_version: str = "v1",
+}
+
+// `$NAME`, `${NAME}`, `$$`, `$!` and a leading `!command`, as pi resolves them.
+// .None when a variable is missing or the command fails.
+pub fn resolve_config_value(value: str, cred_env: [str]) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if value.starts_with("!") {
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, value[1..value.len()].clone())
+        let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+        if !(res.status is .Code(0)) { return .None }
+        let out = res.stdout.trim().clone()
+        return if out.is_empty() { .None } else { .Some(out) }
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = value.len()
+    while i < n {
+        let c = value.byte(i)
+        if c != 36 || i + 1 >= n {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let next = value.byte(i + 1)
+        if next == 36 || next == 33 {
+            out.push_byte(next)
+            i += 2
+            continue
+        }
+        let braced = next == 123
+        let from = if braced { i + 2 } else { i + 1 }
+        let end = from
+        while end < n && is_name_byte(value.byte(end), end == from) { end += 1 }
+        if end == from || (braced && (end >= n || value.byte(end) != 125)) {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let name = value[from..end].clone()
+        let found = env_value(name, cred_env)
+        if found.is_empty() { return .None }
+        out.push_str(found)
+        i = if braced { end + 1 } else { end }
+    }
+    .Some(out.to_str() catch { std.Malformed { .. } => value.clone() })
+}
+
+fn is_name_byte(c: u8, first: bool) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (!first && c >= 48 && c <= 57)
+}
+
+// A stored credential's env object takes priority over the process.
+pub fn env_value(name: str, cred_env: [str]) -> str needs { std.sys.Env } {
+    let prefix = "$name\t"
+    for line in cred_env {
+        if line.starts_with(prefix) { return line[prefix.len()..line.len()].clone() }
+    }
+    std.sys.Env.var_non_empty(name) ?? ""
+}
+
+pub fn agent_dir_for(home: str, agent_dir: str = "") -> str needs { std.sys.Env } {
+    if !agent_dir.is_empty() { return agent_dir.clone() }
+    if std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") is .Some(d) { return d }
+    if home.is_empty() { "" } else { std.path.join(home, ".pi/agent") }
+}
+
+@derive(Eq, Show)
+pub struct Credential {
+    pub kind: str = "",
+    // Unresolved key text from auth.json.
+    pub key: str = "",
+    pub env: Vec<str> = [],
+}
+
+pub fn load_credential(agent_dir: str, provider: str) -> Credential needs { std.sys.Fs } {
+    let none = Credential {}
+    if agent_dir.is_empty() { return none }
+    let raw = std.sys.Fs.read_text(std.path.join(agent_dir, "auth.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return none
+    }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return none }
+    let name = provider.clone()
+    if doc.get_view(name).is_none() && provider == "azure-openai-responses" { name = "azure" }
+    if doc.get_view(name).is_none() && provider == "azure" { name = "azure-openai-responses" }
+    let .Some(entry) = doc.get_view(name) else { return none }
+    if entry.as_str() is .Some(s) { return Credential { kind: "api_key", key: s.clone() } }
+    let owned = entry.to_owned()
+    let env: Vec<str> = []
+    if owned.get_view("env") is .Some(e) {
+        let values = e.to_owned()
+        for k in object_keys(values.clone()) { env.push("$k\t${json_str_field(values, k)}") }
+    }
+    let kind = json_str_field(owned, "type")
+    Credential { kind: kind, key: json_str_field(owned, "key"), env: env }
+}
+
+// The stored API key for a provider, resolved; "" when there is none.
+pub fn load_auth_key(home: str, provider: str, agent_dir: str = "") -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cred = load_credential(agent_dir_for(home, agent_dir), provider)
+    if cred.key.is_empty() { return "" }
+    resolve_config_value(cred.key, cred.env.view_of()) ?? ""
+}
+
+@derive(Eq, Show)
+pub struct ProviderAuth {
+    pub key: str = "",
+    pub bearer: bool = false,
+    pub source: str = "",
+    pub env: Vec<str> = [],
+}
+
+// The variable that supplies a provider's key, without reading the value.
+fn env_key_name(provider: str, cred_env: [str]) -> str needs { std.sys.Env } {
+    let names = provider_env_names(provider)
+    if names.is_empty() { return "" }
+    for name in names.split(",") {
+        let value = env_value(name, cred_env)
+        if value.is_empty() { continue }
+        // Claude plan tokens are for Anthropic's own apps; see README.
+        if name == "ANTHROPIC_OAUTH_TOKEN" && value.contains("sk-ant-oat") { continue }
+        return name.clone()
+    }
+    ""
+}
+
+// Whether something can authenticate the provider. Runs no commands.
+pub fn has_provider_auth(agent_dir: str, models_json: str, provider: str, home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let cred = load_credential(agent_dir, provider)
+    if !cred.key.is_empty() { return true }
+    if !json_member_str(provider_config(models_json, provider), "apiKey").is_empty() { return true }
+    if provider == "llama.cpp" { return cred.kind == "api_key" || !env_value("LLAMA_BASE_URL", cred.env.view_of()).is_empty() }
+    if provider == "amazon-bedrock" {
+        let keys = load_aws_keys(home)
+        if !keys.access.is_empty() && !keys.secret.is_empty() { return true }
+    }
+    !env_key_name(provider, cred.env.view_of()).is_empty()
+}
+
+// pi's order: auth.json, then models.json apiKey, then the environment.
+// (--api-key is applied by the caller.)
+pub fn provider_auth(agent_dir: str, models_json: str, provider: str) -> ProviderAuth needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cred = load_credential(agent_dir, provider)
+    let env = cred.env.clone()
+    if !cred.key.is_empty() {
+        return ProviderAuth { key: resolve_config_value(cred.key, env.view_of()) ?? "", source: "auth.json", env: env }
+    }
+    let configured = json_member_str(provider_config(models_json, provider), "apiKey")
+    if !configured.is_empty() {
+        return ProviderAuth { key: resolve_config_value(configured, env.view_of()) ?? "", source: "models.json", env: env }
+    }
+    let name = env_key_name(provider, env.view_of())
+    if name.is_empty() { return ProviderAuth { env: env } }
+    ProviderAuth { key: env_value(name, env.view_of()), bearer: name == "ANTHROPIC_AUTH_TOKEN", source: name, env: env }
+}
+
+fn settings_member(agent_dir: str, cwd: str, project: bool, key: str) -> str needs { std.sys.Fs } {
+    let out = json_member(read_settings_doc(agent_dir), key)
+    if project { out = merge_json_objects_or(out, json_member(read_settings_doc(std.path.join(cwd, ".pi")), key)) }
+    out
+}
+
+fn merge_json_objects_or(a: str, b: str) -> str {
+    if b.starts_with("{") && a.starts_with("{") { return merge_json_objects(a, b) }
+    if b.is_empty() { a.clone() } else { b.clone() }
+}
+
+// Base URL with pi's {PLACEHOLDER} parts filled in.
+fn fill_base_url(base: str, cred_env: [str]) -> str needs { std.sys.Env } {
+    let out = base.clone()
+    for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+        let mark = "{$name}"
+        if out.contains(mark) { out = out.replace(mark, env_value(name, cred_env)) }
+    }
+    if out.contains("{location}") {
+        let zone = env_value("GOOGLE_CLOUD_LOCATION", cred_env)
+        out = out.replace("{location}", if zone.is_empty() { "us-central1" } else { zone })
+    }
+    out
+}
+
+// Bring s.req (and on a provider change the key) up to date with s.provider/model.
+pub fn prepare_model(mut s: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.provider == "codex" || s.provider == "local" { return }
+    let agent_dir = agent_dir_for(s.home, s.agent_dir)
+    s.models_json = load_models_json(agent_dir)
+    if s.provider == "llama.cpp" { s.models_json = with_llama_models(s.models_json, agent_dir) }
+    let info = model_info(s.models_json, s.provider, s.model)
+    let cred = load_credential(agent_dir, s.provider)
+    let env = cred.env.clone()
+
+    if s.req.auth_for != s.provider {
+        // A model switch changed the provider: the old key must not follow.
+        let found = provider_auth(agent_dir, s.models_json, s.provider)
+        let flag = s.req.flag_provider == s.provider && !s.req.flag_key.is_empty()
+        s.api_key = if flag { s.req.flag_key.clone() } else { found.key.clone() }
+        s.has_api_key = !s.api_key.is_empty()
+        s.req.bearer = found.bearer && !flag
+        if s.provider == "amazon-bedrock" {
+            let c = cloud_config(s.provider, s.home)
+            s.api_key = c.api_key.clone()
+            s.has_api_key = c.has_key
+        }
+        if s.provider == "ollama" || s.provider == "llama.cpp" {
+            if s.api_key.is_empty() { s.api_key = s.provider.clone() }
+            s.has_api_key = true
+        }
+        s.req.auth_for = s.provider.clone()
+    }
+
+    if s.provider == "azure" || s.provider == "azure-openai-responses" {
+        let explicit = env_value("AZURE_OPENAI_BASE_URL", env.view_of())
+        let resource = env_value("AZURE_OPENAI_RESOURCE_NAME", env.view_of())
+        let base = azure_base_url(explicit, resource)
+        if !base.is_empty() { info.base_url = "$base/openai/v1" }
+        let version = env_value("AZURE_OPENAI_API_VERSION", env.view_of())
+        s.req.azure_version = if version.is_empty() { "v1" } else { version }
+    }
+    if s.provider == "llama.cpp" {
+        let base = env_value("LLAMA_BASE_URL", env.view_of())
+        info.base_url = "${llama_server_url(base)}/v1"
+    }
+    if s.provider == "ollama" {
+        let host = env_value("OLLAMA_HOST", env.view_of())
+        if !host.is_empty() && json_member_str(provider_config(s.models_json, "ollama"), "baseUrl").is_empty() {
+            info.base_url = if host.contains("://") { "$host/v1" } else { "http://$host/v1" }
+        }
+    }
+    // With an API key pi talks to Vertex's global endpoint.
+    if s.provider == "google-vertex" && info.base_url.contains("{location}") { info.base_url = "https://aiplatform.googleapis.com" }
+    info.base_url = fill_base_url(info.base_url, env.view_of())
+
+    let headers: Vec<str> = []
+    s.req.config_error = ""
+    for line in info.headers {
+        let tab = line.find("\t") catch { NotFound { .. } => continue }
+        let name = line[0..tab].clone()
+        let raw = line[(tab + 1)..line.len()].clone()
+        let value = resolve_config_value(raw.clone(), env.view_of()) ?? ""
+        if !value.is_empty() {
+            headers.push("$name: $value")
+        } else if !raw.is_empty() {
+            let from = if raw.starts_with("!") { "shell command: ${raw[1..raw.len()]}" } else { "environment variable: ${raw.replace("$$", "").replace("{", "").replace("}", "")}" }
+            s.req.config_error = "Failed to resolve provider \"${s.provider}\" header \"$name\" from $from"
+        }
+    }
+    if info.auth_header && !s.api_key.is_empty() { headers.push("Authorization: Bearer ${s.api_key}") }
+    s.req.headers = headers
+    s.req.info = info
+
+    s.req.env_base = ""
+    if s.provider == "openai" && json_member_str(provider_config(s.models_json, "openai"), "baseUrl").is_empty() {
+        s.req.env_base = std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? ""
+    }
+
+    let project = !s.no_approve_project
+    s.req.budgets = settings_member(agent_dir, s.cwd, project, "thinkingBudgets")
+    let overrides = json_member(json_member(settings_member(agent_dir, s.cwd, project, "compaction"), "modelOverrides"), "${s.provider}/${s.model}")
+    s.req.compaction_reserve = std.num.parse_u64(json_member(overrides, "reserveTokens")) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    s.req.compaction_keep = std.num.parse_u64(json_member(overrides, "keepRecentTokens")) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    let retention = env_value("PI_CACHE_RETENTION", env.view_of())
+    s.req.long_cache = retention == "long"
+    s.req.no_cache = retention == "none"
+    let idle = settings_member(agent_dir, s.cwd, project, "httpIdleTimeoutMs")
+    let ms = std.num.parse_u64(idle) catch { std.Malformed { .. } | std.Overflow { .. } => 300000u64 }
+    s.req.idle_secs = (ms + 999) / 1000
+}
+
+// The fields a stream worker needs to build the same request.
+pub fn copy_request_fields(s: AppState, mut worker: AppState) {
+    worker.req = s.req.clone()
+    worker.models_json = s.models_json.clone()
+    worker.session_id = s.session_id.clone()
+    worker.cwd = s.cwd.clone()
+}
+
+// A stream worker declares the same tools as the main state, including ones
+// tool_search loaded. (A summary request must not take the conversation.)
+pub fn copy_tool_fields(s: AppState, mut worker: AppState) {
+    worker.no_tools = s.no_tools
+    worker.no_builtin_tools = s.no_builtin_tools
+    worker.enabled_tools = s.enabled_tools.clone()
+    worker.excluded_tools = s.excluded_tools.clone()
+    worker.default_tools = s.default_tools.clone()
+    worker.has_default_tools = s.has_default_tools
+    worker.extra_tools = s.extra_tools
+    worker.messages = s.messages.clone()
+    worker.branch_head = s.branch_head
+}

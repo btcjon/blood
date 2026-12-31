@@ -1,0 +1,941 @@
+namespace blood_pi
+
+test "Codex fork request can exclude a selected turn" {
+    let wire = codex_encode_thread_fork(7, "thread-parent", "/tmp", "", "workspace-write", "on-request", "", "", "turn-selected")
+    assert wire.contains("\"beforeTurnId\":\"turn-selected\"")
+    assert wire.contains("\"threadId\":\"thread-parent\"")
+    let latest = codex_encode_thread_fork(8, "thread-parent", "/tmp", "", "workspace-write", "on-request")
+    assert !latest.contains("beforeTurnId")
+}
+
+test "parse_cli_args handles flags and prompt" {
+    let args = ["-p", "--model", "anthropic/claude-sonnet-4-5", "--offline", "-c", "--max-turns", "7", "hello", "world"]
+    let cfg = parse_cli_args(args)
+    assert cfg.mode == .Print
+    assert cfg.model == "anthropic/claude-sonnet-4-5"
+    assert cfg.offline
+    assert cfg.continue_last
+    assert cfg.max_turns == 7
+    assert cfg.prompt == "hello world"
+}
+
+test "parse_cli_args handles json mode, resume, fork, and help" {
+    let cfg = parse_cli_args(["--mode", "json", "--sessions", "--fork", "--help"])
+    assert cfg.mode == .Json
+    assert cfg.resume_session
+    assert cfg.fork_last
+    assert cfg.show_help
+}
+
+test "parse_slash_command parses core commands" {
+    assert parse_slash_command("/help") == .Some(.Help)
+    assert parse_slash_command("/model openai/gpt-5") == .Some(.Model { spec: "openai/gpt-5" })
+    assert parse_slash_command("/fork 3") == .Some(.Fork { msg_id: 3 })
+    assert parse_slash_command("/undo") == .Some(.Undo)
+    assert parse_slash_command("/sessions") == .Some(.Sessions)
+    assert parse_slash_command("/theme nord") == .Some(.Theme { name: "nord" })
+    assert parse_slash_command("/quit") == .Some(.Quit)
+    assert parse_slash_command("not a command").is_none()
+}
+
+test "ansi strip, visible_len, wrap_text, and truncate_text" {
+    let styled = style_text("hello", BOLD, true)
+    assert strip_ansi(styled) == "hello"
+    assert visible_len(styled) == 5
+    assert truncate_text("abcdefghij", 6) == "abc..."
+    let lines = wrap_text("one two three four five", 10)
+    assert lines.len() >= 2
+}
+
+test "decode_keys decodes arrows, ctrl shortcuts, backspace, and text" {
+    let raw: [u8; 10] = [97, 98, 27, 91, 65, 27, 91, 68, 127, 13]
+    let keys = decode_keys(raw)
+    assert keys.len() == 6
+    assert keys[0] == .Char { ch: "a" }
+    assert keys[1] == .Char { ch: "b" }
+    assert keys[2] == .Up
+    assert keys[3] == .Left
+    assert keys[4] == .Backspace
+    assert keys[5] == .Enter
+}
+
+test "line editor supports editing, kill-word, history, and autocomplete" {
+    let ed = LineEditor.new()
+    ed.insert("hello world")
+    ed.kill_word_back()
+    assert ed.text == "hello "
+    ed.move_home()
+    ed.insert("say ")
+    assert ed.text == "say hello "
+    let hist = ["/help", "read main.blood"]
+    ed.history_prev(hist)
+    assert ed.text == "read main.blood"
+    ed.history_prev(hist)
+    assert ed.text == "/help"
+    ed.history_next(hist)
+    assert ed.text == "read main.blood"
+    assert autocomplete_slash("/mo") == .Some("/model")
+    assert autocomplete_slash("/cle") == .Some("/clear")
+    assert autocomplete_slash("/cl").is_none()
+    assert autocomplete_slash("/s").is_none()
+}
+
+test "tools read, write, edit, ls, find, and grep work in MemFs" {
+    provide { std.sys.MemFs } {
+        let w = tool_write("/proj", "src/hi.txt", "alpha\nbeta\ngamma\n")
+        assert !w.is_error
+        assert w.output.contains("src/hi.txt")
+
+        let r = tool_read("/proj", "src/hi.txt", 2, 1)
+        assert !r.is_error
+        assert r.output.starts_with("2 | beta")
+        assert r.output.contains("1 more lines")
+
+        let e = tool_edit("/proj", "src/hi.txt", "beta", "BETA")
+        assert !e.is_error
+        assert e.output.contains("- beta")
+        assert e.output.contains("+ BETA")
+
+        let g = tool_grep("/proj", "src/hi.txt", "BETA")
+        assert !g.is_error
+        assert g.output.contains("src/hi.txt:2: BETA")
+
+        let _ = tool_write("/proj", "alpha.blood", "fn main() {}")
+        let l = tool_ls("/proj", ".")
+        assert !l.is_error
+        assert l.output.contains("alpha.blood")
+
+        let f = tool_find("/proj", "alpha")
+        assert !f.is_error
+        assert f.output.contains("alpha.blood")
+
+        let dup = tool_write("/proj", "dup.txt", "x x")
+        assert !dup.is_error
+        let bad = tool_edit("/proj", "dup.txt", "x", "y")
+        assert bad.is_error
+        assert bad.output.contains("2 locations")
+
+        let missing = tool_read("/proj", "nope.txt")
+        assert missing.is_error
+    }
+}
+
+test "provider payload builders and response parsers handle tool calls" {
+    let s = AppState.new("/repo", "anthropic", "claude-sonnet-4-5")
+    let _ = s.add_message(.User, "read package.blood")
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+
+    let ap = build_anthropic_payload(s, active.view_of())
+    assert ap.contains("\"claude-sonnet-4-5\"")
+    assert ap.contains("\"read\"")
+
+    let ar = parse_anthropic_response("{\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\"},{\"type\":\"text\",\"text\":\"Checking.\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\",\"input\":{\"path\":\"package.blood\"}}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20},\"stop_reason\":\"tool_use\"}")
+    assert !ar.is_error
+    assert ar.thinking == "plan"
+    assert ar.text == "Checking."
+    assert ar.tool_calls.len() == 1
+    assert ar.tool_calls[0].id == "tu_1"
+    assert ar.tool_calls[0].path == "package.blood"
+    assert ar.tokens_in == 10
+    assert ar.tokens_out == 20
+
+    let op = build_openai_payload(s, active.view_of())
+    assert op.contains("\"tool\"") || op.contains("\"tools\"")
+    let or = parse_openai_response("{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}")
+    assert !or.is_error
+    assert or.tool_calls.len() == 1
+    assert or.tool_calls[0].name == "bash"
+    assert or.tool_calls[0].command == "ls"
+
+    let gp = build_gemini_payload(s, active.view_of())
+    assert gp.contains("functionDeclarations")
+    let gr = parse_gemini_response("{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Done.\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"main.blood\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":8,\"candidatesTokenCount\":4}}")
+    assert !gr.is_error
+    assert gr.text == "Done."
+    assert gr.tool_calls.len() == 1
+    assert gr.tool_calls[0].path == "main.blood"
+}
+
+test "session tree branching, fork, undo, compact, list, and JSONL persistence" {
+    provide { std.sys.MemFs } {
+        let s = AppState.new("/proj", "local", "blood-local")
+        s.home = "/home"
+        let id1 = s.add_message(.User, "first question")
+        let id2 = s.add_message(.Assistant, "first answer")
+        assert fork_to(mut s, id1)
+        let id3 = s.add_message(.Assistant, "alternate branch")
+        let path = branch_path(s.messages.view_of(), s.branch_head)
+        assert path.len() == 2
+        assert path[0].id == id1
+        assert path[1].id == id3
+        assert id2 != id3
+
+        let p = default_session_path("/home", "/proj", s.session_id)
+        save_session(p, s)?
+        let listed = list_sessions("/home", "/proj")
+        assert listed.len() == 1
+        assert listed[0].id == "session-001"
+
+        let loaded = AppState.new("/proj", "local", "blood-local")
+        assert load_session(p, mut loaded)
+        assert loaded.messages.len() == 3
+        assert loaded.branch_head == id3
+
+        assert undo_last_turn(mut loaded)
+        assert loaded.branch_head == 0
+
+        let _ = loaded.add_message(.User, "follow up 1")
+        let _ = loaded.add_message(.Assistant, "reply 1")
+        let _ = loaded.add_message(.User, "follow up 2")
+        let _ = loaded.add_message(.Assistant, "reply 2")
+        let dropped = compact_active_branch(mut loaded, 2)
+        assert dropped == 2
+    }
+}
+
+test "context file discovery and auth.json loading" {
+    provide { std.sys.MemFs } {
+        let _ = tool_write("/repo", "AGENTS.md", "Keep changes minimal.")
+        let files = find_context_files("/repo")
+        assert files.len() == 1
+        assert files[0] == "AGENTS.md"
+        let prompt = load_context_prompt("/repo", files.view_of())
+        assert prompt.contains("Keep changes minimal.")
+
+        let _ = tool_write("/home", ".pi/agent/auth.json", "{\"anthropic\":\"sk-ant-test\"}")
+        assert load_auth_key("/home", "anthropic") == "sk-ant-test"
+    }
+}
+
+test "tui renders viewport frame, header, messages, diff output, and footer" {
+    let s = AppState.new("/repo", "anthropic", "claude-sonnet-4-5")
+    s.git_branch = "main"
+    s.term_height = 20
+    let _ = s.add_message(.User, "fix the bug")
+    let _ = s.add_message(.Assistant, "Updated the file.", "checking diff")
+    let tr = ToolResult {
+        tool_call_id: "1",
+        name: "edit",
+        output: "edited a.txt\n- old\n+ new",
+        is_error: false,
+    }
+    let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+    let ed = LineEditor.new()
+    ed.insert("/he")
+    let frame = render_viewport_frame(s, ed, false)
+    assert frame.contains("pi")
+    assert frame.contains("fix the bug")
+    assert frame.contains("Updated the file.")
+    assert frame.contains("edit")
+    assert frame.contains("anthropic/claude-sonnet-4-5")
+    assert frame.contains("/he")
+}
+
+test "slash commands update model, theme, thinking, and session state" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        let s = AppState.new("/repo", "local", "blood-local")
+        let r1 = handle_slash(.Model { spec: "openai/gpt-5" }, mut s)
+        assert r1.contains("openai/gpt-5")
+        assert s.provider == "openai"
+        assert s.model == "gpt-5"
+
+        let r2 = handle_slash(.Theme { name: "nord" }, mut s)
+        assert r2.contains("Nord")
+        assert s.theme == .Nord
+
+        let _ = handle_slash(.ShowThinking, mut s)
+        assert !s.show_thinking
+
+        s.provider = "codex"
+        let r3 = handle_slash(.Thinking { level: "high" }, mut s)
+        assert r3.contains("next Codex turn")
+        assert s.reasoning_effort == "high"
+        let r4 = handle_slash(.Thinking { level: "invalid" }, mut s)
+        assert r4.contains("Unsupported")
+        assert s.reasoning_effort == "high"
+        assert parse_slash_command("/thinking high") == .Some(.Thinking { level: "high" })
+        assert parse_slash_command("/show-thinking") == .Some(.ShowThinking)
+
+        let _ = handle_slash(.Quit, mut s)
+        assert !s.running
+    }
+    }
+}
+
+test "render_footer keeps status visible at narrow terminal widths" {
+    let s = AppState.new("/very/long/project/path/that/exceeds/normal/terminal/width", "anthropic", "claude-sonnet-4-5")
+    s.git_branch = "feature/streaming-cancel"
+    s.status_text = "cancelled"
+    s.tokens_in = 1234
+    s.tokens_out = 567
+
+    s.term_width = 80
+    let f80 = strip_ansi(render_footer(s, false))
+    assert f80.contains("cancelled")
+
+    s.term_width = 60
+    let f60 = strip_ansi(render_footer(s, false))
+    assert f60.contains("cancelled")
+
+    s.term_width = 40
+    let f40 = strip_ansi(render_footer(s, false))
+    assert f40.contains("cancelled")
+
+    s.status_text = "● streaming"
+    s.term_width = 50
+    let f50 = strip_ansi(render_footer(s, false))
+    assert f50.contains("● streaming")
+}
+
+test "approval policy helpers and /approval slash command" {
+    provide { std.sys.Host } {
+        assert tool_needs_approval("bash")
+        assert tool_needs_approval("write")
+        assert tool_needs_approval("edit")
+        assert !tool_needs_approval("read")
+        assert !tool_needs_approval("ls")
+        assert parse_approval_policy("ask") == .Some(.Ask)
+        assert parse_approval_policy("allow") == .Some(.AllowAll)
+        assert parse_approval_policy("deny") == .Some(.DenyMutating)
+
+        let s = AppState.new("/repo", "local", "blood-local")
+        assert !is_session_approved(s, "bash")
+        approve_for_session(mut s, "bash")
+        assert is_session_approved(s, "bash")
+        provide { std.sys.MemFs } {
+            let r = handle_slash(.Approval { mode: "deny" }, mut s)
+            assert r.contains("DenyMutating")
+            assert s.approval_policy == .DenyMutating
+            let _ = handle_slash(.Approval { mode: "reset" }, mut s)
+            assert !is_session_approved(s, "bash")
+        }
+    }
+}
+
+test "multiline and long draft render within viewport bounds" {
+    let s = AppState.new("/repo", "local", "blood-local")
+    s.term_width = 40
+    s.term_height = 18
+    let ed = LineEditor.new()
+    ed.insert("line one\nline two\n0123456789abcdefghijklmnopqrstuvwxyz0123456789")
+    let frame = strip_ansi(render_viewport_frame(s, ed, false))
+    assert frame.contains("line one")
+    assert frame.contains("line two")
+    assert frame.contains("0123456789")
+    assert frame.contains("· ")
+}
+
+test "live slash popup filters built-ins, skills, and prompt templates" {
+    let skills: Vec<SkillEntry> = [SkillEntry { name: "audit", description: "security review", path: ".pi/skills/audit/SKILL.md", body: "Check risks." }]
+    let templates: Vec<PromptTemplate> = [PromptTemplate { name: "fix", description: "fix bug", path: ".pi/prompts/fix.md", body: "Fix $$ARGUMENTS" }]
+    let items = filtered_slash_items("/ap", skills.view_of(), templates.view_of())
+    assert items.len() == 1
+    assert items[0].cmd == "/approval"
+
+    let sk_items = filtered_slash_items("/skill:au", skills.view_of(), templates.view_of())
+    assert sk_items.len() == 1
+    assert sk_items[0].cmd == "/skill:audit"
+
+    let tpl_items = filtered_slash_items("/fi", skills.view_of(), templates.view_of())
+    assert tpl_items.len() == 1
+    assert tpl_items[0].cmd == "/fix"
+
+    let s = AppState.new("/repo", "local", "blood-local")
+    s.skills = skills
+    s.prompt_templates = templates
+    let ed = LineEditor.new()
+    ed.insert("/lo")
+    let frame = strip_ansi(render_viewport_frame(s, ed, false))
+    assert frame.contains("/login")
+    assert frame.contains("commands (")
+}
+
+test "skills and prompt templates discover from MemFs and expand arguments" {
+    provide { std.sys.MemFs } {
+        let _ = tool_write("/repo", ".pi/skills/review/SKILL.md", "---\nname: review\ndescription: Code review helper\n---\nReview carefully.")
+        let _ = tool_write("/repo", ".pi/prompts/explain.md", "---\ndescription: Explain code\n---\nExplain $$ARGUMENTS clearly.")
+        let skills = discover_skills("/repo", "/home/.pi/agent", [], false)
+        assert skills.len() == 1
+        assert skills[0].name == "review"
+        assert skills[0].description == "Code review helper"
+
+        let templates = discover_prompt_templates("/repo", "/home/.pi/agent", [], false)
+        assert templates.len() == 1
+        assert templates[0].name == "explain"
+
+        let sk_exp = expand_skill_prompt(skills.view_of(), "review", "main.blood")
+        assert sk_exp is .Some(body) && body.contains("Review carefully.") && body.contains("main.blood")
+
+        let tpl_exp = expand_template_prompt(templates.view_of(), "explain", "stdio_proc.blood")
+        assert tpl_exp == .Some("Explain stdio_proc.blood clearly.")
+    }
+}
+
+test "session rename, clone, custom dir, and markdown/html export" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        let s = AppState.new("/repo", "codex", "")
+        s.home = "/home"
+        s.session_dir = "/custom/sessions"
+        let _ = s.add_message(.User, "hello world")
+        let _ = s.add_message(.Assistant, "hi there")
+
+        let r1 = handle_slash(.Rename { name: "Auth refactor" }, mut s)
+        assert r1.contains("Auth refactor")
+        assert s.session_name == "Auth refactor"
+        let st = handle_slash(.Session, mut s)
+        assert st.contains("Auth refactor")
+
+        let r2 = handle_slash(.Clone, mut s)
+        assert r2.contains("clone")
+        let listed = list_sessions("/home", "/repo", "/custom/sessions")
+        assert listed.len() == 1
+        assert listed[0].name == "Auth refactor"
+
+        let md = export_session_markdown(s)
+        assert md.contains("# blood-grok session: Auth refactor")
+        assert md.contains("hello world")
+
+        let html = export_session_html(s)
+        assert html.contains("<!doctype html>")
+        assert html.contains("Auth refactor")
+
+        let exp = export_session_to_path("/custom/out.md", s)
+        assert exp is .Ok(_)
+        let written = std.sys.Fs.read_text("/custom/out.md") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        assert written.contains("hi there")
+    }
+    }
+}
+
+test "settings.json user and project precedence" {
+    provide { std.sys.MemFs } {
+        let _ = tool_write("/home/.pi/agent", "settings.json", "{\"defaultProvider\":\"openai\",\"defaultModel\":\"gpt-5\",\"theme\":\"light\",\"enabledModels\":[\"openai/*\"],\"packages\":[\"npm:demo-pkg\"]}")
+        let _ = tool_write("/repo", ".pi/settings.json", "{\"defaultModel\":\"gpt-4.1\",\"theme\":\"nord\",\"approvalPolicy\":\"deny\",\"mcpServers\":[\"docs\"]}")
+        let st = load_merged_settings("/home/.pi/agent", "/repo")
+        assert st.default_provider == "openai"
+        assert st.default_model == "gpt-4.1"
+        assert st.theme == "nord"
+        assert st.approval_policy == "deny"
+        assert st.enabled_models.len() == 1
+        assert st.packages.len() == 1
+        assert st.mcp_servers.len() == 1
+        assert st.loaded_sources.len() == 2
+    }
+}
+
+test "model catalog glob filtering and scoped tools policy" {
+    let cat = builtin_model_catalog()
+    let anthropic = filter_models(cat.view_of(), ["anthropic/*"])
+    assert anthropic.len() == 3
+    let haiku = filter_models(cat.view_of(), ["*haiku*"])
+    assert haiku.len() == 1
+    assert haiku[0] == "anthropic/claude-haiku-4-5"
+
+    let s = AppState.new("/repo", "local", "blood-local")
+    assert is_tool_enabled(s, "read")
+    assert is_tool_enabled(s, "bash")
+    assert !is_tool_enabled(s, "ls")
+
+    s.enabled_tools = ["read", "grep", "ls"]
+    assert is_tool_enabled(s, "read")
+    assert is_tool_enabled(s, "ls")
+    assert !is_tool_enabled(s, "bash")
+
+    s.enabled_tools = ["+ls", "-bash"]
+    assert is_tool_enabled(s, "read")
+    assert is_tool_enabled(s, "ls")
+    assert !is_tool_enabled(s, "bash")
+
+    s.excluded_tools = ["read"]
+    assert !is_tool_enabled(s, "read")
+
+    s.no_tools = true
+    assert !is_tool_enabled(s, "ls")
+}
+
+test "session resolve, import JSONL, and picker rendering" {
+    provide { std.sys.MemFs } {
+        let s = AppState.new("/repo", "local", "blood-local")
+        s.home = "/home"
+        s.session_dir = "/sessions"
+        s.session_id = "alpha-123"
+        s.session_name = "Feature X"
+        let _ = s.add_message(.User, "hello picker")
+        save_session(default_session_path("/home", "/repo", "alpha-123", "/sessions"), s)?
+
+        assert resolve_session_target("/home", "/repo", "/sessions", "alpha").is_some()
+        assert resolve_session_target("/home", "/repo", "/sessions", "feature x").is_some()
+        assert resolve_session_target("/home", "/repo", "/sessions", "missing").is_none()
+
+        let _ = tool_write("/repo", "ext.jsonl", "{\"role\":\"user\",\"content\":\"imported question\"}\n{\"role\":\"assistant\",\"content\":\"imported answer\"}\n")
+        let dst = AppState.new("/repo", "local", "blood-local")
+        let imp = import_session_jsonl("/repo/ext.jsonl", mut dst)
+        assert imp == .Ok(2)
+        assert dst.messages.len() == 2
+        assert dst.messages[0].content == "imported question"
+
+        dst.picker_open = true
+        dst.picker_items = list_sessions("/home", "/repo", "/sessions")
+        let ed = LineEditor.new()
+        let frame = strip_ansi(render_viewport_frame(dst, ed, false))
+        assert frame.contains("pick session")
+        assert frame.contains("alpha-123")
+        assert frame.contains("Feature X")
+    }
+}
+
+test "resolve_append_system_prompt and expand_at_files handle files, literals, and errors" {
+    provide { std.sys.MemFs } {
+        let _ = tool_write("/repo", "sys_extra.txt", "FILE_SYS_RULE")
+        let _ = tool_write("/repo", "notes.md", "NOTE_BODY_1")
+        let _ = tool_write("/repo", "other.txt", "OTHER_BODY_2")
+
+        let app = resolve_append_system_prompt("/repo", ["sys_extra.txt", "LITERAL_RULE"])
+        assert app.contains("FILE_SYS_RULE")
+        assert app.contains("LITERAL_RULE")
+
+        let ok = expand_at_files("/repo", ["notes.md", "other.txt"], "summarize both")
+        assert ok is .Ok(txt)
+            && txt.contains("<file name=\"notes.md\">\nNOTE_BODY_1\n</file>")
+            && txt.contains("<file name=\"other.txt\">\nOTHER_BODY_2\n</file>")
+            && txt.ends_with("summarize both")
+
+        let bad = expand_at_files("/repo", ["missing.txt"], "hi")
+        assert bad is .Err(em) && em.contains("attachment file not found")
+
+        let cfg = parse_cli_args(["-p", "@notes.md", "--", "@other.txt", "ask"])
+        assert cfg.mode == .Print
+        assert cfg.at_files.len() == 2
+        assert cfg.at_files[0] == "notes.md"
+        assert cfg.at_files[1] == "other.txt"
+        assert cfg.prompt == "ask"
+    }
+}
+
+test "resolve_effective_provider_model avoids cross-provider model inheritance" {
+    // Explicit --provider codex must not inherit foreign model from settings.json
+    let r1 = resolve_effective_provider_model("codex", "", "xai", "grok-4.7")
+    assert r1.0 == "codex" && r1.1 == ""
+
+    // Explicit --provider codex with untagged settings model must not inherit it either
+    let r2 = resolve_effective_provider_model("codex", "", "", "grok-4.7")
+    assert r2.0 == "codex" && r2.1 == ""
+
+    // Explicit --provider codex with matching codex/ prefixed settings model strips prefix
+    let r3 = resolve_effective_provider_model("codex", "", "", "codex/gpt-6.2-sol")
+    assert r3.0 == "codex" && r3.1 == "gpt-6.2-sol"
+
+    // Same-provider settings inherit normally
+    let r4 = resolve_effective_provider_model("codex", "", "codex", "gpt-6.2-sol")
+    assert r4.0 == "codex" && r4.1 == "gpt-6.2-sol"
+
+    // Explicit --model is always preserved verbatim when --provider is explicit
+    let r5 = resolve_effective_provider_model("codex", "gpt-6.2-sol", "xai", "grok-4.7")
+    assert r5.0 == "codex" && r5.1 == "gpt-6.2-sol"
+
+    // Explicit --model with provider/model splits when --provider is omitted
+    let r6 = resolve_effective_provider_model("", "anthropic/claude-sonnet-4-5", "xai", "grok-4.7")
+    assert r6.0 == "anthropic" && r6.1 == "claude-sonnet-4-5"
+
+    // No explicit CLI overrides preserves settings defaults
+    let r7 = resolve_effective_provider_model("", "", "xai", "grok-4.7")
+    assert r7.0 == "xai" && r7.1 == "grok-4.7"
+}
+
+test "parse_theme_color handles hex, 256-color, ansi, and rejects invalid" {
+    assert parse_theme_color("#ff0080") == .Some("\x1b[38;2;255;0;128m")
+    assert parse_theme_color("42") == .Some("\x1b[38;5;42m")
+    assert parse_theme_color("\x1b[35m") == .Some("\x1b[35m")
+    assert parse_theme_color("300") == .None
+    assert parse_theme_color("not-a-color") == .None
+    assert parse_theme_color("#123") == .None
+}
+
+test "load_custom_theme_file parses Pi colors+vars and rejects bad files" {
+    provide { std.sys.Host } {
+        let base = palette_for(.Dark)
+        let dir = "/tmp/blood_pi_theme_test"
+        let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+        let ok_path = "$dir/ok_theme.json"
+        let _ = std.sys.write_text(ok_path, "{\"vars\":{\"brand\":\"#112233\"},\"colors\":{\"accent\":\"brand\",\"userMessageText\":\"117\",\"success\":\"#00ff00\"}}") catch { std.sys.IoError { .. } => () }
+        match load_custom_theme_file(ok_path, base) {
+            .Ok(pal) => {
+                assert pal.accent == "\x1b[38;2;17;34;51m"
+                assert pal.user == "\x1b[38;5;117m"
+                assert pal.ok == "\x1b[38;2;0;255;0m"
+                assert pal.border == base.border
+            }
+            .Err(_) => assert false,
+        }
+        let bad_json = "$dir/bad.json"
+        let _ = std.sys.write_text(bad_json, "{not json") catch { std.sys.IoError { .. } => () }
+        assert load_custom_theme_file(bad_json, base) is .Err(_)
+        let bad_color = "$dir/bad_color.json"
+        let _ = std.sys.write_text(bad_color, "{\"accent\":\"nope\"}") catch { std.sys.IoError { .. } => () }
+        assert load_custom_theme_file(bad_color, base) is .Err(_)
+        let empty_keys = "$dir/empty.json"
+        let _ = std.sys.write_text(empty_keys, "{\"unrelated\":\"#112233\"}") catch { std.sys.IoError { .. } => () }
+        assert load_custom_theme_file(empty_keys, base) is .Err(_)
+        assert load_custom_theme_file("$dir/missing.json", base) is .Err(_)
+        let _ = std.sys.Fs.remove(ok_path) catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.Fs.remove(bad_json) catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.Fs.remove(bad_color) catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.Fs.remove(empty_keys) catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "detect_provider covers common OpenAI-compatible providers" {
+    provide { std.sys.Host } {
+        let p_xai = detect_provider("xai", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_xai.provider == "xai"
+        assert p_xai.model == "grok-4.7"
+        assert p_xai.base_url == "https://api.x.ai"
+        assert p_xai.key_env_var == "XAI_API_KEY"
+
+        let p_or = detect_provider("openrouter", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_or.provider == "openrouter"
+        assert p_or.base_url == "https://openrouter.ai/api"
+        assert p_or.key_env_var == "OPENROUTER_API_KEY"
+
+        let p_ds = detect_provider("deepseek", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_ds.provider == "deepseek"
+        assert p_ds.base_url == "https://api.deepseek.com"
+        assert p_ds.key_env_var == "DEEPSEEK_API_KEY"
+
+        let p_gq = detect_provider("groq", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_gq.provider == "groq"
+        assert p_gq.base_url == "https://api.groq.com/openai"
+        assert p_gq.key_env_var == "GROQ_API_KEY"
+
+        let p_ms = detect_provider("mistral", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_ms.provider == "mistral"
+        assert p_ms.base_url == "https://api.mistral.ai"
+
+        let p_tg = detect_provider("together", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_tg.provider == "together"
+        assert p_tg.base_url == "https://api.together.xyz"
+
+        let p_fw = detect_provider("fireworks", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_fw.provider == "fireworks"
+        assert p_fw.base_url == "https://api.fireworks.ai/inference"
+
+        let p_cb = detect_provider("cerebras", "", "", "/tmp/no-home", "/nonexistent/codex", false, false)
+        assert p_cb.provider == "cerebras"
+        assert p_cb.base_url == "https://api.cerebras.ai"
+    }
+}
+
+test "filter_models strips thinking suffix shorthand" {
+    let cat = builtin_model_catalog()
+    let m1 = filter_models(cat.view_of(), ["anthropic/*sonnet*:high", "haiku:low"])
+    assert m1.len() == 2
+    assert m1[0] == "anthropic/claude-sonnet-4-5"
+    assert m1[1] == "anthropic/claude-haiku-4-5"
+    let m2 = filter_models(cat.view_of(), ["codex/gpt-6.2-sol:medium"])
+    assert m2.len() == 1
+    assert m2[0] == "codex/gpt-6.2-sol"
+}
+
+test "split_model_thinking_suffix and approve flags" {
+    let a = split_model_thinking_suffix("codex/gpt-6.2-sol:high")
+    assert a.0 == "codex/gpt-6.2-sol" && a.1 == "high"
+
+    let b = split_model_thinking_suffix("sonnet:low")
+    assert b.0 == "sonnet" && b.1 == "low"
+
+    let c = split_model_thinking_suffix("ollama/qwen3-coder:7b")
+    assert c.0 == "ollama/qwen3-coder:7b" && c.1 == ""
+
+    let d = split_model_thinking_suffix("gpt-6.2-sol")
+    assert d.0 == "gpt-6.2-sol" && d.1 == ""
+
+    let cfg_a = parse_cli_args(["-a", "--print", "hi"])
+    assert cfg_a.approve_project && !cfg_a.no_approve_project && cfg_a.unknown_flag.is_empty()
+
+    let cfg_na = parse_cli_args(["--no-approve", "--print", "hi"])
+    assert cfg_na.no_approve_project && !cfg_na.approve_project && cfg_na.unknown_flag.is_empty()
+}
+
+test "fork_session_from_user_message preserves parent and requires codex turn id" {
+    provide { std.sys.MemFs } {
+        let s = AppState.new("/proj", "codex", "")
+        s.home = "/home"
+        s.session_dir = "/sessions"
+        s.session_id = "parent-1"
+        s.codex_thread_id = "thr_parent"
+        let u1 = s.add_message(.User, "first prompt")
+        if find_message_index(s.messages.view_of(), u1) is .Some(i1) {
+            s.messages[i1].codex_turn_id = "turn_1"
+        }
+        let _ = s.add_message(.Assistant, "first reply")
+        let u2 = s.add_message(.User, "second prompt")
+        if find_message_index(s.messages.view_of(), u2) is .Some(i2) {
+            s.messages[i2].codex_turn_id = "turn_2"
+        }
+        let _ = s.add_message(.Assistant, "second reply")
+
+        match fork_session_from_user_message(mut s, u2) {
+            .Ok((prefill, _)) => {
+                assert prefill == "second prompt"
+                assert s.session_id == "parent-1-fork-3"
+                assert s.messages.len() == 2
+                assert s.codex_fork_from == "thr_parent"
+                assert s.codex_fork_before_turn_id == "turn_2"
+                assert s.codex_thread_id == ""
+            }
+            .Err(_) => assert false,
+        }
+        let parent_reloaded = AppState.new("/proj", "codex", "")
+        assert load_session("/sessions/parent-1.jsonl", mut parent_reloaded)
+        assert parent_reloaded.messages.len() == 4
+        assert parent_reloaded.codex_thread_id == "thr_parent"
+
+        let old_s = AppState.new("/proj", "codex", "")
+        old_s.home = "/home"
+        old_s.session_dir = "/sessions"
+        old_s.session_id = "legacy-1"
+        old_s.codex_thread_id = "thr_legacy"
+        let lu = old_s.add_message(.User, "legacy prompt")
+        assert fork_session_from_user_message(mut old_s, lu) is .Err(_)
+    }
+}
+
+test "tree_preorder_entries orders branches under their parents" {
+    let s = AppState.new("/proj", "local", "blood-local")
+    let id1 = s.add_message(.User, "root")
+    let id2 = s.add_message(.Assistant, "branch A")
+    assert fork_to(mut s, id1)
+    let id3 = s.add_message(.Assistant, "branch B")
+    let entries = tree_preorder_entries(s.messages.view_of())
+    assert entries.len() == 3
+    assert entries[0].0 == id1 && entries[0].1 == 0u64
+    assert entries[1].0 == id2 && entries[1].1 == 1u64
+    assert entries[2].0 == id3 && entries[2].1 == 1u64
+}
+
+test "thinking_levels_for_provider and filter_thinking_levels" {
+    provide { std.sys.Host } {
+        let cx = thinking_levels_for_provider("codex")
+        assert cx.len() == 4 && cx[3] == "xhigh"
+        let an = thinking_levels_for_provider("anthropic")
+        assert an.len() == 6 && an[0] == "off" && an[5] == "max"
+        let ox = thinking_levels_for_provider("openai")
+        assert ox.len() == 6 && ox[5] == "xhigh"
+        let hi = filter_thinking_levels(cx.view_of(), "hi")
+        assert hi.len() == 2 && hi[0] == "high" && hi[1] == "xhigh"
+
+        provide { std.sys.MemFs } {
+            let s = AppState.new("/repo", "anthropic", "claude-sonnet-4-5")
+            let r = handle_slash(.Thinking { level: "max" }, mut s)
+            assert r.contains("max") && s.reasoning_effort == "max"
+            let partial = handle_slash(.Thinking { level: "hi" }, mut s)
+            assert partial.contains("Matches: high")
+        }
+    }
+}
+
+test "thinking_levels_for_provider handles per-model overrides" {
+    let cx_mini = thinking_levels_for_provider("codex", "o3-mini")
+    assert cx_mini.len() == 3 && cx_mini[2] == "high"
+    let an_haiku = thinking_levels_for_provider("anthropic", "claude-haiku-4-5")
+    assert an_haiku.len() == 5 && an_haiku[4] == "high"
+    let an_35 = thinking_levels_for_provider("anthropic", "claude-3-5-sonnet")
+    assert an_35.len() == 1 && an_35[0] == "off"
+    let oa_4o = thinking_levels_for_provider("openai", "gpt-4o")
+    assert oa_4o.len() == 1 && oa_4o[0] == "off"
+    let oa_o3 = thinking_levels_for_provider("openai", "o3")
+    assert oa_o3.len() == 4 && oa_o3[3] == "xhigh"
+    let gem_pro = thinking_levels_for_provider("gemini", "gemini-2.5-pro")
+    assert gem_pro.len() == 4 && gem_pro[0] == "minimal"
+    let ds_r1 = thinking_levels_for_provider("deepseek", "deepseek-reasoner")
+    assert ds_r1.len() == 3 && ds_r1[0] == "low"
+    let ds_chat = thinking_levels_for_provider("deepseek", "deepseek-chat")
+    assert ds_chat.len() == 1 && ds_chat[0] == "off"
+}
+
+test "non-Codex provider payloads forward reasoning_effort on the wire" {
+    let s = AppState.new("/repo", "anthropic", "claude-sonnet-4-5")
+    let _ = s.add_message(.User, "hello")
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+
+    // Unset reasoning_effort omits thinking / reasoning_effort / generationConfig
+    let ap0 = build_anthropic_payload(s, active.view_of())
+    assert ap0.contains("\"max_tokens\":4096") && !ap0.contains("\"thinking\"")
+    let op0 = build_openai_payload(s, active.view_of())
+    assert !op0.contains("\"reasoning_effort\"")
+    let gp0 = build_gemini_payload(s, active.view_of())
+    assert !gp0.contains("\"thinkingConfig\"")
+
+    // Non-off reasoning_effort forwards per-provider fields
+    s.reasoning_effort = "high"
+    let ap1 = build_anthropic_payload(s, active.view_of())
+    assert ap1.contains("\"max_tokens\":12288")
+    assert ap1.contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":8192}")
+    let op1 = build_openai_payload(s, active.view_of())
+    assert op1.contains("\"reasoning_effort\":\"high\"")
+    let gp1 = build_gemini_payload(s, active.view_of())
+    assert gp1.contains("\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":8192}}")
+
+    // off omits Anthropic/OpenAI thinking and sets Gemini thinkingBudget to 0
+    s.reasoning_effort = "off"
+    let ap2 = build_anthropic_payload(s, active.view_of())
+    assert ap2.contains("\"max_tokens\":4096") && !ap2.contains("\"thinking\"")
+    let op2 = build_openai_payload(s, active.view_of())
+    assert !op2.contains("\"reasoning_effort\"")
+    let gp2 = build_gemini_payload(s, active.view_of())
+    assert gp2.contains("\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":0}}")
+}
+
+test "cloud provider helpers and Bedrock payload round trip" {
+    assert azure_base_url("", "acme") == "https://acme.openai.azure.com"
+    assert azure_base_url("https://x.example/openai/v1/", "") == "https://x.example"
+    assert azure_deployment("gpt-5", "gpt-4=a, gpt-5=prod5") == "prod5"
+    assert azure_deployment("gpt-5", "") == "gpt-5"
+    assert aws_profile_value("[default]\naws_access_key_id = A\n[work]\naws_access_key_id=B\n", "work", "aws_access_key_id") == "B"
+    assert bedrock_curl_config("tok") == "header = \"Authorization: Bearer tok\"\n"
+    assert bedrock_curl_config("sigv4\tus-west-2\tAK\tSK\t") == "aws-sigv4 = \"aws:amz:us-west-2:bedrock\"\nuser = \"AK:SK\"\n"
+    assert bedrock_url("https://b", "a.b-v1:0") == "https://b/model/a.b-v1%3A0/converse"
+
+    let s = AppState.new("/repo", "amazon-bedrock", "m")
+    let _ = s.add_message(.User, "hello")
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+    let p = build_bedrock_payload(s, active.view_of())
+    assert p.contains("\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"hello\"}]}]")
+    assert p.contains("\"toolSpec\":{\"name\":")
+
+    let r = parse_bedrock_response("{\"output\":{\"message\":{\"content\":[{\"text\":\"hi\"},{\"toolUse\":{\"toolUseId\":\"t1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}}]}},\"usage\":{\"inputTokens\":3,\"outputTokens\":4},\"stopReason\":\"tool_use\"}")
+    assert !r.is_error && r.text == "hi" && r.tool_calls.len() == 1 && r.tokens_in == 3
+    let e = parse_bedrock_response("{\"message\":\"denied\"}")
+    assert e.is_error && e.text == "Bedrock API error: denied"
+}
+
+test "compaction cut keeps tool pairs and old messages" {
+    let s = AppState.new("/repo", "openai", "gpt-5")
+    let first = s.add_message(.User, "one")
+    let _ = s.add_message(.Assistant, "two")
+    let _ = s.add_message(.User, "three")
+    let _ = s.add_message(.Assistant, "call")
+    let _ = s.add_message(.Tool, "result", "", .None, [], .Some(ToolResult { tool_call_id: "t1", name: "read", output: "result", is_error: false }))
+    let _ = s.add_message(.Assistant, "done")
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    assert compaction_cut(path.view_of(), 20000, false) == 0
+    assert compaction_cut(path.view_of(), 20000, true) == 2
+    assert compaction_cut(path.view_of(), 3, false) == 3
+    apply_compaction(mut s, path.view_of(), 3, "SUMMARY")
+    let after = branch_path(s.messages.view_of(), s.branch_head)
+    assert after.len() == 4 && after[0].role == .User && after[0].content.contains("SUMMARY")
+    assert find_message_index(s.messages.view_of(), first) is .Some(_)
+}
+
+test "retry classifies transient errors and backs off" {
+    assert is_transient_error("OpenAI API error: Rate limit reached")
+    assert is_transient_error("Anthropic API error: Overloaded")
+    assert !is_transient_error("OpenAI API error: You exceeded your current quota (429)")
+    assert !is_transient_error("Anthropic API error: invalid x-api-key")
+    assert retry_delay_for(2000, 1) == 2000 && retry_delay_for(2000, 3) == 8000 && retry_delay_for(2000, 20) == 60000
+}
+
+test "image encoding, references and codex turn input" {
+    assert base64_encode(std.bytes.of_str("Man").view_of()) == "TWFu"
+    assert base64_encode(std.bytes.of_str("Ma").view_of()) == "TWE="
+    assert base64_encode(std.bytes.of_str("M").view_of()) == "TQ=="
+    assert image_mime("A.PNG") == "image/png" && image_mime("a.txt") == ""
+    let refs = image_refs("see @a.png and @\"b c.jpg\" then @d\\ e.webp mail x@y.png @notes.md")
+    assert refs.len() == 3 && refs[0] == "a.png" && refs[1] == "b c.jpg" && refs[2] == "d e.webp"
+    assert image_data_url("image/png;AAAA") == "data:image/png;base64,AAAA"
+    let line = codex_encode_turn_start(1u64, "t", "hi", "", "", "", ["image/png;AAAA"])
+    assert line.contains("\"type\":\"image\",\"url\":\"data:image/png;base64,AAAA\"")
+}
+
+test "new slash commands, keys and remaps parse" {
+    assert parse_slash_command("/copy") is .Some(.Copy)
+    assert parse_slash_command("/logout openai") is .Some(.Logout { .. })
+    let keys = decode_keys(std.bytes.of_str("\x10\x07\x14\x1b[Z").view_of())
+    assert keys.len() == 4 && keys[0] == .CtrlP && keys[1] == .CtrlG && keys[2] == .CtrlT && keys[3] == .ShiftTab
+    let moved = remap_key_bytes(["25=16", "5=7"], std.bytes.of_str("\x19").view_of())
+    assert moved.len() == 1 && moved[0] == 16u8
+    let ed = remap_key_bytes(["25=16", "5=7"], std.bytes.of_str("\x05").view_of())
+    assert ed[0] == 7u8
+}
+
+test "queued messages deliver one at a time and alt+enter decodes" {
+    let q: Vec<str> = ["one", "two"]
+    assert take_queued(mut q) == "one" && q.len() == 1
+    assert take_queued(mut q) == "two" && take_queued(mut q) == ""
+    let keys = decode_keys(std.bytes.of_str("\x1b\r").view_of())
+    assert keys.len() == 1 && keys[0] == .AltEnter
+    assert codex_encode_turn_steer(7u64, "th", "tu", "go").contains("expectedTurnId")
+}
+
+test "pi session file round trips and only appends" {
+    let s = AppState.new("/w/p", "anthropic", "claude-sonnet-4-5")
+    s.session_id = "abc"
+    let _ = s.add_message(.User, "hello")
+    let _ = s.add_message(.Assistant, "hi")
+    let first = append_pi_session("", s)
+    assert first.starts_with("{\"type\":\"session\"")
+    assert append_pi_session(first, s) == first
+    let t = AppState.new("/w/p", "x", "y")
+    assert decode_pi_session(first, mut t)
+    let path = branch_path(t.messages.view_of(), t.branch_head)
+    assert path.len() == 2 && path[0].content == "hello" && t.provider == "anthropic"
+    let _ = t.add_message(.User, "again")
+    assert append_pi_session(first, t).starts_with(first)
+    assert session_slug("/Users/me/p") == "--Users-me-p--"
+}
+
+test "grok allow and deny rules" {
+    let cwd = "/w"
+    let sh = ToolCall { id: "1", name: "bash", command: "git status" }
+    let chained = ToolCall { id: "2", name: "bash", command: "git status; rm -rf x" }
+    assert rule_allows(cwd, "Bash(git *)", sh)
+    assert !rule_allows(cwd, "Bash(git *)", chained)
+    assert rule_allows(cwd, "Bash(git:*)", sh)
+    assert rule_denies(cwd, "Bash(rm *)", chained)
+    assert !rule_denies(cwd, "Bash(rm *)", sh)
+    let edit_call = ToolCall { id: "3", name: "write", path: "src/a.txt" }
+    let escape = ToolCall { id: "4", name: "write", path: "src/../../secret" }
+    assert rule_allows(cwd, "Edit(src/*)", edit_call)
+    assert !rule_allows(cwd, "Edit(src/*)", escape)
+    assert rule_denies(cwd, "Read(*.env)", ToolCall { id: "5", name: "read", path: ".env" })
+    assert wildcard_match("abcabc", "a*c")
+    assert !wildcard_match("ab", "ab*b")
+}
+
+test "search answers keep their sources" {
+    let raw = "{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\",\"annotations\":[{\"url\":\"https://x.ai\"}]}]}]}"
+    assert responses_answer(raw) == "hi\n\nSources:\nhttps://x.ai"
+    assert responses_answer("not json") == ""
+}
+
+test "grok flags parse" {
+    let cfg = parse_cli_args(["-m", "grok-4.7", "--permission-mode", "plan", "--allow", "Bash(ls)", "--deny", "Read(.env)", "--always-approve", "--no-subagents", "-r", "abc"])
+    assert cfg.model == "grok-4.7"
+    assert cfg.permission_mode == "plan"
+    assert cfg.allow_rules.len() == 1u64
+    assert cfg.deny_rules.len() == 1u64
+    assert cfg.approval_policy == "allow"
+    assert cfg.no_subagents
+    assert cfg.session_open == "abc"
+    assert parse_cli_args(["-r"]).continue_last
+}
+
+test "xAI sessions offer search and subagent tools unless turned off" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let s = AppState.new("/w", "xai", "grok-4.7")
+            ensure_grok_tools(mut s)
+            ensure_grok_tools(mut s)
+            assert s.mcp_tools.len() == 14u64
+            assert !call_needs_approval(s, ToolCall { id: "1", name: "task" })
+            let off = AppState.new("/w", "xai", "grok-4.7")
+            off.no_web = true
+            off.no_subagents = true
+            off.no_memory = true
+            ensure_grok_tools(mut off)
+            assert off.mcp_tools.len() == 5u64
+        }
+    }
+}

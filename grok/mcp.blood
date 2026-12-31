@@ -1,0 +1,566 @@
+namespace blood_pi
+
+// MCP tools for API-key models. Servers come from pi's mcp.json files.
+// ponytail: one server process per request; keep them alive if a server needs state.
+
+pub struct McpServer {
+    pub name: str,
+    pub argv: Vec<str> = [],
+    pub cwd: str = "",
+    pub url: str = "",
+    pub headers: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct McpTool {
+    pub full: str,
+    pub tool: str,
+    pub description: str,
+    pub schema: str,
+    pub argv: Vec<str> = [],
+    pub cwd: str = "",
+    pub url: str = "",
+    pub headers: Vec<str> = [],
+}
+
+fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+        }
+        _ => (),
+    }
+    out
+}
+
+// Replace ${NAME} with the environment value.
+pub fn expand_env_refs(value: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let rest = value.clone()
+    while true {
+        let at = rest.find("$${") catch { NotFound { .. } => break }
+        let end = rest.find_from("}", at) catch { NotFound { .. } => break }
+        out.push(rest[0..at])
+        out.push(std.sys.Env.var_non_empty(rest[(at + 2)..end].clone()) ?? "")
+        rest = rest[(end + 1)..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn mcp_tool_name(server: str, tool: str) -> str {
+    let raw = "mcp__${server}__$tool"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    out.to_str() catch { std.Malformed { .. } => "mcp__tool" }
+}
+
+fn server_from_json(name: str, v: std.json.Value) -> McpServer needs { std.sys.Env } {
+    let server = McpServer { name: name.clone() }
+    let command = json_str_field(v, "command")
+    if !command.is_empty() {
+        let env_pairs: Vec<str> = []
+        if v.get_view("env") is .Some(env) {
+            for key in object_keys(env.to_owned()) {
+                env_pairs.push("$key=${expand_env_refs(json_str_field(env, key))}")
+            }
+        }
+        if !env_pairs.is_empty() {
+            server.argv.push("/usr/bin/env")
+            for pair in env_pairs { server.argv.push(pair.clone()) }
+        }
+        server.argv.push(expand_env_refs(command))
+        for a in json_str_array_field(v, "args") { server.argv.push(expand_env_refs(a)) }
+        server.cwd = json_str_field(v, "cwd")
+    }
+    server.url = expand_env_refs(json_str_field(v, "url"))
+    if v.get_view("headers") is .Some(headers) {
+        for key in object_keys(headers.to_owned()) {
+            server.headers.push("$key: ${expand_env_refs(json_str_field(headers, key))}")
+        }
+    }
+    server
+}
+
+pub fn load_mcp_config(agent_dir: str, cwd: str, allow_project: bool, home: str = "", plugins: [str] = []) -> Vec<McpServer> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<McpServer> = []
+    // Grok, Claude and Cursor servers come first so pi's own files can override them.
+    if !home.is_empty() {
+        for named in grok_mcp_servers(home, cwd, allow_project && folder_trusted(home, cwd), plugins) {
+            if try_json(named.json) is .Some(entry) {
+                if json_bool_field(entry, "enabled") == .Some(false) || json_bool_field(entry, "disabled") == .Some(true) { continue }
+                let server = server_from_json(named.name, entry)
+                if !server.argv.is_empty() || !server.url.is_empty() { out.push(server) }
+            }
+        }
+    }
+    let files: Vec<str> = [std.path.join(agent_dir, "mcp.json")]
+    if allow_project { files.push(std.path.join(cwd, ".pi/mcp.json")) }
+    let disabled: Vec<str> = []
+    for file in files {
+        let raw = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => continue }
+        let .Some(servers) = doc.get_view("mcpServers") else { continue }
+        for name in object_keys(servers.to_owned()) {
+            let .Some(entry) = servers.get_view(name) else { continue }
+            if json_bool_field(entry, "enabled") == .Some(false) {
+                disabled.push(name.clone())
+                continue
+            }
+            let server = server_from_json(name, entry)
+            if server.argv.is_empty() && server.url.is_empty() { continue }
+            // A project entry replaces a user entry of the same name.
+            let kept: Vec<McpServer> = []
+            for old in out {
+                if old.name != server.name { kept.push(old.clone()) }
+            }
+            kept.push(server)
+            out = kept
+        }
+    }
+    if !home.is_empty() {
+        for name in switched_off(home, "mcp") { disabled.push(name.clone()) }
+    }
+    let live: Vec<McpServer> = []
+    for server in out {
+        let off = false
+        for name in disabled {
+            if name == server.name { off = true }
+        }
+        if !off { live.push(server.clone()) }
+    }
+    live
+}
+
+fn rpc_reply_for(line: str, id: u64) -> bool {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return false }
+    json_u64_field(v, "id") == id && (v.get_view("result").is_some() || v.get_view("error").is_some())
+}
+
+fn await_reply(mut child: ChildProc, id: u64, ticks: u64) -> Result<str, str> needs { StdioProcSys } {
+    let waited: u64 = 0
+    while waited < ticks {
+        match read_child_line(mut child, 100i32) {
+            .Timeout => waited += 1,
+            .Eof => return .Err("server closed its output"),
+            .Err { detail } => return .Err(detail.clone()),
+            .Line { text } => {
+                if rpc_reply_for(text, id) { return .Ok(text.clone()) }
+            }
+        }
+    }
+    .Err("server did not answer in time")
+}
+
+fn init_request() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"blood-pi\",\"version\":\"$PI_VERSION\"}}}"
+}
+
+const INITIALIZED: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+fn stdio_request(argv: [str], cwd: str, request: str) -> Result<str, str> needs { StdioProcSys } {
+    let ticks: u64 = if request.contains("\"tools/list\"") { 300 } else { 600 }
+    let spawned: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv, cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => return .Err(detail.clone()),
+    }
+    defer { let _ = stop_child(mut child, 15i32) }
+    if !write_child_line(child, init_request()) { return .Err("could not write to the server") }
+    if await_reply(mut child, 1, ticks) is .Err(why) { return .Err(why.clone()) }
+    let _ = write_child_line(child, INITIALIZED)
+    if !write_child_line(child, request) { return .Err("could not write to the server") }
+    await_reply(mut child, 2, ticks)
+}
+
+// curl config lines keep header secrets off the process list.
+fn curl_post(url: str, headers: [str], session: str, body: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let config = "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n"
+    for h in headers { config.push("header = \"${h.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n") }
+    if !session.is_empty() { config.push("header = \"Mcp-Session-Id: $session\"\n") }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "-m", "60", "-i", "-K", "-", "--data-raw", body.clone(), url.clone()] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => return .Err(kind.message())
+    }
+    let _ = child.write_all(std.bytes.of_str(config).view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let text = std.bytes.Bytes.new()
+    while true {
+        let got: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut text, 100_000_000)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.TimedOut { break }
+            }
+        }
+    }
+    let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    .Ok(text.to_str() catch { std.Malformed { .. } => "" })
+}
+
+fn http_reply(raw: str, id: u64) -> Result<str, str> {
+    let status = raw.split("\n")[0].clone()
+    if status.starts_with("HTTP/") && status.contains(" 401") { return .Err("sign-in needed; run: blood-grok mcp login <name>") }
+    for line in raw.split("\n") {
+        let t = line.trim()
+        let body = if t.starts_with("data:") { t[5..t.len()].trim().clone() } else { t.clone() }
+        if rpc_reply_for(body, id) { return .Ok(body) }
+    }
+    .Err("no reply from the server")
+}
+
+fn http_request(url: str, headers: [str], request: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let first = match curl_post(url, headers, "", init_request()) {
+        .Ok(t) => t.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    if http_reply(first, 1) is .Err(why) { return .Err(why.clone()) }
+    let session = ""
+    for line in first.split("\n") {
+        if ascii_lower(line).starts_with("mcp-session-id:") { session = line[15..line.len()].trim().clone() }
+    }
+    let _ = curl_post(url, headers, session, INITIALIZED)
+    match curl_post(url, headers, session, request) {
+        .Ok(t) => http_reply(t, 2),
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+fn mcp_request(argv: [str], cwd: str, url: str, headers: [str], request: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, StdioProcSys } {
+    if argv.is_empty() { http_request(url, headers, request) } else { stdio_request(argv, cwd, request) }
+}
+
+fn parse_tools(server: McpServer, raw: str) -> Vec<McpTool> {
+    let out: Vec<McpTool> = []
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return out }
+    let .Some(result) = v.get_view("result") else { return out }
+    let .Some(tools) = result.get_view("tools") else { return out }
+    for i in 0..tools.len() {
+        let .Some(t) = tools.at_view(i) else { continue }
+        let name = json_str_field(t, "name")
+        let schema = "{\"type\":\"object\",\"properties\":{}}"
+        if t.get_view("inputSchema") is .Some(given) { schema = std.json.encode<std.json.Value>(given.to_owned()) }
+        out.push(McpTool {
+            full: mcp_tool_name(server.name, name),
+            tool: name,
+            description: json_str_field(t, "description"),
+            schema,
+            argv: server.argv.clone(),
+            cwd: server.cwd.clone(),
+            url: server.url.clone(),
+            headers: server.headers.clone(),
+        })
+    }
+    out
+}
+
+// List every configured server's tools once, before the first model request.
+// A day-old tool list is reused, and so is a failure for ten minutes, so a slow or
+// broken server does not hold up every run. `mcp doctor` always asks afresh.
+fn listed_tools(home: str, server: McpServer, dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    // Arguments can hold keys, so only their hash names the file.
+    let identity = "${std.text.join(server.argv, "\n")}\n${server.url}\n$dir"
+    let cache = "${state_dir(home)}/mcp-cache"
+    let hash = shell_out("printf %s \"$$1\" | /usr/bin/shasum | cut -c1-40", [identity.clone()]).trim().clone()
+    let path = "$cache/$hash"
+    if fresh_file(path, 1440) {
+        let raw = read_or_empty(path)
+        if !raw.is_empty() { return .Ok(raw) }
+    }
+    if fresh_file("$path.failed", 10) { return .Err(read_or_empty("$path.failed")) }
+    let headers = signed_headers(home, server.url, server.headers.view_of())
+    let answer = mcp_request(server.argv.view_of(), dir, server.url, headers.view_of(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+    let _ = std.sys.Fs.make_dir_all(cache) catch { std.sys.IoError { .. } => () }
+    match answer {
+        .Ok(raw) => {
+            std.sys.write_text(path, raw) catch { std.sys.IoError { .. } => () }
+            .Ok(raw)
+        }
+        .Err(why) => {
+            std.sys.write_text("$path.failed", why) catch { std.sys.IoError { .. } => () }
+            .Err(why)
+        }
+    }
+}
+
+fn fresh_file(path: str, minutes: u64) -> bool needs { std.sys.Process } {
+    !shell_out("find \"$$1\" -mmin -\"$$2\" 2>/dev/null", [path.clone(), "$minutes"]).trim().is_empty()
+}
+
+pub fn ensure_mcp(mut s: AppState) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    ensure_grok_tools(mut s)
+    if s.mcp_ready || s.no_mcp || s.no_tools || !s.has_api_key || s.offline || !s.stream_cmd.is_empty() { return }
+    s.mcp_ready = true
+    for server in load_mcp_config(s.agent_dir, s.cwd, !s.no_approve_project, s.home, s.plugin_dirs.view_of()) {
+        let dir = if server.cwd.is_empty() { s.cwd.clone() } else { resolve_path(s.cwd, server.cwd) }
+        match listed_tools(s.home, server, dir) {
+            .Ok(raw) => {
+                for found in parse_tools(server, raw) {
+                    let t = found.clone()
+                    t.cwd = dir.clone()
+                    if is_tool_enabled(s, t.full) { s.mcp_tools.push(t.clone()) }
+                }
+            }
+            .Err(why) => {
+                std.sys.Stdio.eprintln("MCP server '${server.name}' is not available: $why")
+                let _ = s.add_message(.System, "MCP server '${server.name}' is not available: $why")
+            }
+        }
+    }
+}
+
+// One server's tools, for `mcp doctor` and `mcp list-tools`.
+pub fn mcp_list_server(server: McpServer, cwd: str) -> Result<Vec<McpTool>, str> needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let dir = if server.cwd.is_empty() { cwd.clone() } else { resolve_path(cwd, server.cwd) }
+    match mcp_request(server.argv.view_of(), dir, server.url, server.headers.view_of(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") {
+        .Ok(raw) => .Ok(parse_tools(server, raw)),
+        .Err(why) => .Err(why),
+    }
+}
+
+pub fn run_mcp_tool(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    for t in s.mcp_tools {
+        if t.full != call.name { continue }
+        let args = if call.args_json.is_empty() { "{}" } else { call.args_json.clone() }
+        let request = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"${json_escape(t.tool)}\",\"arguments\":$args}}"
+        let headers = signed_headers(s.home, t.url, t.headers.view_of())
+        let answered = if t.argv.is_empty() {
+            mcp_request(t.argv.view_of(), t.cwd, t.url, headers.view_of(), request)
+        } else {
+            kept_call(t.argv.view_of(), t.cwd, request)
+        }
+        let raw = match answered {
+            .Ok(r) => r.clone(),
+            .Err(why) => return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "MCP call failed: $why", is_error: true },
+        }
+        let v = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "MCP server sent invalid JSON", is_error: true }
+        }
+        if v.get_view("error") is .Some(e) {
+            return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: json_str_field(e, "message"), is_error: true }
+        }
+        let text = ""
+        let failed = false
+        if v.get_view("result") is .Some(result) {
+            failed = json_bool_field(result, "isError") ?? false
+            if result.get_view("content") is .Some(content) {
+                for i in 0..content.len() {
+                    let .Some(block) = content.at_view(i) else { continue }
+                    if json_str_field(block, "type") == "text" { text.push(json_str_field(block, "text")) }
+                }
+            }
+        }
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: truncate_text(text, 50000), is_error: failed }
+    }
+    ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "unknown tool: ${call.name}", is_error: true }
+}
+
+// Built-in tools and MCP tools behind one call.
+pub fn run_tool(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    let gate = pre_tool_hooks(s, call)
+    if gate.denied {
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "denied by hook: ${gate.reason}", is_error: true }
+    }
+    if gate.asked && !confirm_hooked(s, call, gate.reason) {
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "denied: a hook asked for confirmation and it was not given: ${gate.reason}", is_error: true }
+    }
+    let actual = call.clone()
+    if !gate.updated_args.is_empty() {
+        if try_json(gate.updated_args) is .Some(args) { actual = tool_call_from_json(call.id, call.name, args) }
+    }
+    let result = run_tool_unhooked(s, actual)
+    let checked = if actual.name == "edit" || actual.name == "write" { diagnose_edit(s, result, actual.path) } else { result }
+    let out = post_tool_hooks(s, actual, checked)
+    if gate.context.is_empty() { return out }
+    ToolResult { tool_call_id: out.tool_call_id.clone(), name: out.name.clone(), output: "${out.output}\n\n[hook] ${gate.context}", is_error: out.is_error }
+}
+
+fn confirm_hooked(s: AppState, call: ToolCall, why: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    notify_hooks(s, "permission_prompt", why)
+    if s.output_format == "acp" { return acp_permission(s, call) }
+    if !s.interactive { return false }
+    let (answer, _) = tool_ask_user(s, "A hook asks before ${call.name} runs: $why", "y to allow, anything else refuses")
+    let low = ascii_lower(answer)
+    low.ends_with(": y") || low.ends_with(": yes")
+}
+
+fn run_tool_unhooked(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Stdio, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    let denied = permission_denied(s, call)
+    if !denied.is_empty() {
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: denied, is_error: true }
+    }
+    if !s.sandbox.name.is_empty() && s.sandbox.name != "off" {
+        let writing = call.name == "write" || call.name == "edit"
+        if writing || call.name == "read" || call.name == "grep" || call.name == "find" || call.name == "ls" {
+            let target = real_path(resolve_path(s.cwd, if call.path.is_empty() { "." } else { call.path }))
+            if sandbox_refuses(s.sandbox, target, writing) {
+                return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "blocked by the ${s.sandbox.name} sandbox: $target", is_error: true }
+            }
+        }
+        if call.name == "bash" {
+            let boxed = call.clone()
+            boxed.command = sandboxed_command(s.sandbox, call.command)
+            return execute_tool(s.cwd, boxed)
+        }
+    }
+    if call.name == "search_tool" {
+        let query = if try_json(call.args_json) is .Some(v) { json_str_field(v, "query") } else { "" }
+        return ToolResult { tool_call_id: call.id.clone(), name: "search_tool", output: search_mcp_tools(s.mcp_tools.view_of(), query), is_error: false }
+    }
+    if call.name == "codemode" { return run_codemode(s, call) }
+    let refused = extension_block_reason(s, call)
+    if !refused.is_empty() {
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: refused, is_error: true }
+    }
+    if is_grok_own_tool(s, call.name) { return run_grok_tool(s, call) }
+    for t in s.mcp_tools {
+        if t.full == call.name { return run_mcp_tool(s, call) }
+    }
+    if call.name == "grep" && (s.provider == "xai" || s.provider == "grok") {
+        let (text, failed) = grok_grep(s.cwd, call.path, call.pattern)
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: text, is_error: failed }
+    }
+    execute_tool(s.cwd, call)
+}
+
+fn joined_tools(mcp: [McpTool], open: str, middle: str, close: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in mcp {
+        out.push("{\"name\":\"${json_escape(t.full)}\",\"description\":\"${json_escape(t.description)}\",$middle:${t.schema}}")
+    }
+    out
+}
+
+pub fn anthropic_tools_with_mcp(s: AppState) -> str {
+    let base = tool_schemas_anthropic()
+    if s.mcp_tools.is_empty() { return base }
+    let extra = joined_tools(s.mcp_tools.view_of(), "", "\"input_schema\"", "")
+    "${base[0..(base.len() - 1)]},${std.text.join(extra, ",")}]"
+}
+
+// Past this many MCP tools the model searches for them instead of being sent every one.
+const MCP_INLINE_LIMIT: u64 = 60
+
+fn mcp_count(s: AppState) -> u64 {
+    let n: u64 = 0
+    for t in s.mcp_tools {
+        if t.full.starts_with("mcp__") { n += 1 }
+    }
+    n
+}
+
+pub fn searches_mcp(s: AppState) -> bool {
+    mcp_count(s) > MCP_INLINE_LIMIT && (s.provider == "xai" || s.provider == "grok")
+}
+
+// The best matches for some words, with what `use_tool` needs to call them.
+pub fn search_mcp_tools(tools: [McpTool], query: str) -> str {
+    let words = ascii_lower(query).split(" ")
+    let scores: Vec<u64> = []
+    let top: u64 = 0
+    for t in tools {
+        let score: u64 = 0
+        if t.full.starts_with("mcp__") {
+            let name = ascii_lower(t.full)
+            let about = ascii_lower(t.description)
+            for w in words {
+                if w.is_empty() { continue }
+                if name.contains(w) { score += 3 }
+                if about.contains(w) { score += 1 }
+            }
+        }
+        if score > top { top = score }
+        scores.push(score)
+    }
+    let out = ""
+    let shown: u64 = 0
+    let level = top
+    while level > 0 && shown < 8 {
+        for i in 0..tools.len() {
+            if scores[i] != level || shown >= 8 { continue }
+            shown += 1
+            out.push("${tools[i].full}: ${truncate_text(tools[i].description, 400)}\ninput schema: ${tools[i].schema}\n\n")
+        }
+        level -= 1
+    }
+    if out.is_empty() { "no tool matches; try other words" } else { out }
+}
+
+// `use_tool` stands for the tool it names, so approvals and hooks see the real one.
+pub fn effective_call(s: AppState, call: ToolCall) -> ToolCall {
+    if call.name != "use_tool" { return call.clone() }
+    let .Some(doc) = try_json(call.args_json) else { return call.clone() }
+    let name = json_str_field(doc, "name")
+    let args = "{}"
+    if doc.get_view("arguments") is .Some(given) {
+        let owned = given.to_owned()
+        args = if owned is .Str(text) { text.clone() } else { std.json.encode<std.json.Value>(owned) }
+    }
+    for t in s.mcp_tools {
+        if t.full == name { return ToolCall { id: call.id.clone(), name: name.clone(), args_json: args.clone() } }
+    }
+    call.clone()
+}
+
+fn search_schema(name: str, about: str, properties: str, required: str) -> str {
+    "{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"description\":\"$about\",\"parameters\":{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required]}}}"
+}
+
+// The built-in tools this session may use. Grep, find and ls go to xAI as Grok has them.
+pub fn builtin_tools_openai(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    if try_json(tool_schemas_openai()) is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(entry) = all.at_view(i) else { continue }
+            let .Some(function) = entry.get_view("function") else { continue }
+            if is_tool_enabled(s, json_str_field(function, "name")) { out.push(std.json.encode<std.json.Value>(entry.to_owned())) }
+        }
+    }
+    if s.provider != "xai" && s.provider != "grok" { return out }
+    let path = "\"path\":{\"type\":\"string\"}"
+    let pattern = "\"pattern\":{\"type\":\"string\"}"
+    if is_tool_enabled(s, "grep") { out.push(search_schema("grep", "Search file contents for a regular expression or text.", "$pattern,$path", "\"pattern\"")) }
+    if is_tool_enabled(s, "find") { out.push(search_schema("find", "Find files by name pattern.", pattern, "\"pattern\"")) }
+    if is_tool_enabled(s, "ls") { out.push(search_schema("ls", "List a folder.", path, "")) }
+    out
+}
+
+pub fn openai_tools_with_mcp(s: AppState) -> str {
+    let extra: Vec<str> = builtin_tools_openai(s)
+    let listed: Vec<McpTool> = []
+    let search = searches_mcp(s)
+    for t in s.mcp_tools {
+        if !search || !t.full.starts_with("mcp__") { listed.push(t.clone()) }
+    }
+    for f in joined_tools(listed.view_of(), "", "\"parameters\"", "") {
+        extra.push("{\"type\":\"function\",\"function\":$f}")
+    }
+    if searches_mcp(s) {
+        extra.push(search_schema("search_tool", "Find a tool from the connected MCP servers (${mcp_count(s)} of them). Returns names and input schemas.", "\"query\":{\"type\":\"string\"}", "\"query\""))
+        extra.push(search_schema("use_tool", "Call a tool found with search_tool.", "\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}", "\"name\",\"arguments\""))
+    }
+    "[${std.text.join(extra, ",")}]"
+}
+
+pub fn gemini_tools_with_mcp(s: AppState) -> str {
+    let base = tool_schemas_gemini()
+    if s.mcp_tools.is_empty() { return base }
+    let extra = joined_tools(s.mcp_tools.view_of(), "", "\"parametersJsonSchema\"", "")
+    "${base[0..(base.len() - 3)]},${std.text.join(extra, ",")}]}]"
+}

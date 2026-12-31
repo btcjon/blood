@@ -1,0 +1,1066 @@
+namespace blood_pi
+
+// The built-in tools, behaving like pi's: read, bash, edit, write, grep, find, ls.
+
+// What a tool call runs with: where, and the settings and variables it sees.
+pub struct ToolContext {
+    pub cwd: str,
+    pub home: str = "",
+    pub agent_dir: str = "",
+    pub shell: str = "",
+    pub prefix: str = "",
+    pub env: Vec<str> = [], // "K=V" sets a variable, "K" removes it
+}
+
+pub const MAX_OUTPUT_LINES: u64 = 2000
+pub const MAX_OUTPUT_BYTES: u64 = 51200
+
+pub fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() {
+        return path.clone()
+    }
+    std.path.join(cwd, path)
+}
+
+// Paths as models write them: "~/file" included.
+pub fn tool_path(ctx: ToolContext, path: str) -> str {
+    let p = path.clone()
+    if !ctx.home.is_empty() {
+        if p == "~" { return ctx.home.clone() }
+        if p.starts_with("~/") { return std.path.join(ctx.home, p[2..p.len()].clone()) }
+    }
+    resolve_path(ctx.cwd, p)
+}
+
+pub fn tool_ok(name: str, output: str) -> ToolResult {
+    ToolResult { tool_call_id: "", name: name.clone(), output: output.clone(), is_error: false }
+}
+
+pub fn tool_fail(name: str, output: str) -> ToolResult {
+    ToolResult { tool_call_id: "", name: name.clone(), output: output.clone(), is_error: true }
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let unit: u64 = if bytes < 1048576 { 1024 } else { 1048576 }
+    let tenths = (bytes * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}${if unit == 1024 { "KB" } else { "MB" }}"
+}
+
+pub struct Truncation {
+    pub text: str,
+    pub truncated: bool = false,
+    pub by_bytes: bool = false,
+    pub total_lines: u64 = 0,
+    pub lines: u64 = 0,
+    pub first_line_too_big: bool = false,
+    pub partial_line: bool = false,
+}
+
+fn counted_lines(content: str) -> Vec<str> {
+    if content.is_empty() { return [] }
+    let lines = content.split("\n")
+    if content.ends_with("\n") { let _ = lines.pop() catch { std.NotFound { .. } => "" } }
+    lines
+}
+
+// Keep the start: whole lines only.
+pub fn truncate_head(content: str, max_lines: u64, max_bytes: u64) -> Truncation {
+    let lines = counted_lines(content)
+    let total = lines.len()
+    if total <= max_lines && content.len() <= max_bytes {
+        return Truncation { text: content.clone(), total_lines: total, lines: total }
+    }
+    if total > 0 && lines[0].len() > max_bytes {
+        return Truncation { text: "", truncated: true, by_bytes: true, total_lines: total, first_line_too_big: true }
+    }
+    let kept: Vec<str> = []
+    let size: u64 = 0
+    let by_bytes = false
+    for i in 0..total {
+        if i >= max_lines { break }
+        let n = lines[i].len() + (if i > 0 { 1u64 } else { 0u64 })
+        if size + n > max_bytes { by_bytes = true; break }
+        kept.push(lines[i].clone())
+        size += n
+    }
+    let count = kept.len()
+    Truncation { text: std.text.join(kept, "\n"), truncated: true, by_bytes, total_lines: total, lines: count }
+}
+
+// Keep the end; the last line may be cut when it alone is too long.
+pub fn truncate_tail(content: str, max_lines: u64, max_bytes: u64) -> Truncation {
+    let lines = counted_lines(content)
+    let total = lines.len()
+    if total <= max_lines && content.len() <= max_bytes {
+        return Truncation { text: content.clone(), total_lines: total, lines: total }
+    }
+    let size: u64 = 0
+    let start = total
+    let by_bytes = false
+    let partial = ""
+    while start > 0 && total - start < max_lines {
+        let line = lines[start - 1].clone()
+        let n = line.len() + (if start < total { 1u64 } else { 0u64 })
+        if size + n > max_bytes {
+            by_bytes = true
+            if start == total {
+                let from = line.len() - max_bytes
+                while from < line.len() && !line.is_char_boundary(from) { from += 1 }
+                partial = line[from..line.len()].clone()
+            }
+            break
+        }
+        size += n
+        start -= 1
+    }
+    if !partial.is_empty() {
+        return Truncation { text: partial, truncated: true, by_bytes: true, total_lines: total, lines: 1, partial_line: true }
+    }
+    let kept: Vec<str> = []
+    for i in start..total { kept.push(lines[i].clone()) }
+    Truncation { text: std.text.join(kept, "\n"), truncated: true, by_bytes, total_lines: total, lines: total - start }
+}
+
+fn image_magic(data: [u8]) -> str {
+    let n = data.len()
+    if n > 8 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71 { return "image/png" }
+    if n > 3 && data[0] == 255 && data[1] == 216 && data[2] == 255 { return "image/jpeg" }
+    if n > 6 && data[0] == 71 && data[1] == 73 && data[2] == 70 && data[3] == 56 { return "image/gif" }
+    if n > 12 && data[0] == 82 && data[1] == 73 && data[2] == 70 && data[3] == 70 && data[8] == 87 && data[9] == 69 && data[10] == 66 && data[11] == 80 { return "image/webp" }
+    if n > 26 && data[0] == 66 && data[1] == 77 && data[6] == 0 && data[7] == 0 { return "image/bmp" }
+    ""
+}
+
+// Width and height as sips reports them; (0, 0) when it cannot tell.
+fn image_size(path: str) -> (u64, u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("sips")
+    for a in ["-g", "pixelWidth", "-g", "pixelHeight", path.clone()] { std.sys.arg(mut cmd, a) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (0, 0) }
+    let w: u64 = 0
+    let h: u64 = 0
+    for line in res.stdout.split("\n") {
+        let t = line.trim()
+        if t.starts_with("pixelWidth:") { w = std.num.parse_u64(t[11..t.len()].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+        if t.starts_with("pixelHeight:") { h = std.num.parse_u64(t[12..t.len()].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+    }
+    (w, h)
+}
+
+fn run_quiet(cmd: std.sys.Command) needs { std.sys.Process } {
+    match std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return } {
+        _ => (),
+    }
+}
+
+// pi's limits: at most 2000x2000 and 4.5 MB of base64. macOS `sips` does the resizing.
+fn read_picture(path: str, shown: str, data: [u8], kind: str) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let limit: u64 = 3538944 // bytes whose base64 form is 4.5 MB
+    let (w, h) = image_size(path)
+    let mime = kind.clone()
+    let bytes = data.to_vec()
+    let note = ""
+    if w > 2000 || h > 2000 || data.len() > limit || kind == "image/bmp" {
+        let big = w > 2000 || h > 2000
+        let target = if data.len() > limit || kind == "image/jpeg" { "jpeg" } else { "png" }
+        let out = "${path}.blood-pi-resized"
+        let done = false
+        for edge in [2000u64, 1400, 1000, 700] {
+            let cmd = std.sys.command("sips")
+            if big || edge < 2000 {
+                // Scale the longer side to `edge`, rounding the other as pi does.
+                let long = if w >= h { w } else { h }
+                let to = if edge < long { edge } else { long }
+                let tw = if long == 0 { to } else { (w * to + long / 2) / long }
+                let th = if long == 0 { to } else { (h * to + long / 2) / long }
+                for a in ["-z", "$th", "$tw"] { std.sys.arg(mut cmd, a.clone()) }
+            }
+            for a in ["-s", "format", target.clone(), path.clone(), "--out", out.clone()] { std.sys.arg(mut cmd, a.clone()) }
+            let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => break }
+            if !(res.status is .Code(0)) { break }
+            let got = std.sys.Fs.read(out) catch { std.sys.IoError { .. } => break }
+            if got.len() <= limit {
+                let (nw, nh) = image_size(out)
+                if nw > 0 && w > nw {
+                    let hundredths = (w * 100 + nw / 2) / nw
+                    note = "\n[Image: original ${w}x$h, displayed at ${nw}x$nh. Multiply coordinates by ${hundredths / 100}.${(hundredths / 10) % 10}${hundredths % 10} to map to original image.]"
+                }
+                bytes = got
+                mime = "image/$target"
+                done = true
+                break
+            }
+        }
+        let cmd = std.sys.command("rm")
+        for a in ["-f", out.clone()] { std.sys.arg(mut cmd, a) }
+        run_quiet(cmd)
+        if !done {
+            return tool_ok("read", "Read image file $shown [$kind]\n[Image omitted: could not be resized below the inline image size limit.]")
+        }
+    }
+    let res = tool_ok("read", "Read image file $shown [$mime]$note")
+    res.images = ["$mime;${base64_encode(bytes.view_of())}"]
+    res
+}
+
+pub fn tool_read_in(ctx: ToolContext, path: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let full = tool_path(ctx, path)
+    let data = std.sys.Fs.read(full) catch {
+        std.sys.IoError { kind, .. } => return tool_fail("read", "error reading $path: ${kind.message()}")
+    }
+    let kind = image_magic(data.view_of())
+    if !kind.is_empty() { return read_picture(full, path, data.view_of(), kind) }
+    let text = decode_utf8_bytes_lossy(data.view_of())
+    let lines = text.split("\n")
+    let total = lines.len()
+    let start: u64 = if offset > 0 { offset - 1 } else { 0 }
+    if start >= total {
+        return tool_fail("read", "Offset $offset is beyond end of file ($total lines total)")
+    }
+    let end = if limit > 0 && start + limit < total { start + limit } else { total }
+    let picked: Vec<str> = []
+    for i in start..end { picked.push(lines[i].clone()) }
+    let cut = truncate_head(std.text.join(picked, "\n"), MAX_OUTPUT_LINES, MAX_OUTPUT_BYTES)
+    let first = start + 1
+    if cut.first_line_too_big {
+        return tool_ok("read", "[Line $first is ${format_size(lines[start].len())}, exceeds ${format_size(MAX_OUTPUT_BYTES)} limit. Use bash: sed -n '${first}p' $path | head -c $MAX_OUTPUT_BYTES]")
+    }
+    let out = cut.text.clone()
+    if cut.truncated {
+        let last = first + cut.lines - 1
+        let why = if cut.by_bytes { " (${format_size(MAX_OUTPUT_BYTES)} limit)" } else { "" }
+        out.push("\n\n[Showing lines $first-$last of $total$why. Use offset=${last + 1} to continue.]")
+    } else if end < total {
+        out.push("\n\n[${total - end} more lines in file. Use offset=${end + 1} to continue.]")
+    }
+    tool_ok("read", out)
+}
+
+pub fn tool_read(cwd: str, path: str, offset: u64 = 0, limit: u64 = 0) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    tool_read_in(ToolContext { cwd: cwd.clone() }, path, offset, limit)
+}
+
+fn write_in(ctx: ToolContext, path: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    let full = tool_path(ctx, path)
+    let parent = std.path.parent(full) catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    std.sys.write_text(full, content) catch {
+        std.sys.IoError { kind, .. } => return tool_fail("write", "error writing $path: ${kind.message()}")
+    }
+    tool_ok("write", "Successfully wrote to $path")
+}
+
+pub fn tool_write(cwd: str, path: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    write_in(ToolContext { cwd: cwd.clone() }, path, content)
+}
+
+pub struct EditPair {
+    pub old_text: str,
+    pub new_text: str,
+}
+
+struct Span {
+    start: u64,
+    len: u64,
+    text: str,
+    index: u64,
+}
+
+fn rstrip(line: str) -> str {
+    let n = line.len()
+    while n > 0 && (line.byte(n - 1) == 32 || line.byte(n - 1) == 9 || line.byte(n - 1) == 13) { n -= 1 }
+    line[0..n].clone()
+}
+
+// Trailing spaces, curly quotes, dash and space variants do not block a match.
+fn fuzzy_form(text: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(rstrip(l)) }
+    let out = std.text.join(lines, "\n")
+    for q in ["\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}"] { out = out.replace(q, "'") }
+    for q in ["\u{201C}", "\u{201D}", "\u{201E}", "\u{201F}"] { out = out.replace(q, "\"") }
+    for q in ["\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2015}", "\u{2212}"] { out = out.replace(q, "-") }
+    for q in ["\u{00A0}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200A}", "\u{202F}", "\u{205F}", "\u{3000}"] { out = out.replace(q, " ") }
+    out
+}
+
+fn to_lf(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+fn index_of(haystack: str, needle: str) -> Option<u64> {
+    let at = haystack.find(needle) catch { NotFound { .. } => return .None }
+    .Some(at)
+}
+
+fn apply_spans(content: str, spans: [Span], base: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    for sp in spans {
+        let from = sp.start - base
+        out.push(content[at..from])
+        out.push(sp.text)
+        at = from + sp.len
+    }
+    out.push(content[at..content.len()])
+    out
+}
+
+// Offsets where each line starts, plus the end of the text.
+fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == 10 { out.push(i + 1) }
+    }
+    if out[out.len() - 1] != text.len() { out.push(text.len()) }
+    out
+}
+
+fn line_of(starts: [u64], pos: u64) -> u64 {
+    for i in 0..(starts.len() - 1) {
+        if pos >= starts[i] && pos < starts[i + 1] { return i }
+    }
+    starts.len() - 2
+}
+
+// A match found in the loosened text rewrites only the lines it touches.
+fn widen_to_lines(original: str, loose: str, spans: [Span]) -> Vec<Span> {
+    let was = line_starts(original)
+    let now = line_starts(loose)
+    let out: Vec<Span> = []
+    let i: u64 = 0
+    while i < spans.len() {
+        let first = line_of(now.view_of(), spans[i].start)
+        let last = line_of(now.view_of(), spans[i].start + spans[i].len - 1)
+        let group: Vec<Span> = [Span { start: spans[i].start, len: spans[i].len, text: spans[i].text.clone(), index: spans[i].index }]
+        let j = i + 1
+        while j < spans.len() && line_of(now.view_of(), spans[j].start) <= last {
+            let end = line_of(now.view_of(), spans[j].start + spans[j].len - 1)
+            if end > last { last = end }
+            group.push(Span { start: spans[j].start, len: spans[j].len, text: spans[j].text.clone(), index: spans[j].index })
+            j += 1
+        }
+        let segment = loose[now[first]..now[last + 1]].clone()
+        out.push(Span {
+            start: was[first],
+            len: was[last + 1] - was[first],
+            text: apply_spans(segment, group.view_of(), now[first]),
+            index: spans[i].index,
+        })
+        i = j
+    }
+    out
+}
+
+// Apply edits to `raw` (BOM and line endings kept), or explain why not.
+pub fn apply_edits(raw: str, edits: [EditPair], shown: str) -> Result<str, str> {
+    let bom = if raw.starts_with("\u{FEFF}") { "\u{FEFF}" } else { "" }
+    let content = raw[bom.len()..raw.len()].clone()
+    let normal = to_lf(content)
+    let many = edits.len() > 1
+    let loose = false
+    let loose_text = fuzzy_form(normal)
+    for i in 0..edits.len() {
+        let old = to_lf(edits[i].old_text)
+        if old.is_empty() {
+            return .Err(if many { "edits[$i].oldText must not be empty in $shown." } else { "oldText must not be empty in $shown." })
+        }
+        if index_of(normal, old).is_none() { loose = true }
+    }
+    let base = if loose { loose_text.clone() } else { normal.clone() }
+    let spans: Vec<Span> = []
+    for i in 0..edits.len() {
+        let old = to_lf(edits[i].old_text)
+        let needle = old.clone()
+        if index_of(base, needle).is_none() { needle = fuzzy_form(old) }
+        let at = match index_of(base, needle) {
+            .Some(a) => a,
+            .None => return .Err(if many {
+                "Could not find edits[$i] in $shown. The oldText must match exactly including all whitespace and newlines."
+            } else {
+                "Could not find the exact text in $shown. The old text must match exactly including all whitespace and newlines."
+            }),
+        }
+        let times = count_occurrences(loose_text, fuzzy_form(old))
+        if times > 1 {
+            return .Err(if many {
+                "Found $times occurrences of edits[$i] in $shown. Each oldText must be unique. Please provide more context to make it unique."
+            } else {
+                "Found $times occurrences of the text in $shown. The text must be unique. Please provide more context to make it unique."
+            })
+        }
+        // Kept sorted by position.
+        let sorted: Vec<Span> = []
+        let placed = false
+        for sp in spans {
+            if !placed && at < sp.start {
+                sorted.push(Span { start: at, len: needle.len(), text: to_lf(edits[i].new_text), index: i })
+                placed = true
+            }
+            sorted.push(Span { start: sp.start, len: sp.len, text: sp.text.clone(), index: sp.index })
+        }
+        if !placed { sorted.push(Span { start: at, len: needle.len(), text: to_lf(edits[i].new_text), index: i }) }
+        spans = sorted
+    }
+    for i in 1..spans.len() {
+        if spans[i - 1].start + spans[i - 1].len > spans[i].start {
+            return .Err("edits[${spans[i - 1].index}] and edits[${spans[i].index}] overlap in $shown. Merge them into one edit or target disjoint regions.")
+        }
+    }
+    if loose { spans = widen_to_lines(normal, base, spans.view_of()) }
+    if apply_spans(normal, spans.view_of(), 0) == normal {
+        return .Err(if many {
+            "No changes made to $shown. The replacements produced identical content."
+        } else {
+            "No changes made to $shown. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+        })
+    }
+    // Put the replacements into the original text so other lines keep their endings.
+    let crlf_first = match index_of(content, "\n") {
+        .Some(n) => n > 0 && content.byte(n - 1) == 13,
+        .None => false,
+    }
+    let dropped: Vec<u64> = [] // positions in `normal` that had a '\r' before them
+    let seen: u64 = 0
+    for i in 0..content.len() {
+        if content.byte(i) == 13 && i + 1 < content.len() && content.byte(i + 1) == 10 {
+            dropped.push(i - seen)
+            seen += 1
+        }
+    }
+    let placed: Vec<Span> = []
+    let before: u64 = 0
+    for sp in spans {
+        let a = sp.start
+        for p in dropped { if p < sp.start { a += 1 } }
+        let b = sp.start + sp.len
+        for p in dropped { if p < sp.start + sp.len { b += 1 } }
+        let text = if crlf_first { sp.text.replace("\n", "\r\n") } else { sp.text.clone() }
+        placed.push(Span { start: a, len: b - a, text, index: sp.index })
+    }
+    .Ok("$bom${apply_spans(content, placed.view_of(), 0)}")
+}
+
+pub fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound { .. } => break }
+        count += 1
+        pos = found + needle.len()
+    }
+    count
+}
+
+fn edit_field(v: std.json.Value, a: str, b: str) -> Option<str> {
+    if v.get_view(a) is .Some(x) { if x.as_str() is .Some(t) { return .Some(t.clone()) } }
+    if v.get_view(b) is .Some(x) { if x.as_str() is .Some(t) { return .Some(t.clone()) } }
+    .None
+}
+
+fn push_edit(v: std.json.Value, mut out: Vec<EditPair>) {
+    if edit_field(v, "oldText", "old_text") is .Some(old) {
+        out.push(EditPair { old_text: old.clone(), new_text: edit_field(v, "newText", "new_text") ?? "" })
+    }
+}
+
+// pi's `edits` array, also accepted as a JSON string, one object, or top-level oldText/newText.
+pub fn edit_pairs(args: std.json.Value) -> Vec<EditPair> {
+    let out: Vec<EditPair> = []
+    if args.get_view("edits") is .Some(e) {
+        let value = e.to_owned()
+        if value.as_str() is .Some(text) {
+            value = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+        }
+        if value.get_view("oldText").is_some() || value.get_view("old_text").is_some() {
+            push_edit(value, mut out)
+        } else {
+            for i in 0..value.len() {
+                if value.at_view(i) is .Some(item) { push_edit(item.to_owned(), mut out) }
+            }
+        }
+    }
+    push_edit(args, mut out)
+    out
+}
+
+fn edit_in(ctx: ToolContext, path: str, edits: [EditPair]) -> ToolResult needs { std.sys.Fs } {
+    if edits.is_empty() {
+        return tool_fail("edit", "Edit tool input is invalid. edits must contain at least one replacement.")
+    }
+    let full = tool_path(ctx, path)
+    let current = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { kind, .. } => return tool_fail("edit", "Could not edit file: $path. ${kind.message()}.")
+        std.Malformed { .. } => return tool_fail("edit", "Could not edit file: $path. It is not valid UTF-8.")
+    }
+    let updated = match apply_edits(current, edits, path) {
+        .Ok(u) => u.clone(),
+        .Err(why) => return tool_fail("edit", why.clone()),
+    }
+    std.sys.write_text(full, updated) catch {
+        std.sys.IoError { kind, .. } => return tool_fail("edit", "Could not edit file: $path. ${kind.message()}.")
+    }
+    let res = tool_ok("edit", "Successfully replaced ${edits.len()} block(s) in $path.")
+    let shown = "edited $path"
+    for e in edits { shown.push("\n${format_edit_diff(e.old_text, e.new_text)}") }
+    res.display = shown
+    res
+}
+
+pub fn tool_edit(cwd: str, path: str, old_text: str, new_text: str) -> ToolResult needs { std.sys.Fs } {
+    let edits: Vec<EditPair> = [EditPair { old_text: old_text.clone(), new_text: new_text.clone() }]
+    edit_in(ToolContext { cwd: cwd.clone() }, path, edits.view_of())
+}
+
+pub fn format_edit_diff(old_text: str, new_text: str) -> str {
+    let out = ""
+    for line in old_text.lines() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("- $line")
+    }
+    for line in new_text.lines() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("+ $line")
+    }
+    out
+}
+
+fn path_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn nul_list(items: [str]) -> Vec<u8> {
+    encode_argv_nul(items)
+}
+
+fn bash_in(ctx: ToolContext, command: str, timeout_ms: u64) -> ToolResult needs { std.sys.Fs, StdioProcSys } {
+    let shell = ctx.shell.clone()
+    if !shell.is_empty() && !path_there(shell) { return tool_fail("bash", "Custom shell path not found: $shell") }
+    if shell.is_empty() { shell = if path_there("/bin/bash") { "/bin/bash" } else { "sh" } }
+    if !ctx.cwd.is_empty() && !path_there(ctx.cwd) {
+        return tool_fail("bash", "Working directory does not exist: ${ctx.cwd}\nCannot execute bash commands.")
+    }
+    let script = if ctx.prefix.is_empty() { command.clone() } else { "${ctx.prefix}\n$command" }
+    let argv: Vec<str> = [shell.clone(), "-c", script]
+    let path_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let flat = nul_list(argv.view_of())
+    let cwd = str_bytes_raw(ctx.cwd)
+    let env = nul_list(ctx.env.view_of())
+    let code = StdioProcSys.bc_exec(flat.view_of(), cwd.view_of(), env.view_of(), timeout_ms.to_i64(), mut path_buf.items.slice_mut(0u64, 4096u64))
+    if code == -3i64 { return tool_fail("bash", "Could not create a temporary file for the command output") }
+    if code == -2i64 { return tool_fail("bash", "Could not start the shell: $shell") }
+    let n: u64 = 0
+    while n < path_buf.len() && path_buf[n] != 0u8 { n += 1 }
+    let file = decode_utf8_bytes_lossy(path_buf[0u64..n])
+    // Read a little more than is shown, so the cut can fall on a line.
+    let cap = MAX_OUTPUT_BYTES * 2
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let stats: Vec<i64> = [0i64, 0i64, 0i64]
+    let file_bytes = str_bytes_raw(file)
+    let got = StdioProcSys.bc_tail(file_bytes.view_of(), mut buf.items.slice_mut(0u64, cap), MAX_OUTPUT_LINES.to_i64(), MAX_OUTPUT_BYTES.to_i64(), mut stats.items.slice_mut(0u64, 3u64))
+    let total_lines = if stats[0] > 0i64 { stats[0].to_u64() } else { 0u64 }
+    let total_bytes = if stats[1] > 0i64 { stats[1].to_u64() } else { 0u64 }
+    let take = if got > 0i64 { got.to_u64() } else { 0u64 }
+    let from: u64 = 0
+    if total_bytes > take {
+        // Skip the line the window starts in the middle of, unless it is the only one.
+        for i in 0..take {
+            if buf[i] == 10u8 {
+                if i + 1 < take { from = i + 1 }
+                break
+            }
+        }
+    }
+    let cut = truncate_tail(decode_utf8_bytes_lossy(buf[from..take]), MAX_OUTPUT_LINES, MAX_OUTPUT_BYTES)
+    let truncated = total_lines > MAX_OUTPUT_LINES || total_bytes > MAX_OUTPUT_BYTES
+    let out = cut.text.clone()
+    if truncated {
+        let first = total_lines - cut.lines + 1
+        if cut.partial_line || (total_lines > 0 && cut.lines <= 1 && stats[2].to_u64() > MAX_OUTPUT_BYTES) {
+            out.push("\n\n[Showing last ${format_size(cut.text.len())} of line $total_lines (line is ${format_size(stats[2].to_u64())}). Full output: $file]")
+        } else if cut.lines >= MAX_OUTPUT_LINES {
+            out.push("\n\n[Showing lines $first-$total_lines of $total_lines. Full output: $file]")
+        } else {
+            out.push("\n\n[Showing lines $first-$total_lines of $total_lines (${format_size(MAX_OUTPUT_BYTES)} limit). Full output: $file]")
+        }
+    }
+    if code == -1i64 {
+        let secs = if timeout_ms % 1000 == 0 { "${timeout_ms / 1000}" } else { "${timeout_ms / 1000}.${(timeout_ms % 1000) / 100}" }
+        let lead = if out.is_empty() { "" } else { "$out\n\n" }
+        return tool_fail("bash", "${lead}Command timed out after $secs seconds")
+    }
+    if out.is_empty() { out = "(no output)" }
+    if code != 0i64 { return tool_fail("bash", "$out\n\nCommand exited with code $code") }
+    tool_ok("bash", out)
+}
+
+// A copy of rg or fd that pi installed, else the one on PATH.
+fn helper_bin(ctx: ToolContext, name: str) -> str needs { std.sys.Fs } {
+    for dir in [ctx.agent_dir.clone(), std.path.join(ctx.home, ".pi/agent")] {
+        if dir.is_empty() || dir == ".pi/agent" { continue }
+        let bin = std.path.join(dir, "bin/$name")
+        if path_there(bin) { return bin }
+    }
+    name.clone()
+}
+
+struct Ran {
+    lines: Vec<str>,
+    code: i32 = 0,
+    errors: str = "",
+}
+
+// Run a program and collect its output lines, stopping after `max`.
+fn run_lines(argv: [str], cwd: str, max: u64) -> Result<Ran, str> needs { StdioProcSys } {
+    let spawned: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv, cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => return .Err(detail.clone()),
+    }
+    close_child_stdin(mut child)
+    let lines: Vec<str> = []
+    let full = false
+    while true {
+        match read_child_line(mut child, 100i32) {
+            .Timeout => (),
+            .Eof => break,
+            .Err { detail } => return .Err(detail.clone()),
+            .Line { text } => {
+                lines.push(text.clone())
+                if lines.len() >= max { full = true; break }
+            }
+        }
+    }
+    let errors = if full { "" } else { drain_child_stderr(child, 0i32) }
+    let code = stop_child(mut child, if full { 9i32 } else { 0i32 })
+    .Ok(Ran { lines, code: if full { 0i32 } else { code }, errors })
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+fn file_name_of(path: str) -> str {
+    std.path.file_name(path) catch { NotFound { .. } => path.clone() }
+}
+
+fn under(root: str, path: str) -> str {
+    let p = if path.starts_with("./") { path[2..path.len()].clone() } else { path.clone() }
+    if p.starts_with("$root/") { p[(root.len() + 1)..p.len()].clone() } else { p }
+}
+
+fn notices(out: str, notes: [str]) -> str {
+    if notes.is_empty() { out.clone() } else { "$out\n\n[${std.text.join(notes.to_vec(), ". ")}]" }
+}
+
+fn arg_bool(args: std.json.Value, key: str) -> bool {
+    json_bool_field(args, key) ?? false
+}
+
+fn grep_line(shown: str, number: u64, text: str, match_line: bool) -> (str, bool) {
+    let line = text.clone()
+    if line.ends_with("\n") { line = line[0..(line.len() - 1)].clone() }
+    if line.ends_with("\r") { line = line[0..(line.len() - 1)].clone() }
+    let cut = false
+    if line.len() > 500 {
+        let at: u64 = 500
+        while !line.is_char_boundary(at) { at -= 1 }
+        line = "${line[0..at]}... [truncated]"
+        cut = true
+    }
+    let mark = if match_line { ":" } else { "-" }
+    ("$shown$mark$number$mark $line", cut)
+}
+
+fn grep_in(ctx: ToolContext, args: std.json.Value) -> ToolResult needs { std.sys.Fs, StdioProcSys } {
+    let pattern = json_str_field(args, "pattern")
+    let dir = json_str_field(args, "path")
+    let root = tool_path(ctx, if dir.is_empty() { "." } else { dir })
+    if !path_there(root) { return tool_fail("grep", "Path not found: $root") }
+    let folder = is_dir(root)
+    let limit = json_u64_field(args, "limit")
+    if limit == 0 { limit = 100 }
+    let around = json_u64_field(args, "context")
+    let argv: Vec<str> = [helper_bin(ctx, "rg"), "--no-config", "--json", "--line-number", "--color=never", "--hidden"]
+    if arg_bool(args, "ignoreCase") { argv.push("--ignore-case") }
+    if arg_bool(args, "literal") { argv.push("--fixed-strings") }
+    let glob = json_str_field(args, "glob")
+    if !glob.is_empty() {
+        argv.push("--glob")
+        argv.push(glob.replace("./", ""))
+    }
+    if around > 0 {
+        argv.push("--context")
+        argv.push("$around")
+    }
+    argv.push("--")
+    argv.push(pattern)
+    argv.push(if folder { "." } else { root.clone() })
+    let where_to = if folder { root.clone() } else { ctx.cwd.clone() }
+    let ran = match run_lines(argv.view_of(), where_to, 1000000) {
+        .Ok(r) => Ran { lines: r.lines.clone(), code: r.code, errors: r.errors.clone() },
+        .Err(why) => return tool_fail("grep", why.clone()),
+    }
+    if ran.code == 127 { return tool_fail("grep", "ripgrep (rg) is not available; install it (brew install ripgrep)") }
+    let out: Vec<str> = []
+    let matches: u64 = 0
+    let limited = false
+    let long = false
+    let trailing: u64 = 0
+    for raw in ran.lines {
+        let ev = std.json.Value.parse(raw) catch { std.json.Bad { .. } => continue }
+        let kind = json_str_field(ev, "type")
+        let is_match = kind == "match"
+        if !is_match && kind != "context" { continue }
+        let .Some(data) = ev.get_view("data") else { continue }
+        let number = json_u64_field(data, "line_number")
+        if matches >= limit {
+            if is_match { limited = true; break }
+            if number > trailing { continue }
+        }
+        let file = ""
+        if data.get_view("path") is .Some(p) { file = json_str_field(p, "text") }
+        let text = ""
+        if data.get_view("lines") is .Some(l) { text = json_str_field(l, "text") }
+        let shown = if folder { under(root, file) } else { file_name_of(file) }
+        let (line, cut) = grep_line(shown, number, text, is_match)
+        out.push(line)
+        if cut { long = true }
+        if is_match {
+            matches += 1
+            if matches == limit { trailing = number + around }
+        }
+    }
+    if matches == 0 {
+        if ran.code > 1 { return tool_fail("grep", if ran.errors.is_empty() { "ripgrep exited with code ${ran.code}" } else { ran.errors.clone() }) }
+        return tool_ok("grep", "No matches found")
+    }
+    let cut = truncate_head(std.text.join(out, "\n"), 1000000000, MAX_OUTPUT_BYTES)
+    let notes: Vec<str> = []
+    if limited { notes.push("$limit matches limit reached. Use limit=${limit * 2} for more, or refine pattern") }
+    if cut.truncated { notes.push("${format_size(MAX_OUTPUT_BYTES)} limit reached") }
+    if long { notes.push("Some lines truncated to 500 chars. Use read tool to see full lines") }
+    tool_ok("grep", notices(cut.text, notes.view_of()))
+}
+
+fn inside_git(path: str) -> bool needs { std.sys.Fs } {
+    let dir = path.clone()
+    while true {
+        if path_there(std.path.join(dir, ".git")) { return true }
+        let up = std.path.parent(dir) catch { NotFound { .. } => return false }
+        if up == dir || up.is_empty() { return false }
+        dir = up
+    }
+    false
+}
+
+fn find_matches(pattern: str, rel: str) -> bool {
+    // All-lowercase patterns ignore case, as fd does.
+    let target = if pattern == ascii_lower(pattern) { ascii_lower(rel) } else { rel.clone() }
+    let subject = if pattern.contains("/") {
+        target
+    } else {
+        let name = target.split("/")
+        name[name.len() - 1].clone()
+    }
+    path_glob(pattern, subject)
+}
+
+fn find_in(ctx: ToolContext, args: std.json.Value) -> ToolResult needs { std.sys.Fs, StdioProcSys } {
+    let pattern = json_str_field(args, "pattern")
+    while pattern.starts_with("./") { pattern = pattern[2..pattern.len()].clone() }
+    let dir = json_str_field(args, "path")
+    let root = tool_path(ctx, if dir.is_empty() { "." } else { dir })
+    if !path_there(root) { return tool_fail("find", "Path not found: $root") }
+    let limit = json_u64_field(args, "limit")
+    if limit == 0 { limit = 1000 }
+    let found: Vec<str> = []
+    let fd = helper_bin(ctx, "fd")
+    let argv: Vec<str> = [fd, "--color=never", "--hidden"]
+    if !inside_git(root) { argv.push("--no-require-git") }
+    for a in ["--glob", "--max-results"] { argv.push(a.clone()) }
+    argv.push("${limit + 1}")
+    let shaped = pattern.clone()
+    if pattern.contains("/") {
+        argv.push("--full-path")
+        if !pattern.starts_with("/") {
+            shaped = "$root/$pattern"
+            if pattern == ascii_lower(pattern) { argv.push("--ignore-case") }
+        }
+    }
+    argv.push("--")
+    argv.push(shaped.clone())
+    argv.push(root.clone())
+    let used_fd = false
+    if run_lines(argv.view_of(), ctx.cwd, limit + 1) is .Ok(r) {
+        if r.code != 127 {
+            if r.code != 0 && r.lines.is_empty() { return tool_fail("find", r.errors.clone()) }
+            used_fd = true
+            for line in r.lines {
+                let slash = line.ends_with("/")
+                let p = if slash { line[0..(line.len() - 1)].clone() } else { line.clone() }
+                found.push("${under(root, p)}${if slash { "/" } else { "" }}")
+            }
+        }
+    }
+    if !used_fd {
+        let list: Vec<str> = [helper_bin(ctx, "rg"), "--files", "--hidden", "--no-require-git", "--glob", "!.git"]
+        let files = match run_lines(list.view_of(), root, 2000000) {
+            .Ok(r) => {
+                if r.code == 127 { return tool_fail("find", "Neither fd nor ripgrep is available; install one (brew install fd)") }
+                r.lines.clone()
+            }
+            .Err(why) => return tool_fail("find", why.clone()),
+        }
+        files.sort()
+        let folders: Set<str> = Set.new<str>()
+        for f in files {
+            let parts = f.split("/")
+            let at = ""
+            for i in 0..(parts.len() - 1) {
+                at = if at.is_empty() { parts[i].clone() } else { "$at/${parts[i]}" }
+                if folders.insert(at.clone()) && found.len() <= limit && find_matches(pattern, at) { found.push("$at/") }
+            }
+            if found.len() <= limit && find_matches(pattern, f) { found.push(f.clone()) }
+        }
+    }
+    if found.is_empty() { return tool_ok("find", "No files found matching pattern") }
+    let limited = found.len() > limit
+    let kept: Vec<str> = []
+    for i in 0..(if limited { limit } else { found.len() }) { kept.push(found[i].clone()) }
+    let cut = truncate_head(std.text.join(kept, "\n"), 1000000000, MAX_OUTPUT_BYTES)
+    let notes: Vec<str> = []
+    if limited { notes.push("$limit results limit reached") }
+    if cut.truncated { notes.push("${format_size(MAX_OUTPUT_BYTES)} limit reached") }
+    tool_ok("find", notices(cut.text, notes.view_of()))
+}
+
+fn ls_in(ctx: ToolContext, dir: str, limit: u64) -> ToolResult needs { std.sys.Fs } {
+    let root = tool_path(ctx, if dir.is_empty() { "." } else { dir })
+    if !path_there(root) { return tool_fail("ls", "Path not found: $root") }
+    if !is_dir(root) { return tool_fail("ls", "Not a directory: $root") }
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { kind, .. } => return tool_fail("ls", "Cannot read directory: ${kind.message()}")
+    }
+    let keyed: Vec<str> = []
+    for e in entries {
+        let full = std.path.join(root, e.name)
+        let slash = if e.kind == .Dir || is_dir(full) { "/" } else { "" }
+        keyed.push("${ascii_lower(e.name)}\t${e.name}$slash")
+    }
+    keyed.sort()
+    if keyed.is_empty() { return tool_ok("ls", "(empty directory)") }
+    let max = if limit == 0 { 500u64 } else { limit }
+    let names: Vec<str> = []
+    for k in keyed {
+        if names.len() >= max { break }
+        let parts = k.split("\t")
+        names.push(parts[parts.len() - 1].clone())
+    }
+    let cut = truncate_head(std.text.join(names, "\n"), 1000000000, MAX_OUTPUT_BYTES)
+    let notes: Vec<str> = []
+    if keyed.len() > max { notes.push("$max entries limit reached. Use limit=${max * 2} for more") }
+    if cut.truncated { notes.push("${format_size(MAX_OUTPUT_BYTES)} limit reached") }
+    tool_ok("ls", notices(cut.text, notes.view_of()))
+}
+
+// "timeout" is in seconds and may have a fraction.
+fn timeout_millis(args: std.json.Value) -> Result<u64, str> {
+    let .Some(v) = args.get_view("timeout") else { return .Ok(0) }
+    let raw = std.json.encode<std.json.Value>(v.to_owned()).replace("\"", "")
+    if raw == "null" { return .Ok(0) }
+    let secs = std.num.parse_f64(raw) catch { std.Malformed { .. } => return .Err("Invalid timeout: must be a finite number of seconds") }
+    if !(secs > 0.0) { return .Err("Invalid timeout: must be a finite number of seconds") }
+    if secs > 2147483.0 { return .Err("Invalid timeout: maximum is 2147483.647 seconds") }
+    .Ok((secs * 1000.0).to_u64())
+}
+
+pub fn execute_tool_in(ctx: ToolContext, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let args = std.json.Value.parse(tool_args_json_str(call)) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let res = match call.name {
+        "read" => tool_read_in(ctx, call.path, call.offset, call.limit),
+        "write" => write_in(ctx, call.path, call.content),
+        "edit" => {
+            let edits = edit_pairs(args)
+            edit_in(ctx, call.path, edits.view_of())
+        }
+        "bash" => match timeout_millis(args) {
+            .Ok(ms) => bash_in(ctx, call.command, ms),
+            .Err(why) => tool_fail("bash", why.clone()),
+        },
+        "ls" => ls_in(ctx, call.path, call.limit),
+        "find" => find_in(ctx, args),
+        "grep" => grep_in(ctx, args),
+        _ => tool_fail(call.name, "unknown tool: ${call.name}"),
+    }
+    res.tool_call_id = call.id.clone()
+    res
+}
+
+pub fn execute_tool(cwd: str, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+    execute_tool_in(ToolContext { cwd: cwd.clone() }, call)
+}
+
+pub fn tool_summary(call: ToolCall) -> str {
+    match call.name {
+        "read" => if call.limit > 0 {
+            "read ${call.path} (offset=${call.offset}, limit=${call.limit})"
+        } else {
+            "read ${call.path}"
+        },
+        "write" => "write ${call.path} (${call.content.len()} bytes)",
+        "edit" => "edit ${call.path}",
+        "bash" => "bash: ${call.command}",
+        "ls" => if call.path.is_empty() { "ls ." } else { "ls ${call.path}" },
+        "find" => "find ${call.pattern}",
+        "grep" => "grep '${call.pattern}' ${call.path}",
+        _ => call.name.clone(),
+    }
+}
+
+pub fn json_str_field(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn json_u64_field(obj: std.json.Value, key: str) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+pub fn tool_call_from_json(id: str, name: str, args: std.json.Value) -> ToolCall {
+    ToolCall {
+        id: id.clone(),
+        name: name.clone(),
+        path: json_str_field(args, "path"),
+        content: json_str_field(args, "content"),
+        old_text: json_str_field(args, "old_text"),
+        new_text: json_str_field(args, "new_text"),
+        command: json_str_field(args, "command"),
+        pattern: json_str_field(args, "pattern"),
+        offset: json_u64_field(args, "offset"),
+        limit: json_u64_field(args, "limit"),
+        // The arguments as the model wrote them; history replays them unchanged.
+        args_json: match args {
+            .Object { .. } => std.json.encode<std.json.Value>(args.clone()),
+            _ => "",
+        },
+    }
+}
+
+pub fn tool_args_json_str(call: ToolCall) -> str {
+    if !call.args_json.is_empty() { return call.args_json.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    match call.name {
+        "read" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            if call.offset > 0 {
+                b.push_str(",\"offset\":")
+                b.push_u64(call.offset)
+            }
+            if call.limit > 0 {
+                b.push_str(",\"limit\":")
+                b.push_u64(call.limit)
+            }
+        }
+        "write" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, call.content)
+        }
+        "edit" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            b.push_str(",\"edits\":[{\"oldText\":")
+            std.json.push_str(mut b, call.old_text)
+            b.push_str(",\"newText\":")
+            std.json.push_str(mut b, call.new_text)
+            b.push_str("}]")
+        }
+        "bash" => {
+            b.push_str("\"command\":")
+            std.json.push_str(mut b, call.command)
+        }
+        "ls" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+        }
+        "find" => {
+            b.push_str("\"pattern\":")
+            std.json.push_str(mut b, call.pattern)
+        }
+        "grep" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            b.push_str(",\"pattern\":")
+            std.json.push_str(mut b, call.pattern)
+        }
+        _ => ()
+    }
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// `tools.bash` inside codemode: a value with the whole output and the exit code.
+pub fn script_bash(ctx: ToolContext, call: ToolCall) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let args = std.json.Value.parse(tool_args_json_str(call)) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let timeout_ms = match timeout_millis(args) {
+        .Ok(ms) => ms,
+        .Err(why) => return .Err(why.clone()),
+    }
+    let shell = ctx.shell.clone()
+    if !shell.is_empty() && !path_there(shell) { return .Err("Custom shell path not found: $shell") }
+    if shell.is_empty() { shell = if path_there("/bin/bash") { "/bin/bash" } else { "sh" } }
+    if !ctx.cwd.is_empty() && !path_there(ctx.cwd) {
+        return .Err("Working directory does not exist: ${ctx.cwd}\nCannot execute bash commands.")
+    }
+    let script = if ctx.prefix.is_empty() { call.command.clone() } else { "${ctx.prefix}\n${call.command}" }
+    let argv: Vec<str> = [shell.clone(), "-c", script]
+    let path_buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let flat = nul_list(argv.view_of())
+    let cwd = str_bytes_raw(ctx.cwd)
+    let env = nul_list(ctx.env.view_of())
+    let started = StdioProcSys.bc_now_ms()
+    let code = StdioProcSys.bc_exec(flat.view_of(), cwd.view_of(), env.view_of(), timeout_ms.to_i64(), mut path_buf.items.slice_mut(0u64, 4096u64))
+    let ms = (StdioProcSys.bc_now_ms() - started).to_u64()
+    if code == -3i64 { return .Err("Could not create a temporary file for the command output") }
+    if code == -2i64 { return .Err("Could not start the shell: $shell") }
+    let n: u64 = 0
+    while n < path_buf.len() && path_buf[n] != 0u8 { n += 1 }
+    let file = decode_utf8_bytes_lossy(path_buf[0u64..n])
+    // Up to 1 MiB; longer output keeps its two ends.
+    let cmd = std.sys.command("sh")
+    for a in ["-c", "n=$$(wc -c < \"$$1\"); if [ $$n -le 1048576 ]; then echo whole; cat \"$$1\"; else echo cut; head -c 524288 \"$$1\"; printf '\\n\\n[... output truncated ...]\\n\\n'; tail -c 524288 \"$$1\"; fi", "sh"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, file.clone())
+    let read = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("Could not read the command output") }
+    let truncated = read.stdout.starts_with("cut\n")
+    let skip: u64 = if truncated { 4 } else { 6 }
+    let output = if read.stdout.len() >= skip { read.stdout[skip..read.stdout.len()].clone() } else { "" }
+    if code == -1i64 {
+        let lead = if output.is_empty() { "" } else { "$output\n\n" }
+        return .Err("${lead}Command timed out after ${timeout_ms / 1000} seconds")
+    }
+    let full = if truncated { ",\"full_output_path\":${json_string(file)}" } else { "" }
+    .Ok("{\"output\":${json_string(output)},\"truncated\":$truncated$full,\"exit_code\":$code,\"wall_time_seconds\":${ms / 1000}.${(ms % 1000) / 100}}")
+}

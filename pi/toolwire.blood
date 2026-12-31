@@ -1,0 +1,34 @@
+namespace blood_pi
+
+// How a tool's pictures travel in each wire format.
+
+pub fn push_anthropic_result(mut b: std.bytes.Bytes, tr: ToolResult) {
+    if tr.images.is_empty() {
+        std.json.push_str(mut b, tr.output)
+        return
+    }
+    b.push_str("[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut b, tr.output)
+    b.push_str("}")
+    for img in tr.images {
+        b.push_str(",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+        std.json.push_str(mut b, image_media_type(img))
+        b.push_str(",\"data\":")
+        std.json.push_str(mut b, image_data(img))
+        b.push_str("}}")
+    }
+    b.push_str("]")
+}
+
+// Chat completions takes no pictures in tool messages: they follow as one user message, as in pi.
+pub fn push_openai_pictures(mut b: std.bytes.Bytes, mut pictures: Vec<str>) {
+    if pictures.is_empty() { return }
+    b.push_str(",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Attached image(s) from tool result:\"}")
+    for img in pictures {
+        b.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":")
+        std.json.push_str(mut b, image_data_url(img))
+        b.push_str("}}")
+    }
+    b.push_str("]}")
+    pictures = []
+}

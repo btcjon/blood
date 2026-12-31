@@ -1,0 +1,353 @@
+namespace contracts
+
+/// Wire-level capabilities advertised by a provider instance.
+/// Orchestration and clients read capabilities, never provider names.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProviderCapabilities {
+    pub streaming: bool = true
+    pub tool_approvals: bool = true
+    pub mid_thread_handoff: bool = true
+    pub git_worktree: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PermissionMode {
+    Ask
+    AutoEdit
+    FullAuto
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ThreadStatus {
+    Idle
+    Running
+    Stopping
+    Archived
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MessageRole {
+    User
+    Assistant
+    System
+}
+
+/// Outbox worker lane kind: keeps Stop/Cleanup responsive even if a provider call hangs.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EffectLane {
+    ProviderCall
+    Control
+    Checkpoint
+}
+
+/// Environment-owned default settings. Never falls back across environments.
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentSettings {
+    pub environment_id: str
+    pub default_provider_instance_id: str = "inst-claude-default"
+    pub default_permission_mode: PermissionMode = .Ask
+    pub delete_old_tool_calls: bool = true
+    pub max_retained_events: u64 = 1024
+    pub max_retained_steps_per_thread: u64 = 200
+}
+
+/// Project-scoped settings overrides owned by the server hosting the project.
+@derive(Eq, Show, std.Json)
+pub struct ProjectSettings {
+    pub project_path: str
+    pub provider_instance_id: Option<str> = .None
+    pub permission_mode: Option<PermissionMode> = .None
+}
+
+/// Durable conversation message kept even when old tool/reasoning steps are pruned.
+@derive(Eq, Show, std.Json)
+pub struct ThreadMessage {
+    pub seq: u64
+    pub thread_id: str
+    pub role: MessageRole
+    pub provider_instance_id: str
+    pub content: str
+}
+
+/// Projected tool call / reasoning step. May be pruned by step retention when
+/// `delete_old_tool_calls` is enabled and `inline_work_output` is false.
+@derive(Eq, Show, std.Json)
+pub struct ProjectedStep {
+    pub step_id: str
+    pub thread_id: str
+    pub seq: u64
+    pub kind: str
+    pub summary: str
+    pub inline_work_output: bool = false
+}
+
+/// Commands accepted by the environment's orchestrator over authenticated RPC.
+@derive(Eq, Show, std.Json)
+pub enum ThreadCommand {
+    CreateThread {
+        command_id: str
+        thread_id: str
+        workspace_path: str
+        provider_instance_id: str
+        permission_mode: PermissionMode
+    }
+    SendUserMessage {
+        command_id: str
+        thread_id: str
+        body: str
+    }
+    RecordAssistantMessage {
+        command_id: str
+        thread_id: str
+        provider_instance_id: str
+        body: str
+    }
+    RecordStep {
+        command_id: str
+        thread_id: str
+        step_id: str
+        kind: str
+        summary: str
+        inline_work_output: bool
+    }
+    StopThread {
+        command_id: str
+        thread_id: str
+    }
+    SwitchProvider {
+        command_id: str
+        thread_id: str
+        provider_instance_id: str
+    }
+    AttachWorkspace {
+        command_id: str
+        thread_id: str
+        workspace_path: str
+    }
+    SetPermissionMode {
+        command_id: str
+        thread_id: str
+        permission_mode: PermissionMode
+    }
+    ArchiveThread {
+        command_id: str
+        thread_id: str
+    }
+    UnarchiveThread {
+        command_id: str
+        thread_id: str
+    }
+    DeleteThread {
+        command_id: str
+        thread_id: str
+    }
+    RewindThread {
+        command_id: str
+        thread_id: str
+        target_seq: u64
+    }
+    UpdateEnvironmentSettings {
+        command_id: str
+        settings: EnvironmentSettings
+    }
+    UpdateProjectSettings {
+        command_id: str
+        settings: ProjectSettings
+    }
+}
+
+/// Durable events committed by EventSink in a single transaction with projections & outbox.
+@derive(Eq, Show, std.Json)
+pub enum DomainEvent {
+    ThreadCreated {
+        seq: u64
+        thread_id: str
+        workspace_path: str
+        provider_instance_id: str
+        permission_mode: PermissionMode
+    }
+    UserMessageRecorded {
+        seq: u64
+        thread_id: str
+        body: str
+    }
+    AssistantMessageRecorded {
+        seq: u64
+        thread_id: str
+        provider_instance_id: str
+        body: str
+    }
+    StepRecorded {
+        seq: u64
+        thread_id: str
+        step_id: str
+        kind: str
+    }
+    StopRequested {
+        seq: u64
+        thread_id: str
+    }
+    ProviderSwitched {
+        seq: u64
+        thread_id: str
+        provider_instance_id: str
+    }
+    WorkspaceAttached {
+        seq: u64
+        thread_id: str
+        workspace_path: str
+    }
+    PermissionModeChanged {
+        seq: u64
+        thread_id: str
+        permission_mode: PermissionMode
+    }
+    ThreadArchived {
+        seq: u64
+        thread_id: str
+    }
+    ThreadUnarchived {
+        seq: u64
+        thread_id: str
+    }
+    ThreadDeleted {
+        seq: u64
+        thread_id: str
+    }
+    ThreadRewound {
+        seq: u64
+        thread_id: str
+        target_seq: u64
+    }
+    EnvironmentSettingsUpdated {
+        seq: u64
+        environment_id: str
+    }
+    ProjectSettingsUpdated {
+        seq: u64
+        project_path: str
+    }
+}
+
+/// Post-commit side effect queued in the transactional outbox.
+@derive(Eq, Show, std.Json)
+pub struct OutboxEffect {
+    pub effect_id: u64
+    pub thread_id: str
+    pub lane: EffectLane
+    pub action: str
+    pub payload: str = ""
+    pub completed: bool = false
+    pub retired: bool = false
+}
+
+/// Persisted read model (source of truth once applied; event log is bounded).
+@derive(Eq, Show, std.Json)
+pub struct ThreadProjection {
+    pub thread_id: str
+    pub workspace_path: str
+    pub provider_instance_id: str
+    pub permission_mode: PermissionMode
+    pub status: ThreadStatus
+    pub message_count: u64 = 0
+    pub last_seq: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommandReceipt {
+    pub command_id: str
+    pub thread_id: str
+    pub committed_seq: u64
+}
+
+/// Full serializable snapshot for durable restart recovery.
+@derive(Eq, Show, std.Json)
+pub struct OrchestratorSnapshot {
+    pub next_seq: u64 = 1
+    pub next_effect_id: u64 = 1
+    pub env_settings: EnvironmentSettings
+    pub project_settings: Vec<ProjectSettings> = Vec.new()
+    pub events: Vec<DomainEvent> = Vec.new()
+    pub projections: Vec<ThreadProjection> = Vec.new()
+    pub messages: Vec<ThreadMessage> = Vec.new()
+    pub steps: Vec<ProjectedStep> = Vec.new()
+    pub receipts: Vec<CommandReceipt> = Vec.new()
+    pub outbox: Vec<OutboxEffect> = Vec.new()
+}
+
+pub fn ThreadCommand.command_id(c: ThreadCommand) -> str {
+    match c {
+        .CreateThread { command_id, .. } => command_id.clone()
+        .SendUserMessage { command_id, .. } => command_id.clone()
+        .RecordAssistantMessage { command_id, .. } => command_id.clone()
+        .RecordStep { command_id, .. } => command_id.clone()
+        .StopThread { command_id, .. } => command_id.clone()
+        .SwitchProvider { command_id, .. } => command_id.clone()
+        .AttachWorkspace { command_id, .. } => command_id.clone()
+        .SetPermissionMode { command_id, .. } => command_id.clone()
+        .ArchiveThread { command_id, .. } => command_id.clone()
+        .UnarchiveThread { command_id, .. } => command_id.clone()
+        .DeleteThread { command_id, .. } => command_id.clone()
+        .RewindThread { command_id, .. } => command_id.clone()
+        .UpdateEnvironmentSettings { command_id, .. } => command_id.clone()
+        .UpdateProjectSettings { command_id, .. } => command_id.clone()
+    }
+}
+
+pub fn ThreadCommand.thread_id(c: ThreadCommand) -> str {
+    match c {
+        .CreateThread { thread_id, .. } => thread_id.clone()
+        .SendUserMessage { thread_id, .. } => thread_id.clone()
+        .RecordAssistantMessage { thread_id, .. } => thread_id.clone()
+        .RecordStep { thread_id, .. } => thread_id.clone()
+        .StopThread { thread_id, .. } => thread_id.clone()
+        .SwitchProvider { thread_id, .. } => thread_id.clone()
+        .AttachWorkspace { thread_id, .. } => thread_id.clone()
+        .SetPermissionMode { thread_id, .. } => thread_id.clone()
+        .ArchiveThread { thread_id, .. } => thread_id.clone()
+        .UnarchiveThread { thread_id, .. } => thread_id.clone()
+        .DeleteThread { thread_id, .. } => thread_id.clone()
+        .RewindThread { thread_id, .. } => thread_id.clone()
+        .UpdateEnvironmentSettings { .. } => "env"
+        .UpdateProjectSettings { settings, .. } => settings.project_path.clone()
+    }
+}
+
+pub fn DomainEvent.seq(ev: DomainEvent) -> u64 {
+    match ev {
+        .ThreadCreated { seq, .. } => seq
+        .UserMessageRecorded { seq, .. } => seq
+        .AssistantMessageRecorded { seq, .. } => seq
+        .StepRecorded { seq, .. } => seq
+        .StopRequested { seq, .. } => seq
+        .ProviderSwitched { seq, .. } => seq
+        .WorkspaceAttached { seq, .. } => seq
+        .PermissionModeChanged { seq, .. } => seq
+        .ThreadArchived { seq, .. } => seq
+        .ThreadUnarchived { seq, .. } => seq
+        .ThreadDeleted { seq, .. } => seq
+        .ThreadRewound { seq, .. } => seq
+        .EnvironmentSettingsUpdated { seq, .. } => seq
+        .ProjectSettingsUpdated { seq, .. } => seq
+    }
+}
+
+pub fn encode_command(cmd: ThreadCommand) -> str {
+    std.json.encode<ThreadCommand>(cmd)
+}
+
+pub fn decode_command(raw: str) -> ThreadCommand fails { std.json.Bad } {
+    std.json.decode<ThreadCommand>(raw)?
+}
+
+pub fn encode_snapshot(snap: OrchestratorSnapshot) -> str {
+    std.json.encode<OrchestratorSnapshot>(snap)
+}
+
+pub fn decode_snapshot(raw: str) -> OrchestratorSnapshot fails { std.json.Bad } {
+    std.json.decode<OrchestratorSnapshot>(raw)?
+}
+
+pub fn encode_receipt(r: CommandReceipt) -> str {
+    std.json.encode<CommandReceipt>(r)
+}

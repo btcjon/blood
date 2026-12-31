@@ -1,0 +1,51 @@
+namespace blood_pi
+
+// Small scripts beside the program, for work that needs a long-lived process or a web server.
+
+pub fn helper_path(name: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("BLOOD_GROK_HELPERS") is .Some(dir) { return "$dir/$name" }
+    let own = own_program()
+    let found = shell_out("p=$$(command -v \"$$1\"); d=$$(dirname \"$$p\"); cd \"$$d\" 2>/dev/null && pwd -P", [own]).trim().clone()
+    let dir = if found.is_empty() { "." } else { found }
+    "$dir/helpers/$name"
+}
+
+// Run a helper with text on stdin. Returns (succeeded, stdout or the error).
+pub fn run_helper(argv: [str], input: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let file = "$dir/blood_grok_in_${std.sys.Process.pid()}_${input.len()}"
+    std.sys.write_text(file, input) catch { std.sys.IoError { .. } => return (false, "could not write the request") }
+    defer { let _ = std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => () } }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", "f=$$1; shift; exec \"$$@\" <\"$$f\"", "sh", file.clone()] { std.sys.arg(mut cmd, a.clone()) }
+    for a in argv { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (false, "could not start the helper") }
+    let ok = res.status is .Code(0)
+    (ok, if ok { res.stdout.trim().clone() } else { res.stderr.trim().clone() })
+}
+
+pub fn mcp_credentials(home: str) -> str needs { std.sys.Env } {
+    "${state_dir(home)}/mcp_credentials.json"
+}
+
+// Add the saved sign-in to a remote server that has no Authorization header of its own.
+pub fn signed_headers(home: str, url: str, headers: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<str> = []
+    let has = false
+    for h in headers {
+        out.push(h.clone())
+        if ascii_lower(h).starts_with("authorization:") { has = true }
+    }
+    if has || url.is_empty() || !file_exists(mcp_credentials(home)) { return out }
+    let (ok, token) = run_helper(["/usr/bin/python3", helper_path("mcp_oauth.py"), "token", mcp_credentials(home), url.clone()], "")
+    if ok && !token.is_empty() { out.push("Authorization: Bearer $token") }
+    out
+}
+
+// A call to a local server goes through its keeper, so the server keeps its state.
+pub fn kept_call(argv: [str], cwd: str, request: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let command: Vec<str> = ["/usr/bin/python3", helper_path("mcp_keeper.py"), "call", "${std.sys.Process.pid()}", cwd.clone(), "60", "--"]
+    for a in argv { command.push(a.clone()) }
+    let (ok, out) = run_helper(command.view_of(), request)
+    if ok { .Ok(out) } else { .Err(out) }
+}

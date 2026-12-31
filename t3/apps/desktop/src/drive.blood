@@ -1,0 +1,94 @@
+namespace t3_desktop
+
+// Real input, offscreen: clicks and key presses go through the toolkit's own event routing and
+// hit testing into the same draw and message code as the app. No window is opened.
+// Script lines: "click x y", "key code mods", "text words", or any --render script word.
+
+fn feed(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut st: DesktopState, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: std.time.wall_ns().to_u64() }
+    let _ = sh.route_event_with(ev, mut scene, mut st, { s, mut v => draw(s, mut v) }, { mut s, move msg, move cmds =>
+        s.routed.push(msg)
+        cmds
+    })
+    // Handled after routing, as the message handler needs services the router cannot pass.
+    let got = st.routed.clone()
+    st.routed = Vec.new()
+    for i in 0..got.len() { let _ = handle_msg(mut st, got[i].clone()) }
+    // Draw, so the next event hit-tests against what would be on screen now.
+    let _ = scene.step_host_with(st, mut sh, { s, mut v => draw(s, mut v) })
+}
+
+/// Pointer input goes in as the toolkit's own events, in window points.
+fn point(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut st: DesktopState, ev: ui.Input) needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    scene.input_with(mut st, ev, { s, mut v => draw(s, mut v) }, { mut s, move msg, move cmds =>
+        // Typed text is applied at once, as the run loop does, so the redraw shows the new value.
+        if msg is .PromptLine(line) {
+            let head = s.prompt_text[0..last_line_at(s.prompt_text.clone())].clone()
+            s.prompt_text = "$head$line"
+        }
+        s.routed.push(msg)
+        cmds
+    })
+    let got = st.routed.clone()
+    st.routed = Vec.new()
+    for i in 0..got.len() { let _ = handle_msg(mut st, got[i].clone()) }
+    let _ = scene.step_host_with(st, mut sh, { s, mut v => draw(s, mut v) })
+    // A frame as the run loop would draw it, so the field sees the new value before the next input.
+    let _ = sh.present_offscreen(mut scene, .Paint, true)
+}
+
+fn numbers(text: str) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    for word in text.split(" ") {
+        if word.len() > 0 { out.push(script_number(word.clone()).to_i32()) }
+    }
+    out
+}
+
+fn drive_input(move state: DesktopState, out: str, script: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let st = state
+    let sh = ui.Window.headless(.Dark)
+    defer sh.close()
+    let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(8192u64, 1280.0f32, 860.0f32)
+    feed(mut sh, mut scene, mut st, ui.engine.EV_RESIZE, 0u32, 1280i32, 860i32)
+    feed(mut sh, mut scene, mut st, ui.engine.EV_TICK, 0u32, 0i32, 0i32)
+    point(mut sh, mut scene, mut st, ui.Input.Resize { width: 1280.0f32, height: 860.0f32 })
+    point(mut sh, mut scene, mut st, ui.Input.Tick { now_ns: std.time.wall_ns().to_u64() })
+    for line in script.lines() {
+        if line.starts_with("click ") {
+            let at = numbers(line[6..line.len()].clone())
+            if at.len() == 2 {
+                // State can change without input (a reply arriving), so hit-test a freshly laid out scene.
+                scene = ui.Scene.open<Msg>(8192u64, 1280.0f32, 860.0f32)
+                point(mut sh, mut scene, mut st, ui.Input.Resize { width: 1280.0f32, height: 860.0f32 })
+                point(mut sh, mut scene, mut st, ui.Input.Move { x: at[0].to_f32(), y: at[1].to_f32() })
+                point(mut sh, mut scene, mut st, ui.Input.Down { x: at[0].to_f32(), y: at[1].to_f32() })
+                point(mut sh, mut scene, mut st, ui.Input.Up { x: at[0].to_f32(), y: at[1].to_f32() })
+            }
+        } else if line.starts_with("key ") {
+            let at = numbers(line[4..line.len()].clone())
+            if at.len() == 2 {
+                // A shortcut needs no focus, so it too gets a fresh layout.
+                if at[1] != 0i32 {
+                    scene = ui.Scene.open<Msg>(8192u64, 1280.0f32, 860.0f32)
+                    point(mut sh, mut scene, mut st, ui.Input.Resize { width: 1280.0f32, height: 860.0f32 })
+                }
+                feed(mut sh, mut scene, mut st, ui.engine.EV_KEY, at[1].to_u32(), at[0], 0i32)
+            }
+        } else if line.starts_with("text ") {
+            // The whole string as one committed input, as an input method delivers it.
+            point(mut sh, mut scene, mut st, ui.Input.Commit { text: line[5..line.len()].clone() })
+        } else if script_msg(line.clone()) is .Some(msg) {
+            let _ = handle_msg(mut st, move msg)
+        }
+        let ticks = 0u64
+        while (st.streaming || st.titling.len() > 0 || st.action_running || st.writing_commit) && st.ask_id.len() == 0 && ticks < 4800 {
+            std.time.sleep(std.time.millis(25))
+            let _ = handle_msg(mut st, Msg.StreamTick)
+            ticks = ticks + 1
+        }
+        feed(mut sh, mut scene, mut st, ui.engine.EV_TICK, 0u32, 0i32, 0i32)
+    }
+    // The picture comes from the usual screenshot path, drawing the state the input produced.
+    render_headless(move st, out.clone(), "")
+}

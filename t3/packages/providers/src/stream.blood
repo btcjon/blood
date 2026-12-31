@@ -1,0 +1,421 @@
+namespace providers
+
+@derive(Eq, Show)
+pub struct StreamResult {
+    pub chunks_received: u64 = 0
+    pub cancelled: bool = false
+    pub exit_code: i64 = 0
+    pub stderr_output: str = ""
+}
+
+@derive(Eq, Show)
+pub enum PollEvent {
+    Chunk(str)
+    Pending
+    Done(i64)
+    Failed
+}
+
+fn is_no_data_kind(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .TimedOut | .WouldBlock => true
+        _ => false
+    }
+}
+
+fn exit_to_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code(c) => c.to_i64()
+        .Signal(_) => -1
+        .Unknown => -1
+    }
+}
+
+fn decode_bytes_lossy(src: [u8]) -> str {
+    let copy = std.bytes.Bytes.with_capacity(src.len())
+    copy.push_bytes(src)
+    copy.into_str_lossy()
+}
+
+fn drain_utf8_bytes(mut pending: std.bytes.Bytes, flush: bool) -> str {
+    let total = pending.len()
+    if total == 0 {
+        return ""
+    }
+    if flush {
+        let text = try {
+            pending.to_str()?
+        } catch {
+            std.Malformed { .. } => decode_bytes_lossy(pending.view_of())
+        }
+        pending.clear()
+        return text
+    }
+    let safe = std.bytes.utf8_rewind_incomplete(pending.view_of(), total)
+    if safe == 0 {
+        return ""
+    }
+    let text = try {
+        pending.to_str_range(0, safe)?
+    } catch {
+        std.Malformed { .. } => decode_bytes_lossy(pending.view_range(0, safe))
+    }
+    pending.consume(safe)
+    text
+}
+
+/// Handle to a running provider subprocess that can be polled incrementally
+/// from a UI event loop (e.g. `ui.Cmds.after`) and aborted immediately on Stop.
+pub struct ActiveStream {
+    pub child: std.sys.IoChild
+    pub chunks_received: u64 = 0
+    pub stdout_pending: std.bytes.Bytes
+    pub stderr_pending: std.bytes.Bytes
+}
+
+pub fn start_stream_in(
+    program: str,
+    args: [str],
+    cwd: str,
+) -> ActiveStream needs { std.sys.Process } fails { ProviderError } {
+    let cmd = std.sys.command(program)
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: false
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .ExecutionFailed
+    }
+    ActiveStream {
+        child
+        chunks_received: 0
+        stdout_pending: std.bytes.Bytes.new()
+        stderr_pending: std.bytes.Bytes.new()
+    }
+}
+
+pub fn start_stream(
+    program: str,
+    args: [str],
+) -> ActiveStream needs { std.sys.Process } fails { ProviderError } {
+    start_stream_in(program, args, "")?
+}
+
+pub fn ActiveStream.poll_once(
+    mut st: ActiveStream,
+    timeout_ns: u64,
+) -> PollEvent {
+    let err_buf = std.bytes.Bytes.new()
+    let en = try {
+        std.sys.IoChild.read_stderr_within(mut st.child, mut err_buf, 1_000_000)?
+    } catch {
+        std.sys.IoError { .. } => 0
+    }
+    if en > 0 {
+        st.stderr_pending.push_bytes(err_buf.view_of())
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let read_failed = false
+    let n: u64 = try {
+        std.sys.IoChild.read_stdout_within(mut st.child, mut buf, timeout_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_no_data_kind(kind) {
+                0
+            } else {
+                read_failed = true
+                0
+            }
+        }
+    }
+    if read_failed {
+        return .Failed
+    }
+
+    if n > 0 {
+        st.stdout_pending.push_bytes(buf.view_of())
+        let text = drain_utf8_bytes(mut st.stdout_pending, false)
+        if text.len() > 0 {
+            st.chunks_received = st.chunks_received + 1
+            return .Chunk(text)
+        }
+        return .Pending
+    }
+
+    let wait_failed = false
+    let done: std.Option<std.sys.Exit> = try {
+        std.sys.IoChild.try_wait(mut st.child)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if is_no_data_kind(kind) {
+                .None
+            } else {
+                wait_failed = true
+                .None
+            }
+        }
+    }
+    if wait_failed {
+        return .Failed
+    }
+    if done is .Some(exit) {
+        let tail = drain_utf8_bytes(mut st.stdout_pending, true)
+        if tail.len() > 0 {
+            st.chunks_received = st.chunks_received + 1
+            return .Chunk(tail)
+        }
+        return .Done(exit_to_code(exit))
+    }
+    .Pending
+}
+
+pub fn ActiveStream.take_stderr(mut st: ActiveStream, flush: bool) -> str {
+    drain_utf8_bytes(mut st.stderr_pending, flush)
+}
+
+pub fn ActiveStream.stop(move st: ActiveStream) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move st.child)
+}
+
+pub fn ActiveStream.finish(move st: ActiveStream) -> i64 needs { std.sys.Process } {
+    let exit = try {
+        std.sys.IoChild.close_exit(move st.child)?
+    } catch {
+        std.sys.IoError { .. } => return -1
+    }
+    exit_to_code(exit)
+}
+
+/// Spawns a provider process inside `cwd` (when non-empty) with separately captured
+/// stdout and stderr pipes, streaming UTF-8-safe stdout chunks incrementally via
+/// `read_stdout_within` before the process exits.
+///
+/// Ordinary read timeouts (`TimedOut` / `WouldBlock`) are treated as no-data intervals
+/// rather than fatal errors so providers that think before emitting their first byte
+/// stream cleanly. Stderr is drained alongside stdout to prevent pipe deadlock and
+/// returned separately in `StreamResult.stderr_output`.
+///
+/// When `should_cancel()` returns true (between polls or right after a partial chunk),
+/// calls `std.sys.IoChild.abort(move child)` immediately to terminate the child.
+pub fn stream_command_in(
+    program: str,
+    args: [str],
+    cwd: str,
+    poll_timeout_ns: u64,
+    on_chunk: str -> (),
+    should_cancel: () -> bool,
+) -> StreamResult needs { std.sys.Process } fails { ProviderError } {
+    let cmd = std.sys.command(program)
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: false
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .ExecutionFailed
+    }
+
+    let chunks: u64 = 0
+    let out_tmp = std.bytes.Bytes.new()
+    let err_tmp = std.bytes.Bytes.new()
+    let out_pending = std.bytes.Bytes.new()
+    let err_pending = std.bytes.Bytes.new()
+    let stderr_acc = ""
+
+    loop {
+        if should_cancel() {
+            std.sys.IoChild.abort(move child)
+            let tail_err = drain_utf8_bytes(mut err_pending, true)
+            if tail_err.len() > 0 {
+                stderr_acc = "$stderr_acc$tail_err"
+            }
+            return StreamResult {
+                chunks_received: chunks
+                cancelled: true
+                exit_code: -1
+                stderr_output: stderr_acc
+            }
+        }
+
+        // Drain any available stderr without blocking stdout so pipes never deadlock.
+        err_tmp.clear()
+        let en: u64 = try {
+            std.sys.IoChild.read_stderr_within(mut child, mut err_tmp, 1_000_000)?
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if en > 0 {
+            err_pending.push_bytes(err_tmp.view_of())
+            let err_text = drain_utf8_bytes(mut err_pending, false)
+            if err_text.len() > 0 {
+                stderr_acc = "$stderr_acc$err_text"
+            }
+        }
+
+        out_tmp.clear()
+        let read_failed = false
+        let n: u64 = try {
+            std.sys.IoChild.read_stdout_within(mut child, mut out_tmp, poll_timeout_ns)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if is_no_data_kind(kind) {
+                    0
+                } else {
+                    read_failed = true
+                    0
+                }
+            }
+        }
+        if read_failed {
+            std.sys.IoChild.abort(move child)
+            if should_cancel() {
+                return StreamResult {
+                    chunks_received: chunks
+                    cancelled: true
+                    exit_code: -1
+                    stderr_output: stderr_acc
+                }
+            }
+            fail .ExecutionFailed
+        }
+
+        if n > 0 {
+            out_pending.push_bytes(out_tmp.view_of())
+            let text = drain_utf8_bytes(mut out_pending, false)
+            if text.len() > 0 {
+                chunks = chunks + 1
+                on_chunk(text)
+            }
+            if should_cancel() {
+                std.sys.IoChild.abort(move child)
+                let tail_err = drain_utf8_bytes(mut err_pending, true)
+                if tail_err.len() > 0 {
+                    stderr_acc = "$stderr_acc$tail_err"
+                }
+                return StreamResult {
+                    chunks_received: chunks
+                    cancelled: true
+                    exit_code: -1
+                    stderr_output: stderr_acc
+                }
+            }
+        } else {
+            let wait_failed = false
+            let done: std.Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut child)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if is_no_data_kind(kind) {
+                        .None
+                    } else {
+                        wait_failed = true
+                        .None
+                    }
+                }
+            }
+            if wait_failed {
+                std.sys.IoChild.abort(move child)
+                if should_cancel() {
+                    return StreamResult {
+                        chunks_received: chunks
+                        cancelled: true
+                        exit_code: -1
+                        stderr_output: stderr_acc
+                    }
+                }
+                fail .ExecutionFailed
+            }
+            if done is .Some(exit) {
+                // Final drain of remaining buffered stdout and stderr bytes before closing.
+                loop {
+                    out_tmp.clear()
+                    let rn: u64 = try {
+                        std.sys.IoChild.read_stdout_within(mut child, mut out_tmp, 5_000_000)?
+                    } catch {
+                        std.sys.IoError { .. } => 0
+                    }
+                    if rn == 0 {
+                        break
+                    }
+                    out_pending.push_bytes(out_tmp.view_of())
+                    let text = drain_utf8_bytes(mut out_pending, false)
+                    if text.len() > 0 {
+                        chunks = chunks + 1
+                        on_chunk(text)
+                    }
+                }
+                let tail_out = drain_utf8_bytes(mut out_pending, true)
+                if tail_out.len() > 0 {
+                    chunks = chunks + 1
+                    on_chunk(tail_out)
+                }
+
+                loop {
+                    err_tmp.clear()
+                    let re: u64 = try {
+                        std.sys.IoChild.read_stderr_within(mut child, mut err_tmp, 5_000_000)?
+                    } catch {
+                        std.sys.IoError { .. } => 0
+                    }
+                    if re == 0 {
+                        break
+                    }
+                    err_pending.push_bytes(err_tmp.view_of())
+                    let err_text = drain_utf8_bytes(mut err_pending, false)
+                    if err_text.len() > 0 {
+                        stderr_acc = "$stderr_acc$err_text"
+                    }
+                }
+                let tail_err = drain_utf8_bytes(mut err_pending, true)
+                if tail_err.len() > 0 {
+                    stderr_acc = "$stderr_acc$tail_err"
+                }
+
+                let _ = try {
+                    std.sys.IoChild.close_exit(move child)?
+                    exit
+                } catch {
+                    std.sys.IoError { .. } => exit
+                }
+                return StreamResult {
+                    chunks_received: chunks
+                    cancelled: false
+                    exit_code: exit_to_code(exit)
+                    stderr_output: stderr_acc
+                }
+            }
+        }
+    }
+}
+
+pub fn stream_command(
+    program: str,
+    args: [str],
+    poll_timeout_ns: u64,
+    on_chunk: str -> (),
+    should_cancel: () -> bool,
+) -> StreamResult needs { std.sys.Process } fails { ProviderError } {
+    stream_command_in(program, args, "", poll_timeout_ns, on_chunk, should_cancel)?
+}

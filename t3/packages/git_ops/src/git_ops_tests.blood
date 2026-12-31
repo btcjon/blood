@@ -1,0 +1,75 @@
+namespace git_ops
+
+test "ensure_worktree_exclusive rejects shared active worktree" {
+    let projs = [
+        contracts.ThreadProjection {
+            thread_id: "t1"
+            workspace_path: "/repo/wt-a"
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+            status: .Idle
+        },
+        contracts.ThreadProjection {
+            thread_id: "t2"
+            workspace_path: "/repo/wt-a"
+            provider_instance_id: "inst-codex-default"
+            permission_mode: .Ask
+            status: .Running
+        },
+    ]
+    let ok = try {
+        ensure_worktree_exclusive("t1", "/repo/wt-a", projs)?
+        true
+    } catch {
+        GitError.WorktreeSharedByAnotherThread => false
+        _ => true
+    }
+    assert !ok
+}
+
+test "ensure_worktree_exclusive ignores archived sibling thread" {
+    let projs = [
+        contracts.ThreadProjection {
+            thread_id: "t1"
+            workspace_path: "/repo/wt-a"
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+            status: .Idle
+        },
+        contracts.ThreadProjection {
+            thread_id: "t2"
+            workspace_path: "/repo/wt-a"
+            provider_instance_id: "inst-codex-default"
+            permission_mode: .Ask
+            status: .Archived
+        },
+    ]
+    ensure_worktree_exclusive("t1", "/repo/wt-a", projs)?
+    assert thread_branch_name("t1") == "blood-t3/t1"
+}
+
+test "worktree removal keeps uncommitted work and workspaces resolve to absolute paths" {
+    provide { std.sys.Host } {
+        // A fresh directory per run, so the test never has to delete anything first.
+        let made = run_argv("mktemp", ["-d", "/tmp/blood-t3-git-safety.XXXXXX"])?
+        let base = made.trim()
+        let repo = std.path.join(base.clone(), "repo")
+        let wt = std.path.join(base.clone(), "wt")
+        let _ = run_argv("git", ["init", "-q", "-b", "main", repo.clone()])?
+        let _ = run_argv("git", ["-C", repo.clone(), "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"])?
+        let _ = worktree_add(repo.clone(), wt.clone(), "thr-9")?
+        let precious = std.path.join(wt.clone(), "precious.txt")
+        std.sys.Fs.write_atomic(precious.clone(), std.bytes.of_str("keep\n").view_of())?
+        let removed = try {
+            worktree_remove(repo, wt.clone())?
+            true
+        } catch {
+            GitError.CommandFailed | GitError.WorkspaceMissing | GitError.WorktreeSharedByAnotherThread | GitError.CliUnavailable => false
+        }
+        assert !removed
+        assert std.sys.Fs.exists(precious)?
+        let .Some(full) = resolve_workspace(wt) else { assert false; return }
+        assert full.starts_with("/") && full.ends_with("/wt")
+        assert resolve_workspace("/nonexistent/blood-t3") is .None
+    }
+}

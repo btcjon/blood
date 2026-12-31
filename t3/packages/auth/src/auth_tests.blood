@@ -1,0 +1,43 @@
+namespace auth
+
+test "authorize enforces per-method scopes and environment binding" {
+    let policy = AuthPolicy.new(true)
+    policy.register(move AuthToken {
+        token_id: "tok-reader"
+        secret: "read-only-secret"
+        environment_id: "local"
+        scopes: [.ReadState]
+    })
+    policy.register(move AuthToken {
+        token_id: "tok-admin"
+        secret: "admin-secret"
+        environment_id: "local"
+        scopes: [.Admin]
+    })
+
+    policy.authorize("local", "read-only-secret", .ReadState)?
+    policy.authorize("local", "admin-secret", .ManageSettings)?
+
+    let forbidden = try {
+        policy.authorize("local", "read-only-secret", .SubmitCommand)?
+        false
+    } catch {
+        AuthError.Forbidden => true
+        _ => false
+    }
+    assert forbidden
+
+    let wrong_env = try {
+        policy.authorize("remote", "admin-secret", .ReadState)?
+        false
+    } catch {
+        AuthError.Unauthenticated => true
+        _ => false
+    }
+    assert wrong_env
+
+    assert required_scope_for_command(contracts.ThreadCommand.UpdateEnvironmentSettings {
+        command_id: "s1"
+        settings: contracts.EnvironmentSettings { environment_id: "local" }
+    }) == .ManageSettings
+}

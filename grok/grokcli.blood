@@ -1,0 +1,619 @@
+namespace blood_pi
+
+// Grok Build's subcommands. blood-grok writes only under its own folder
+// (and a project's .grok/config.toml when `--scope project` is asked for).
+
+fn say(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+fn oops(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $text")
+    1
+}
+
+fn positional(args: [str], from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..args.len() {
+        if !args[i].starts_with("-") { out.push(args[i].clone()) }
+    }
+    out
+}
+
+fn has_flag(args: [str], name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+fn own_config(home: str) -> str needs { std.sys.Env } {
+    "${state_dir(home)}/config.toml"
+}
+
+// Names switched off with `mcp disable` or `plugin disable`.
+pub fn switched_off(home: str, table: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    toml_string_list(parse_toml(read_or_empty(own_config(home))).view_of(), table, "disabled")
+}
+
+fn name_ok(name: str) -> bool {
+    !name.is_empty() && !name.contains("/") && !name.contains("..") && !name.contains("\"") && !name.contains("]") && !name.starts_with("-")
+}
+
+// Drop one table (and its subtables) from a TOML file's text.
+fn without_table(body: str, table: str) -> str {
+    let out = ""
+    let skipping = false
+    for line in body.lines() {
+        let t = line.trim()
+        if t.starts_with("[") {
+            let head = t.replace("\"", "").replace("[", "").replace("]", "").trim().clone()
+            skipping = head == table || head.starts_with("$table.")
+        }
+        if !skipping { out.push("$line\n") }
+    }
+    out
+}
+
+fn write_config(path: str, body: str) -> bool needs { std.sys.Fs } {
+    let dir = parent_dir(path)
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    std.sys.write_text(path, body) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+fn set_switch(home: str, table: str, name: str, off: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = own_config(home)
+    let names: Vec<str> = []
+    for n in switched_off(home, table) {
+        if n != name { names.push(n.clone()) }
+    }
+    if off { names.push(name.clone()) }
+    let quoted: Vec<str> = []
+    for n in names { quoted.push(json_string(n)) }
+    let body = without_table(read_or_empty(path), table)
+    body.push("[$table]\ndisabled = [${std.text.join(quoted, ", ")}]\n")
+    write_config(path, body)
+}
+
+fn flag_values(args: [str], short: str, long: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] == "--" { break }
+        if (args[i] == short || args[i] == long) && i + 1 < args.len() { out.push(args[i + 1].clone()) }
+    }
+    out
+}
+
+fn mcp_add(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let transport = ""
+    let scope = "user"
+    let words: Vec<str> = []
+    let i: u64 = 2
+    let after = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if after || !a.starts_with("-") {
+            words.push(a)
+            i += 1
+        } else if a == "--" {
+            after = true
+            i += 1
+        } else if (a == "-t" || a == "--transport") && i + 1 < args.len() {
+            transport = args[i + 1].clone()
+            i += 2
+        } else if (a == "-s" || a == "--scope") && i + 1 < args.len() {
+            scope = args[i + 1].clone()
+            i += 2
+        } else if a == "-e" || a == "--env" || a == "-H" || a == "--header" {
+            i += 2
+        } else {
+            return oops("unknown option $a")
+        }
+    }
+    if words.len() < 2 { return oops("usage: blood-grok mcp add <name> <command-or-url> [-- args...]") }
+    let name = words[0].clone()
+    if !name_ok(name) { return oops("not a usable server name: $name") }
+    if scope != "user" && scope != "project" { return oops("--scope is user or project") }
+    let target = words[1].clone()
+    let remote = transport == "http" || transport == "sse" || (transport.is_empty() && (target.starts_with("http://") || target.starts_with("https://")))
+    let block = "[mcp_servers.${json_string(name)}]\n"
+    if remote {
+        block.push("url = ${json_string(target)}\n")
+    } else {
+        block.push("command = ${json_string(target)}\n")
+        let rest: Vec<str> = []
+        for k in 2..words.len() { rest.push(json_string(words[k])) }
+        if !rest.is_empty() { block.push("args = [${std.text.join(rest, ", ")}]\n") }
+    }
+    for (short, long, table, mark) in [("-e", "--env", "env", "="), ("-H", "--header", "headers", ":")] {
+        let pairs = flag_values(args, short, long)
+        if pairs.is_empty() { continue }
+        block.push("[mcp_servers.${json_string(name)}.$table]\n")
+        for pair in pairs {
+            let bits = pair.split(mark)
+            if bits.len() < 2 { return oops("expected KEY${mark}value, got '$pair'") }
+            let key = bits[0].trim().clone()
+            let value = pair[(bits[0].len() + 1)..pair.len()].trim().clone()
+            block.push("${json_string(key)} = ${json_string(value)}\n")
+        }
+    }
+    let path = if scope == "project" { std.path.join(cwd, ".grok/config.toml") } else { own_config(home) }
+    let body = without_table(read_or_empty(path), "mcp_servers.$name")
+    body.push(block)
+    if !write_config(path, body) { return oops("could not write $path") }
+    say("added $name to $path")
+    0
+}
+
+fn server_line(server: NamedServer, disabled: bool) -> str {
+    let off = disabled
+    let target = ""
+    if try_json(server.json) is .Some(v) {
+        target = json_str_field(v, "command")
+        if target.is_empty() {
+            // Query strings and user names in a URL can carry keys, so leave them out.
+            let url = json_str_field(v, "url").split("?")[0].clone()
+            target = if url.contains("@") { "(url hidden)" } else { url }
+        }
+        if json_bool_field(v, "enabled") == .Some(false) || json_bool_field(v, "disabled") == .Some(true) { off = true }
+    }
+    "${server.name}${if off { " (disabled)" } else { "" }}  $target  [${server.source}]"
+}
+
+fn all_servers(home: str, cwd: str) -> Vec<NamedServer> needs { std.sys.Fs, std.sys.Env } {
+    grok_mcp_servers(home, cwd, folder_trusted(home, cwd), plugin_dirs(home, []).view_of())
+}
+
+// Connect to one server, or all, and list what they offer.
+fn mcp_check(home: str, cwd: str, only: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    let agent_dir = std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? std.path.join(home, ".pi/agent")
+    let found = false
+    let bad: u64 = 0
+    for server in load_mcp_config(agent_dir, cwd, folder_trusted(home, cwd), home, plugin_dirs(home, [])) {
+        if !only.is_empty() && server.name != only { continue }
+        if only.is_empty() && switched_off(home, "mcp").contains(server.name) { continue }
+        found = true
+        match mcp_list_server(server, cwd) {
+            .Ok(tools) => {
+                say("${server.name}: ok, ${tools.len()} tool(s)")
+                if !only.is_empty() {
+                    for t in tools { say("  ${t.tool}  ${truncate_text(t.description.replace("\n", " "), 80)}") }
+                }
+            }
+            .Err(why) => {
+                bad += 1
+                say("${server.name}: failed: ${truncate_text(why.replace("\n", " "), 200)}")
+            }
+        }
+    }
+    if !found { return oops("no enabled MCP server ${if only.is_empty() { "is configured" } else { "named $only" }}") }
+    if bad > 0 { 1 } else { 0 }
+}
+
+fn mcp_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    let verb = if args.len() > 1 { args[1].clone() } else { "list" }
+    let names = positional(args, 2)
+    let name = if names.is_empty() { "" } else { names[0].clone() }
+    match verb {
+        "list" => {
+            let off = switched_off(home, "mcp")
+            let servers = all_servers(home, cwd)
+            if servers.is_empty() { say("No MCP servers configured.") }
+            for server in servers { say(server_line(server, off.contains(server.name))) }
+            0
+        }
+        "add" => mcp_add(home, cwd, args),
+        "remove" => {
+            if !name_ok(name) { return oops("usage: blood-grok mcp remove <name>") }
+            for path in [own_config(home), std.path.join(cwd, ".grok/config.toml")] {
+                let body = read_or_empty(path)
+                let less = without_table(body, "mcp_servers.$name")
+                if less.trim() != body.trim() {
+                    if !write_config(path, less) { return oops("could not write $path") }
+                    say("removed $name from $path")
+                    return 0
+                }
+            }
+            oops("$name is not in blood-grok's or this project's config; use 'blood-grok mcp disable $name' to switch it off")
+        }
+        "enable" | "disable" => {
+            if !name_ok(name) { return oops("usage: blood-grok mcp $verb <name>") }
+            let known = false
+            for server in all_servers(home, cwd) {
+                if server.name == name { known = true }
+            }
+            if !known { return oops("no MCP server named $name") }
+            if !set_switch(home, "mcp", name, verb == "disable") { return oops("could not save") }
+            say("${verb}d $name")
+            0
+        }
+        "login" | "logout" => {
+            if !name_ok(name) { return oops("usage: blood-grok mcp $verb <name>") }
+            for server in all_servers(home, cwd) {
+                if server.name != name { continue }
+                let url = if try_json(server.json) is .Some(v) { expand_env_refs(json_str_field(v, "url")) } else { "" }
+                if url.is_empty() { return oops("$name is not a remote server") }
+                // The helper talks to the user directly, so it runs on this terminal.
+                let cmd = std.sys.command("/usr/bin/python3")
+                for a in [helper_path("mcp_oauth.py"), verb.clone(), mcp_credentials(home), url] { std.sys.arg(mut cmd, a.clone()) }
+                let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => return oops(kind.message()) }
+                say("${res.stderr}${res.stdout}".trim())
+                // Forget the remembered failure so the next run connects.
+                let _ = run_tool_quiet("/bin/rm", ["-rf", "--", "${state_dir(home)}/mcp-cache"])
+                return if res.status is .Code(0) { 0 } else { 1 }
+            }
+            oops("no MCP server named $name")
+        }
+        "list-tools" => mcp_check(home, cwd, name),
+        "doctor" => mcp_check(home, cwd, name),
+        _ => oops("usage: blood-grok mcp list|add|remove|enable|disable|list-tools|doctor|login|logout"),
+    }
+}
+
+pub fn own_plugins_dir(home: str) -> str needs { std.sys.Env } {
+    "${state_dir(home)}/plugins"
+}
+
+fn run_tool_quiet(program: str, argv: [str]) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for a in argv { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return (false, "could not run $program") }
+    let ok = res.status is .Code(0)
+    (ok, if ok { res.stdout.trim().clone() } else { res.stderr.trim().clone() })
+}
+
+fn plugin_parts(dir: str) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for (mark, label) in [("skills", "skills"), ("commands", "commands"), ("agents", "agents"), ("hooks", "hooks"), (".mcp.json", "MCP servers")] {
+        if file_exists(std.path.join(dir, mark)) { parts.push(label.clone()) }
+    }
+    if parts.is_empty() { "nothing blood-grok can use" } else { std.text.join(parts, ", ") }
+}
+
+fn plugin_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let verb = if args.len() > 1 { args[1].clone() } else { "list" }
+    let names = positional(args, 2)
+    let name = if names.is_empty() { "" } else { names[0].clone() }
+    let dirs = plugin_dirs(home, [])
+    let found = ""
+    for d in dirs {
+        if basename_no_ext(d) == name || d.ends_with("/$name") { found = d.clone() }
+    }
+    match verb {
+        "list" => {
+            if dirs.is_empty() { say("No plugins installed.") }
+            for d in dirs { say("$d  (${plugin_parts(d)})") }
+            for n in switched_off(home, "plugins") { say("$n (disabled)") }
+            0
+        }
+        "details" => {
+            if found.is_empty() { return oops("no plugin named $name") }
+            say("$found\n  has: ${plugin_parts(found)}")
+            let manifest = read_or_empty(std.path.join(found, "plugin.json"))
+            if !manifest.is_empty() { say(manifest) }
+            0
+        }
+        "validate" => {
+            let dir = resolve_path(cwd, if name.is_empty() { "." } else { name })
+            if !file_exists(dir) { return oops("no folder at $dir") }
+            for mark in ["plugin.json", ".claude-plugin/plugin.json"] {
+                let raw = read_or_empty(std.path.join(dir, mark))
+                if !raw.is_empty() && try_json(raw) is .None { return oops("$mark is not valid JSON") }
+            }
+            if plugin_parts(dir) == "nothing blood-grok can use" { return oops("no skills, commands, agents, hooks or MCP servers in $dir") }
+            say("ok: ${plugin_parts(dir)}")
+            0
+        }
+        "install" => {
+            if name.is_empty() { return oops("usage: blood-grok plugin install <folder or git URL>") }
+            let source = resolve_path(cwd, name)
+            let local = file_exists(source)
+            let label = if local { source.clone() } else { name.replace(".git", "") }
+            let bits = label.split("/")
+            let short = bits[bits.len() - 1].clone()
+            if !name_ok(short) { return oops("cannot name a plugin from $name") }
+            let dest = "${own_plugins_dir(home)}/$short"
+            if file_exists(dest) { return oops("$short is already installed") }
+            let _ = std.sys.Fs.make_dir_all(own_plugins_dir(home)) catch { std.sys.IoError { .. } => () }
+            let (ok, why) = if local {
+                run_tool_quiet("/bin/cp", ["-R", source.clone(), dest.clone()])
+            } else {
+                run_tool_quiet("git", ["clone", "--depth", "1", "--", name.clone(), dest.clone()])
+            }
+            if !ok { return oops(why) }
+            say("installed $short (${plugin_parts(dest)})")
+            0
+        }
+        "uninstall" => {
+            if !name_ok(name) { return oops("usage: blood-grok plugin uninstall <name>") }
+            let dest = "${own_plugins_dir(home)}/$name"
+            if !file_exists(dest) { return oops("$name was not installed by blood-grok; 'plugin disable $name' switches it off") }
+            let (ok, why) = run_tool_quiet("/bin/rm", ["-rf", "--", dest.clone()])
+            if !ok { return oops(why) }
+            say("uninstalled $name")
+            0
+        }
+        "enable" | "disable" => {
+            if !name_ok(name) { return oops("usage: blood-grok plugin $verb <name>") }
+            if !set_switch(home, "plugins", name, verb == "disable") { return oops("could not save") }
+            say("${verb}d $name")
+            0
+        }
+        _ => oops("usage: blood-grok plugin list|install|uninstall|enable|disable|details|validate"),
+    }
+}
+
+fn session_row(s: SessionInfo) -> str {
+    let title = if s.name.is_empty() { s.preview.clone() } else { s.name.clone() }
+    "${s.id}  ${s.message_count} msgs  $title"
+}
+
+fn sessions_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let verb = if args.len() > 1 { args[1].clone() } else { "list" }
+    let words = positional(args, 2)
+    match verb {
+        "list" => {
+            let all = list_sessions(home, cwd)
+            if all.is_empty() { say("No sessions for this folder.") }
+            for s in all { say(session_row(s)) }
+            0
+        }
+        "search" => {
+            let query = ascii_lower(std.text.join(words, " "))
+            if query.is_empty() { return oops("usage: blood-grok sessions search <words>") }
+            let hits: u64 = 0
+            for s in list_sessions(home, cwd) {
+                if ascii_lower(read_or_empty(s.path)).contains(query) {
+                    hits += 1
+                    say(session_row(s))
+                }
+            }
+            if hits == 0 { say("No sessions match.") }
+            0
+        }
+        "delete" => {
+            if words.is_empty() { return oops("usage: blood-grok sessions delete <id>") }
+            for s in list_sessions(home, cwd) {
+                if s.id != words[0] { continue }
+                let _ = std.sys.Fs.remove(s.path) catch { std.sys.IoError { kind, .. } => return oops(kind.message()) }
+                say("deleted ${s.id}")
+                return 0
+            }
+            oops("no session with id ${words[0]} in this folder")
+        }
+        _ => oops("usage: blood-grok sessions list|search|delete"),
+    }
+}
+
+fn export_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let words = positional(args, 1)
+    if words.is_empty() { return oops("usage: blood-grok export <session-id> [file] [--clipboard]") }
+    let .Some(path) = resolve_session_target(home, cwd, "", words[0]) else { return oops("no session ${words[0]}") }
+    let s = AppState.new(cwd, "xai", "grok-4.7")
+    if !load_session(path, mut s) { return oops("could not read $path") }
+    let text = export_session_markdown(s)
+    if has_flag(args, "-c") || has_flag(args, "--clipboard") {
+        say(copy_to_clipboard(text))
+        return 0
+    }
+    if words.len() > 1 {
+        let out = resolve_path(cwd, words[1])
+        if file_exists(out) { return oops("$out already exists") }
+        std.sys.write_text(out, text) catch { std.sys.IoError { kind, .. } => return oops(kind.message()) }
+        say("wrote $out")
+        return 0
+    }
+    say(text)
+    0
+}
+
+fn memory_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let verb = if args.len() > 1 { args[1].clone() } else { "show" }
+    match verb {
+        "show" | "list" => {
+            let text = memory_text(home, cwd)
+            say(if text.is_empty() { "No saved notes." } else { text })
+            0
+        }
+        "clear" => {
+            let all = has_flag(args, "--all")
+            let global = has_flag(args, "--global")
+            if !has_flag(args, "-y") && !has_flag(args, "--yes") { return oops("this deletes saved notes; add -y to confirm") }
+            clear_memory(home, cwd, all || global, all || !global)
+            say("cleared")
+            0
+        }
+        _ => oops("usage: blood-grok memory show|clear [--workspace|--global|--all] -y"),
+    }
+}
+
+fn worktree_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let verb = if args.len() > 1 { args[1].clone() } else { "list" }
+    let words = positional(args, 2)
+    let name = if words.is_empty() { "" } else { words[0].clone() }
+    match verb {
+        "list" => {
+            let all = list_worktrees(home)
+            if all.is_empty() { say("No worktrees.") }
+            for w in all { say(w) }
+            0
+        }
+        "create" => match create_worktree(home, cwd, name, "") {
+            .Ok(path) => {
+                say(path)
+                0
+            }
+            .Err(why) => oops(why),
+        },
+        "show" => {
+            for w in list_worktrees(home) {
+                if w == name || w.ends_with("/$name") {
+                    let (_, head) = run_tool_quiet("git", ["-C", w.clone(), "status", "--short", "--branch"])
+                    say("$w\n$head")
+                    return 0
+                }
+            }
+            oops("no blood-grok worktree named '$name'")
+        }
+        "rm" | "remove" => match remove_worktree(home, name, has_flag(args, "--force") || has_flag(args, "-f")) {
+            .Ok(path) => {
+                say("removed $path")
+                0
+            }
+            .Err(why) => oops(why),
+        },
+        "gc" => {
+            // Only clean trees go; git refuses the ones with changes.
+            for w in list_worktrees(home) {
+                if remove_worktree(home, w, false) is .Ok(path) { say("removed $path") }
+            }
+            0
+        }
+        _ => oops("usage: blood-grok worktree list|create|show|rm|gc"),
+    }
+}
+
+fn json_list(items: [str]) -> str {
+    let out: Vec<str> = []
+    for i in items { out.push(json_string(i)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn inspect_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let trusted = folder_trusted(home, cwd)
+    let plugins = plugin_dirs(home, [])
+    let rules = grok_rule_files(home, cwd, true)
+    let skills = discover_skills(cwd, std.path.join(home, ".pi/agent"), [], false, trusted)
+    add_grok_skills(home, cwd, trusted, plugins.view_of(), mut skills)
+    let agents = load_agents(home, cwd, trusted, plugins.view_of())
+    let hooks = load_hooks(home, cwd, trusted, plugins.view_of())
+    let servers = grok_mcp_servers(home, cwd, trusted, plugins.view_of())
+    let off = switched_off(home, "mcp")
+    if has_flag(args, "--json") {
+        let skill_names: Vec<str> = []
+        for s in skills { skill_names.push(s.name.clone()) }
+        let agent_names: Vec<str> = []
+        for a in agents { agent_names.push(a.name.clone()) }
+        let hook_names: Vec<str> = []
+        for h in hooks { hook_names.push("${h.event} ${h.source}") }
+        let server_names: Vec<str> = []
+        for s in servers { server_names.push(s.name.clone()) }
+        say("{\"cwd\":${json_string(cwd)},\"trusted\":$trusted,\"rules\":${json_list(rules.view_of())},\"skills\":${json_list(skill_names.view_of())},\"agents\":${json_list(agent_names.view_of())},\"hooks\":${json_list(hook_names.view_of())},\"mcpServers\":${json_list(server_names.view_of())},\"plugins\":${json_list(plugins.view_of())}}")
+        return 0
+    }
+    say("Folder: $cwd (${if trusted { "trusted" } else { "not trusted: project hooks and servers are off" }})")
+    say("\nRules (${rules.len()}):")
+    for r in rules { say("  $r") }
+    say("\nSkills (${skills.len()}):")
+    for s in skills { say("  ${s.name}  ${s.path}") }
+    say("\nAgents (${agents.len()}):")
+    for a in agents { say("  ${a.name}") }
+    say("\nPlugins (${plugins.len()}):")
+    for p in plugins { say("  $p") }
+    say("\nHooks (${hooks.len()}):")
+    for h in hooks { say("  ${h.event}  [${h.source}]") }
+    say("\nMCP servers (${servers.len()}):")
+    for s in servers { say("  ${server_line(s, off.contains(s.name))}") }
+    0
+}
+
+fn doctor_command(home: str, cwd: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    let bad: u64 = 0
+    for (program, why) in [("curl", "model calls"), ("git", "worktrees"), ("perl", "hooks and background commands"), ("rg", "fast search (grep is used without it)"), ("sandbox-exec", "--sandbox")] {
+        let (ok, _) = run_tool_quiet("/bin/sh", ["-c", "command -v \"$$1\"", "sh", program.clone()])
+        say("${if ok { "ok     " } else { "missing" }} $program  ($why)")
+        if !ok && program != "rg" { bad += 1 }
+    }
+    let key = xai_bearer(home)
+    say("${if key.is_empty() { "missing" } else { "ok     " }} xAI sign-in  (pi auth login xai)")
+    if key.is_empty() { bad += 1 }
+    say("\n${all_servers(home, cwd).len()} MCP server(s) configured; check them with: blood-grok mcp doctor")
+    if bad > 0 { 1 } else { 0 }
+}
+
+fn xai_bearer(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if std.sys.Env.var_non_empty("XAI_API_KEY") is .Some(key) { return key }
+    let pi_bin = detect_pi_host_bin(home)
+    if pi_bin.is_empty() { return "" }
+    let (ok, out) = run_tool_quiet(pi_bin, ["auth", "print-bearer-token", "--provider", "xai"])
+    if ok { out } else { "" }
+}
+
+fn models_command(home: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key = xai_bearer(home)
+    if key.is_empty() { return oops("not signed in; run: pi auth login xai") }
+    let base = std.sys.Env.var_non_empty("XAI_BASE_URL") ?? "https://api.x.ai/v1"
+    let base_flag = flag_values(args, "--base-url", "--base-url")
+    if !base_flag.is_empty() { base = base_flag[0].clone() }
+    // The key goes to curl on stdin so it never shows in the process list.
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "-m", "30", "-K", "-", "$base/models"] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { kind, .. } => return oops(kind.message()) }
+    let _ = child.write_all(std.bytes.of_str("header = \"Authorization: Bearer $key\"\n").view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let text = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_within(mut text, 30_000_000_000) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let raw = text.to_str() catch { std.Malformed { .. } => "" }
+    let .Some(doc) = try_json(raw) else { return oops("the model list could not be read") }
+    let .Some(data) = doc.get_view("data") else { return oops("no model list in the reply: ${truncate_text(raw, 200)}") }
+    for i in 0..data.len() {
+        if data.at_view(i) is .Some(m) { say(json_str_field(m, "id")) }
+    }
+    0
+}
+
+fn completions_command(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let words = "agent completions doctor du export inspect mcp memory models plugin sessions version whoami worktree"
+    let flags = "--print --continue --resume --model --permission-mode --always-approve --allow --deny --cwd --rules --output-format --json-schema --prompt-file --sandbox --worktree --agent --agents --trust --add-dir --tools --disallowed-tools --no-memory --no-subagents --no-plan --disable-web-search"
+    match if args.len() > 1 { args[1].clone() } else { "" } {
+        "bash" => say("complete -W \"$words $flags\" blood-grok blood_grok"),
+        "zsh" => say("#compdef blood-grok blood_grok\n_arguments '1:command:($words)' '*:flag:($flags)'"),
+        "fish" => say("complete -c blood-grok -n __fish_use_subcommand -a \"$words\""),
+        _ => return oops("usage: blood-grok completions bash|zsh|fish"),
+    }
+    0
+}
+
+// Grok's subcommands. `.None` leaves the arguments to the normal program.
+pub fn run_grok_command(home: str, cwd: str, args: [str]) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, StdioProcSys } {
+    if args.is_empty() { return .None }
+    let code: u8 = match args[0].clone() {
+        "inspect" => inspect_command(home, cwd, args),
+        "mcp" => {
+            if args.len() > 1 && (args[1] == "probe" || args[1] == "--help" || args[1] == "-h") { return .None }
+            mcp_command(home, cwd, args)
+        }
+        "plugin" | "plugins" => plugin_command(home, cwd, args),
+        "sessions" => sessions_command(home, cwd, args),
+        "export" => export_command(home, cwd, args),
+        "memory" => memory_command(home, cwd, args),
+        "worktree" => worktree_command(home, cwd, args),
+        "doctor" => doctor_command(home, cwd),
+        "models" => models_command(home, args),
+        "completions" => completions_command(args),
+        "du" => {
+            let (_, out) = run_tool_quiet("/usr/bin/du", ["-sh", state_dir(home), std.path.join(home, ".pi/agent/sessions")])
+            say(if out.is_empty() { "nothing stored yet" } else { out })
+            0
+        }
+        "version" => {
+            say("blood-grok $PI_VERSION")
+            0
+        }
+        "whoami" => {
+            let signed = !xai_bearer(home).is_empty()
+            say(if signed { "signed in to xAI (${if std.sys.Env.var_non_empty("XAI_API_KEY").is_some() { "XAI_API_KEY" } else { "pi auth" }})" } else { "not signed in; run: pi auth login xai" })
+            if signed { 0 } else { 1 }
+        }
+        "agent" => {
+            if args.len() > 1 && args[1] == "stdio" { run_acp(home, cwd, args) } else { oops("usage: blood-grok agent stdio") }
+        }
+        _ => return .None,
+    }
+    .Some(code)
+}

@@ -1,0 +1,74 @@
+namespace blood_pi
+
+// Sign-ins are done by official pi, which owns auth.json. blood-pi only asks it
+// for a bearer token, through the interface pi offers to other clients.
+
+pub fn auth_entry_type(home: str, provider: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(home, ".pi/agent/auth.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return ""
+    }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    let .Some(entry) = doc.get_view(provider) else { return "" }
+    json_str_field(entry, "type")
+}
+
+// Providers that take the subscription token as a plain bearer key.
+fn takes_bearer(provider: str) -> bool {
+    provider == "xai" || provider == "openai"
+}
+
+pub fn ensure_oauth(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.offline || !s.stream_cmd.is_empty() { return }
+    if s.has_api_key && s.oauth_provider != s.provider { return }
+    if !takes_bearer(s.provider) || auth_entry_type(s.home, s.provider) != "oauth" { return }
+    let pi_bin = detect_pi_host_bin(s.home)
+    if pi_bin.is_empty() { return }
+    let cmd = std.sys.command(pi_bin)
+    for a in ["auth", "print-bearer-token", "--provider", s.provider.clone()] { std.sys.arg(mut cmd, a) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    let token = res.stdout.trim()
+    if !(res.status is .Code(0)) || token.is_empty() {
+        let _ = s.add_message(.System, "The ${s.provider} sign-in is not usable. Run /login ${s.provider}.")
+        return
+    }
+    s.api_key = token.clone()
+    s.has_api_key = true
+    s.oauth_provider = s.provider.clone()
+}
+
+// Run a program on the terminal itself so it can prompt and show sign-in links.
+pub fn run_on_tty(argv: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "\"$$@\" </dev/tty >/dev/tty 2>&1")
+    std.sys.arg(mut cmd, "sh")
+    for a in argv { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    res.status is .Code(0)
+}
+
+pub fn login_help() -> str {
+    "Sign in:  /login <provider>   (official pi runs the sign-in and saves it)\n  xai, openai            used directly by blood-pi\n  openai-codex           use --provider codex (official Codex CLI: `codex login`)\n  anthropic (Claude plan) Anthropic limits plan sign-ins to approved clients; use official pi, or set ANTHROPIC_API_KEY\n\nOr set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OLLAMA_HOST."
+}
+
+pub fn login_command(mut s: AppState, provider: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if provider.is_empty() { return login_help() }
+    let pi_bin = detect_pi_host_bin(s.home)
+    if pi_bin.is_empty() { return "Sign-in needs official pi (install pi or set BLOOD_PI_HOST_BIN)." }
+    if !run_on_tty([pi_bin.clone(), "auth", "login", provider.clone()]) {
+        return "Sign-in for $provider did not finish."
+    }
+    s.has_api_key = false
+    s.api_key = ""
+    s.oauth_provider = ""
+    ensure_oauth(mut s)
+    "Signed in to $provider."
+}
+
+// Everything a turn needs before its first model request.
+pub fn prepare_turn(mut s: AppState) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    ensure_oauth(mut s)
+    ensure_mcp(mut s)
+    ensure_extensions(mut s)
+    ensure_codemode(mut s)
+}

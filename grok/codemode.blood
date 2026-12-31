@@ -1,0 +1,143 @@
+namespace blood_pi
+
+// The `codemode` tool: the model writes JavaScript that calls the other tools.
+// The script runs in Deno with no permissions (no files, network, environment
+// or subprocesses); it reaches the machine only through the tools.
+
+fn codemode_runner() -> str {
+    let l: Vec<str> = []
+    l.push("const enc = new TextEncoder(); const dec = new TextDecoder();")
+    l.push("const send = async (m) => { let b = enc.encode(JSON.stringify(m) + '\\n'); while (b.length) b = b.subarray(await Deno.stdout.write(b)); };")
+    l.push("let buf = ''; const chunk = new Uint8Array(65536);")
+    l.push("async function line() { while (!buf.includes('\\n')) { const n = await Deno.stdin.read(chunk); if (n === null) Deno.exit(1); buf += dec.decode(chunk.subarray(0, n), { stream: true }); } const i = buf.indexOf('\\n'); const l = buf.slice(0, i); buf = buf.slice(i + 1); return JSON.parse(l); }")
+    l.push("const { code, tools: names } = await line();")
+    l.push("const out = []; const show = (v) => typeof v === 'string' ? v : JSON.stringify(v);")
+    l.push("const text = (v) => { out.push(show(v)); };")
+    l.push("for (const k of ['log', 'info', 'warn', 'error', 'debug']) console[k] = (...a) => text(a.map(show).join(' '));")
+    l.push("let chain = Promise.resolve(); const tools = {};")
+    l.push("for (const name of names) tools[name.replace(/[^A-Za-z0-9_$]/g, '_')] = (args = {}) => { const p = chain.then(async () => { await send({ call: name, args }); const r = await line(); if (r.error !== undefined) throw new Error(r.error); return r.ok; }); chain = p.catch(() => {}); return p; };")
+    l.push("const Exit = Symbol('exit'); const exit = () => { throw Exit; };")
+    l.push("let failed = false;")
+    l.push("try { const F = Object.getPrototypeOf(async () => {}).constructor; const r = await new F('tools', 'text', 'exit', 'ALL_TOOLS', code)(tools, text, exit, names.map((name) => ({ name }))); if (r !== undefined) text(r); }")
+    l.push("catch (e) { if (e !== Exit) { failed = true; out.push('Script error: ' + (e && e.message ? e.message : String(e))); } }")
+    l.push("await chain;")
+    l.push("let all = out.join('\\n'); if (all.length > 40000) all = all.slice(0, 20000) + '\\n[... output cut ...]\\n' + all.slice(-20000);")
+    l.push("await send({ done: all, failed }); Deno.exit(0);")
+    "${std.text.join(l, "\n")}\n"
+}
+
+fn codemode_wanted(s: AppState) -> bool {
+    for e in s.enabled_tools {
+        if e == "codemode" || e == "+codemode" { return is_tool_enabled(s, "codemode") }
+    }
+    false
+}
+
+// Offer the tool when the user turned it on.
+pub fn ensure_codemode(mut s: AppState) needs { std.sys.Process } {
+    if !codemode_wanted(s) || !s.stream_cmd.is_empty() { return }
+    for t in s.mcp_tools {
+        if t.full == "codemode" { return }
+    }
+    let probe = std.sys.command("sh")
+    for a in ["-c", "command -v deno"] { std.sys.arg(mut probe, a) }
+    let found = match std.sys.Process.run_status(probe) catch { std.sys.IoError { .. } => return } {
+        r => r.status is .Code(0),
+    }
+    if !found {
+        let _ = s.add_message(.System, "codemode needs Deno (https://deno.com); it is not installed.")
+        return
+    }
+    let names = codemode_tool_names(s)
+    let description = "Run JavaScript that calls other tools and filter their results. The code is the body of an async function: await tools.NAME(args), then return or text() what you need. Sandboxed: no filesystem, network or modules. Tools: ${std.text.join(names, ", ")}. Each call returns that tool's output as a string. A failed call throws."
+    let schema = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}"
+    s.mcp_tools.push(McpTool { full: "codemode", tool: "codemode", description: description, schema: schema })
+}
+
+fn codemode_tool_names(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in ["read", "write", "edit", "bash", "ls", "find", "grep"] {
+        let extra = n == "ls" || n == "find" || n == "grep"
+        if !extra && is_tool_enabled(s, n) { out.push(n.clone()) }
+        if extra && s.extra_tools && is_tool_enabled(s, n) { out.push(n.clone()) }
+    }
+    for t in s.mcp_tools {
+        if t.full != "codemode" { out.push(t.full.clone()) }
+    }
+    out
+}
+
+pub fn run_codemode(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
+    match codemode_session(s, call) {
+        .Ok((output, failed)) => ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: output, is_error: failed },
+        .Err(why) => ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "codemode failed: $why", is_error: true },
+    }
+}
+
+fn codemode_session(s: AppState, call: ToolCall) -> Result<(str, bool), str> needs { std.sys.Stdio, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let args = std.json.Value.parse(call.args_json) catch { std.json.Bad { .. } => return .Err("arguments are not JSON") }
+    let code = json_str_field(args, "code")
+    let dir = if s.agent_dir.is_empty() { s.cwd.clone() } else { s.agent_dir.clone() }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let runner = std.path.join(dir, "blood-pi-codemode.mjs")
+    let _ = std.sys.write_text(runner, codemode_runner()) catch { std.sys.IoError { .. } => return .Err("could not write the runner") }
+    let argv: Vec<str> = ["deno", "run", "--quiet", "--no-prompt", "--no-remote", "--no-npm", "--no-config", "--no-lock", "--v8-flags=--max-old-space-size=256", runner]
+    let spawned: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv.view_of(), s.cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => return .Err(detail.clone()),
+    }
+    defer { let _ = stop_child(mut child, 9i32) }
+    let names = codemode_tool_names(s)
+    let quoted: Vec<str> = []
+    for n in names { quoted.push(json_string(n.clone())) }
+    if !write_child_line(child, "{\"code\":${json_string(code)},\"tools\":[${std.text.join(quoted, ",")}]}") {
+        return .Err("could not start the script")
+    }
+    let idle: u64 = 0
+    let calls: u64 = 0
+    // Ten minutes without a message ends the script; tool time is not counted.
+    while idle < 6000 {
+        match read_child_line(mut child, 100i32) {
+            .Timeout => idle += 1,
+            .Eof => return .Err("the script stopped unexpectedly"),
+            .Err { detail } => return .Err(detail.clone()),
+            .Line { text } => {
+                let msg = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("bad message from the script") }
+                if msg.get_view("done") is .Some(out) {
+                    let shown = if out.as_str() is .Some(t) { t.clone() } else { "" }
+                    return .Ok((shown, json_bool_field(msg, "failed") ?? false))
+                }
+                let name = json_str_field(msg, "call")
+                calls += 1
+                if calls > 200 { return .Err("the script made more than 200 tool calls") }
+                let allowed = false
+                for n in names { if n == name { allowed = true } }
+                let reply = if !allowed {
+                    "{\"error\":${json_string("tool '$name' is not available")}}"
+                } else if msg.get_view("args") is .Some(a) {
+                    let inner = tool_call_from_json("${call.id}-$calls", name, a.to_owned())
+                    let res = run_tool(s, inner)
+                    let key = if res.is_error { "error" } else { "ok" }
+                    // Scripts get a file's text, not the numbered view the model sees.
+                    let output = res.output.clone()
+                    if name == "read" && !res.is_error && inner.offset == 0 && inner.limit == 0 {
+                        output = std.sys.Fs.read_text(resolve_path(s.cwd, inner.path)) catch {
+                            std.sys.IoError { .. } | std.Malformed { .. } => res.output.clone()
+                        }
+                    }
+                    "{\"$key\":${json_string(output)}}"
+                } else {
+                    "{\"error\":\"missing arguments\"}"
+                }
+                if !write_child_line(child, reply) { return .Err("the script stopped reading") }
+                idle = 0
+            }
+        }
+    }
+    .Err("the script did not finish")
+}

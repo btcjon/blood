@@ -1,0 +1,148 @@
+namespace blood_pi
+
+// Which models can be used, and the --list-models table.
+
+// "provider/id" for every provider that has credentials, sorted as pi sorts.
+pub fn available_model_specs(agent_dir: str, models_json: str, home: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let providers: Vec<str> = []
+    for p in catalog_providers() { providers.push(p.clone()) }
+    for p in custom_provider_ids(models_json) {
+        if !providers.contains(p) { providers.push(p.clone()) }
+    }
+    if !providers.contains("llama.cpp") { providers.push("llama.cpp") }
+    let out: Vec<str> = []
+    for p in providers {
+        if !has_provider_auth(agent_dir, models_json, p, home) { continue }
+        for id in provider_model_ids(models_json, p) { out.push("$p/$id") }
+    }
+    sort_specs(out)
+}
+
+// Compare ignoring case, with "_" before "-" as locale collation does.
+fn collation_byte(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else if c == 95 { 44u8 } else { c }
+}
+
+// Provider first, then model id.
+fn spec_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = if a.byte(i) == 47 { 0u8 } else { collation_byte(a.byte(i)) }
+        let y = if b.byte(i) == 47 { 0u8 } else { collation_byte(b.byte(i)) }
+        if x != y { return x < y }
+    }
+    a.len() < b.len()
+}
+
+fn sort_specs(list: Vec<str>) -> Vec<str> {
+    if list.len() < 2 { return list.clone() }
+    let half = list.len() / 2
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for i in 0..list.len() {
+        if i < half { left.push(list[i].clone()) } else { right.push(list[i].clone()) }
+    }
+    let a = sort_specs(left)
+    let b = sort_specs(right)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && !spec_less(b[j], a[i])) {
+            out.push(a[i].clone())
+            i += 1
+        } else {
+            out.push(b[j].clone())
+            j += 1
+        }
+    }
+    out
+}
+
+// The models /model, --models and the picker choose from.
+pub fn model_specs(s: AppState) -> Vec<str> {
+    if s.available_models.is_empty() { return builtin_model_catalog() }
+    s.available_models.clone()
+}
+
+fn in_order(token: str, text: str) -> bool {
+    let at: u64 = 0
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        while at < text.len() && text.byte(at) != c { at += 1 }
+        if at >= text.len() { return false }
+        at += 1
+    }
+    true
+}
+
+// "gpt5" also finds "5gpt", as pi's matcher does.
+fn swapped_token(token: str) -> str {
+    let split: u64 = 0
+    let digit_first = !token.is_empty() && token.byte(0) >= 48 && token.byte(0) <= 57
+    while split < token.len() && (token.byte(split) >= 48 && token.byte(split) <= 57) == digit_first { split += 1 }
+    for i in split..token.len() {
+        if (token.byte(i) >= 48 && token.byte(i) <= 57) == digit_first { return "" }
+    }
+    if split == 0 || split >= token.len() { return "" }
+    "${token[split..token.len()]}${token[0..split]}"
+}
+
+// Every space or slash separated part of the query must appear, in order.
+pub fn fuzzy_matches(query: str, text: str) -> bool {
+    let low = ascii_lower(text)
+    for part in ascii_lower(query).replace("/", " ").split(" ") {
+        let token = part.trim()
+        if token.is_empty() || in_order(token, low) { continue }
+        let other = swapped_token(token)
+        if other.is_empty() || !in_order(other, low) { return false }
+    }
+    true
+}
+
+// pi's 200K / 1M / 1.5M form, one decimal at most.
+pub fn token_count_label(n: u64) -> str {
+    let unit: u64 = if n >= 1000000 { 1000000 } else if n >= 1000 { 1000 } else { return "$n" }
+    let suffix = if unit == 1000000 { "M" } else { "K" }
+    if n % unit == 0 { return "${n / unit}$suffix" }
+    let tenths = (n * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10}$suffix"
+}
+
+fn pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn list_models_table(models_json: str, specs: [str], query: str) -> str {
+    if specs.is_empty() {
+        return "No models available. Use /login to log into a provider via OAuth or API key, or set a provider API key.\n"
+    }
+    let rows: Vec<Vec<str>> = []
+    rows.push(["provider", "model", "context", "max-out", "thinking", "images"])
+    for spec in specs {
+        let slash = spec.find("/") catch { NotFound { .. } => continue }
+        let provider = spec[0..slash].clone()
+        let id = spec[(slash + 1)..spec.len()].clone()
+        if !query.trim().is_empty() && !fuzzy_matches(query, "$provider $id") { continue }
+        let info = model_info(models_json, provider, id)
+        rows.push([provider, id, token_count_label(info.context_window), token_count_label(info.max_tokens), if info.reasoning { "yes" } else { "no" }, if info.image { "yes" } else { "no" }])
+    }
+    if rows.len() == 1 { return "No models matching \"$query\"\n" }
+    let widths: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for row in rows {
+        for i in 0..6 {
+            if row[i].len() > widths[i] { widths[i] = row[i].len() }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for row in rows {
+        for i in 0..6 {
+            if i > 0 { out.push_str("  ") }
+            out.push_str(pad(row[i], widths[i]))
+        }
+        out.push_str("\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

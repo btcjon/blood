@@ -1,0 +1,68 @@
+// Credentials live in one owner-only file, apart from anything Codex keeps.
+
+pub struct Account {
+    client_id: str = ""
+    host_id: str = ""
+    subject: str = ""
+    email: str = ""
+    id_token: str = ""
+    access_token: str = ""
+    refresh_token: str = ""
+    expires_at: u64 = 0u64
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_ENGINE_HOME") is .Some(dir) { return dir }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    "$home/.config/blood-codex"
+}
+
+pub fn load_account() -> Account needs { std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    let text = std.sys.Fs.read_text("$dir/auth.json") catch { _ => "" }
+    if text.is_empty() { return Account {} }
+    let doc = parse_json(text) catch { _ => return Account {} }
+    Account {
+        client_id: json_str(doc, "client_id")
+        host_id: json_str(doc, "ext_agent_host_id")
+        subject: json_str(doc, "subject")
+        email: json_str(doc, "email")
+        id_token: json_str(doc, "id_token")
+        access_token: json_str(doc, "access_token")
+        refresh_token: json_str(doc, "refresh_token")
+        expires_at: json_u64(doc, "expires_at")
+    }
+}
+
+priv fn member(key: str, value: str) -> str {
+    let k = quote(key)
+    let v = quote(value)
+    "  $k: $v,\n"
+}
+
+/// Writes atomically. The file is created 0600 before any secret goes into it.
+pub fn save_account(account: Account) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { AuthError } {
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail AuthError.Bad { message: "cannot create $dir" } }
+    let text = "{\n"
+    text.push(member("client_id", account.client_id))
+    text.push(member("ext_agent_host_id", account.host_id))
+    text.push(member("subject", account.subject))
+    text.push(member("email", account.email))
+    text.push(member("id_token", account.id_token))
+    text.push(member("access_token", account.access_token))
+    text.push(member("refresh_token", account.refresh_token))
+    let expiry = account.expires_at
+    text.push("  \"expires_at\": $expiry\n}\n")
+
+    let temp = "$dir/auth.json.tmp"
+    let target = "$dir/auth.json"
+    if std.sys.Fs.exists(temp) catch { _ => false } {
+        std.sys.Fs.remove(temp) catch { _ => fail AuthError.Bad { message: "cannot replace $temp" } }
+    }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+    let fd = std.os.open(temp, flags, 0o600u32) catch { _ => fail AuthError.Bad { message: "cannot create $temp" } }
+    std.sys.Fs.close(move fd) catch { _ => fail AuthError.Bad { message: "cannot close $temp" } }
+    std.sys.write_text(temp, text) catch { _ => fail AuthError.Bad { message: "cannot write $temp" } }
+    std.sys.Fs.rename(temp, target) catch { _ => fail AuthError.Bad { message: "cannot save $target" } }
+}

@@ -1,0 +1,93 @@
+// Phase 0 of the Blood engine: sign in with ChatGPT and stream one reply.
+
+priv fn usage() -> str {
+    "blood-engine (phase 0)\n\n  login                 sign in with ChatGPT in your browser\n  status                who is signed in\n  models                models your account offers\n  ask [-m MODEL] TEXT   one streamed reply\n  logout [--forget]     end the session\n"
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of()) catch { _ => {} }
+}
+
+priv fn run(args: [str]) -> u8 needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio
+} fails { AuthError } {
+    let command = if args.len() > 0u64 { args[0u64].clone() } else { "" }
+    match command {
+        "login" => {
+            let account = login()?
+            let email = account.email.clone()
+            say("Signed in as $email. ChatGPT plan use is enabled.\n")
+        }
+        "status" => {
+            let account = load_account()
+            if account.refresh_token.is_empty() {
+                say("Not signed in.\n")
+                return 1u8
+            }
+            let email = account.email.clone()
+            say("Signed in as $email.\n")
+        }
+        "models" => {
+            let account = fresh_account()?
+            for name in list_models(account.access_token)? { say("$name\n") }
+        }
+        "ask" => {
+            let model = ""
+            let words: Vec<str> = []
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "-m" && i + 1u64 < args.len() {
+                    model = args[i + 1u64].clone()
+                    i += 2u64
+                    continue
+                }
+                words.push(args[i].clone())
+                i += 1u64
+            }
+            if words.is_empty() {
+                say(usage())
+                return 2u8
+            }
+            let account = fresh_account()?
+            if model.is_empty() {
+                let models = list_models(account.access_token)?
+                if models.is_empty() { fail AuthError.Bad { message: "this account offers no models" } }
+                model = models[0u64].clone()
+            }
+            let prompt = std.text.join(words, " ")
+            let turn = stream_reply(account.access_token, turn_request(model, prompt))?
+            say("\n")
+            let used_in = turn.input_tokens
+            let used_out = turn.output_tokens
+            std.sys.Stdio.eprintln("[$model] in=$used_in out=$used_out")
+        }
+        "logout" => {
+            let forget = args.len() > 1u64 && args[1u64] == "--forget"
+            if logout(forget)? {
+                say("Signed out.\n")
+            } else {
+                say("Signed out here, but OpenAI did not confirm it. Disconnect the app in ChatGPT Settings.\n")
+            }
+        }
+        "" | "help" | "--help" | "-h" => say(usage()),
+        _ => {
+            say(usage())
+            return 2u8
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.tls.Live } {
+        let args = std.os.args()
+        try { run(args.view_of())? } catch {
+            AuthError.Bad { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                1u8
+            }
+        }
+    }
+}

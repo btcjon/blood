@@ -1,0 +1,152 @@
+namespace t3_desktop
+
+// Claude's own questions (AskUserQuestion) and its plan approval (ExitPlanMode).
+
+pub struct Option2 {
+    pub label: str,
+    pub detail: str,
+}
+
+pub struct Question {
+    pub text: str,
+    pub multi: bool,
+    pub options: Vec<Option2>,
+}
+
+pub fn parse_questions(input: str) -> Vec<Question> {
+    let out: Vec<Question> = Vec.new()
+    let v = try {
+        std.json.Value.parse(input)?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    let .Some(items) = v.get_view("questions") else { return out }
+    let i = 0u64
+    while items.at_view(i) is .Some(item) {
+        let options: Vec<Option2> = Vec.new()
+        if item.get_view("options") is .Some(list) {
+            let j = 0u64
+            while list.at_view(j) is .Some(one) {
+                options.push(Option2 { label: json_str(one, "label"), detail: json_str(one, "description") })
+                j = j + 1
+            }
+        }
+        let multi = false
+        if item.get_view("multiSelect") is .Some(flag) {
+            if flag.as_bool() is .Some(value) { multi = value }
+        }
+        out.push(Question { text: json_str(item, "question"), multi, options })
+        i = i + 1
+    }
+    out
+}
+
+/// Picks are "question<TAB>answer" lines. A single-choice question keeps only the latest.
+pub fn toggle_pick(picks: Vec<str>, question: u64, label: str, multi: bool) -> Vec<str> {
+    let head = "$question\t"
+    let line = "$head$label"
+    let out: Vec<str> = Vec.new()
+    let had = false
+    for i in 0..picks.len() {
+        if picks[i] == line { had = true; continue }
+        if !multi && picks[i].starts_with(head) { continue }
+        out.push(picks[i].clone())
+    }
+    if !had { out.push(line) }
+    out
+}
+
+pub fn picked(picks: Vec<str>, question: u64, label: str) -> bool {
+    let line = "$question\t$label"
+    for i in 0..picks.len() {
+        if picks[i] == line { return true }
+    }
+    false
+}
+
+/// What was chosen for a question; the typed answer stands in when nothing was ticked.
+pub fn answer_for(picks: Vec<str>, question: u64, other: str) -> str {
+    let head = "$question\t"
+    let out = ""
+    for i in 0..picks.len() {
+        if !picks[i].starts_with(head) { continue }
+        let label = picks[i][head.len()..picks[i].len()].clone()
+        out = if out.len() == 0 { label } else { "$out, $label" }
+    }
+    if out.len() == 0 { other.trim().clone() } else { out }
+}
+
+pub fn all_answered(questions: Vec<Question>, picks: Vec<str>, other: str) -> bool {
+    for i in 0..questions.len() {
+        if answer_for(picks.clone(), i, other.clone()).len() == 0 { return false }
+    }
+    questions.len() > 0
+}
+
+/// The tool's own input with the answers added, which is how Claude receives them.
+pub fn answered_input(input: str, picks: Vec<str>, other: str) -> str {
+    let questions = parse_questions(input)
+    let answers = ""
+    for i in 0..questions.len() {
+        let pair = "${json_quote(questions[i].text.clone())}:${json_quote(answer_for(picks.clone(), i, other.clone()))}"
+        answers = if i == 0 { pair } else { "$answers,$pair" }
+    }
+    let body = input.trim()
+    if body.len() < 2 { return input.clone() }
+    "${body[0..body.len() - 1]},\"answers\":{$answers}}"
+}
+
+pub fn plan_text(input: str) -> str {
+    let v = try {
+        std.json.Value.parse(input)?
+    } catch {
+        std.json.Bad { .. } => return ""
+    }
+    json_str(v, "plan")
+}
+
+pub fn draw_questions(s: DesktopState, mut v: ui.View<Msg>) {
+    let title = ink(14.0, ui.FACE_SEMIBOLD, 0xF5F5F5, mut v)
+    let muted = ink(12.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let body = ink(13.0, ui.FACE_REGULAR, 0xEDEDED, mut v)
+    let st_on = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x262626, 1.0)), radius: 6.0 })
+    let st_off = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x141414, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x1C1C1C, 1.0)), radius: 6.0 })
+    let questions = parse_questions(s.ask_input.clone())
+    for qi in 0..questions.len() {
+        let q = questions[qi].clone()
+        v.col_ix(qi, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            for line in wrap_line(q.text.clone(), 80u64) { v.text("q", line.clone(), title) }
+            if q.multi { v.text("many", "Pick any that apply", muted) }
+            for oi in 0..q.options.len() {
+                let option = q.options[oi].clone()
+                let on = picked(s.q_picks.clone(), qi, option.label.clone())
+                v.row_ix(oi, ui.Box { w: .Fill, pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 }, gap: 10.0, align: .Center, style: if on { st_on } else { st_off } }) { mut v =>
+                    v.text("mark", if on { "●" } else { "○" }, body)
+                    v.text("label", option.label.clone(), body)
+                    if option.detail.len() > 0 { v.text("detail", wrap_line(option.detail.clone(), 60u64)[0].clone(), muted) }
+                    v.spacer("gap", .Fill, .Hug)
+                    v.on_click(Msg.PickAnswer(qi, option.label.clone()))
+                }
+            }
+        }
+    }
+    v.field("other", "Or type your own answer", s.q_other, ui.FieldSpec {}, { move change => Msg.OtherAnswer(change) })
+    v.row("ask_buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+        choice("btn_skip", "Dismiss", false, Msg.AnswerPermission(false), mut v)
+        choice("btn_send_answers", "Send answers", all_answered(questions, s.q_picks.clone(), s.q_other.clone()), Msg.SubmitAnswers, mut v)
+    }
+}
+
+test "questions parse, pick and answer in the tool's own shape" {
+    let input = "{\"questions\":[{\"question\":\"Which colour?\",\"multiSelect\":false,\"options\":[{\"label\":\"Red\"},{\"label\":\"Blue\",\"description\":\"cool\"}]}]}"
+    let q = parse_questions(input)
+    assert q.len() == 1
+    assert q[0].options.len() == 2
+    let one = toggle_pick(Vec.new(), 0, "Red", false)
+    let two = toggle_pick(one, 0, "Blue", false)
+    assert answer_for(two.clone(), 0, "") == "Blue"
+    assert !all_answered(q.clone(), Vec.new(), "")
+    assert all_answered(q, Vec.new(), "Green")
+    let sent = answered_input(input, two, "")
+    assert sent.ends_with(",\"answers\":{\"Which colour?\":\"Blue\"}}")
+}

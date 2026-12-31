@@ -1,0 +1,122 @@
+namespace blood_pi
+
+// Grok Build's workflows (JavaScript modules) and background deliveries.
+
+// Results from background work, waiting to be told to the model.
+pub fn deliveries_dir(s: AppState) -> str needs { std.sys.Env } {
+    "${state_dir(s.home)}/deliver/${session_slug(s.cwd)}"
+}
+
+pub fn has_deliveries(s: AppState) -> bool needs { std.sys.Fs, std.sys.Env } {
+    !sorted_names(deliveries_dir(s)).is_empty()
+}
+
+pub fn take_deliveries(s: AppState) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = ""
+    let dir = deliveries_dir(s)
+    for name in sorted_names(dir) {
+        if !name.ends_with(".txt") { continue }
+        out.push("${truncate_text(read_or_empty("$dir/$name"), 20000)}\n\n")
+        let _ = std.sys.Fs.remove("$dir/$name") catch { std.sys.IoError { .. } => () }
+    }
+    out
+}
+
+// Every workflow this session may start, as (name, file). A project's name wins over the user's.
+pub fn workflow_list(s: AppState) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dirs: Vec<str> = []
+    if !s.no_approve_project && folder_trusted(s.home, s.cwd) {
+        let chain = project_chain(s.cwd)
+        for d in chain { dirs.push("$d/.grok/workflows") }
+    }
+    dirs.push("${grok_home(s.home)}/workflows")
+    dirs.push(helper_path("workflows"))
+    let out: Vec<(str, str)> = [("deep-research", helper_path("workflows/deep-research.js"))]
+    let names: Vec<str> = ["deep-research"]
+    for dir in dirs {
+        for file in sorted_names(dir) {
+            if !(file.ends_with(".js") || file.ends_with(".rhai")) { continue }
+            let stem = if file.ends_with(".js") { file[0..(file.len() - 3)].clone() } else { file[0..(file.len() - 5)].clone() }
+            if names.contains(stem) { continue }
+            names.push(stem.clone())
+            out.push((stem.clone(), "$dir/$file"))
+        }
+    }
+    out
+}
+
+fn runs_dir(s: AppState) -> str needs { std.sys.Env } {
+    "${state_dir(s.home)}/runs/${session_slug(s.cwd)}"
+}
+
+pub fn workflow_runs(s: AppState) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = ""
+    for id in sorted_names(runs_dir(s)) {
+        let raw = read_or_empty("${runs_dir(s)}/$id/status.json")
+        if try_json(raw) is .Some(doc) {
+            let state = json_str_field(doc, "state")
+            let count = if doc.get_view("agents") is .Some(list) { list.len() } else { 0u64 }
+            out.push("  $id  ${json_str_field(doc, "name")}  $state  $count agents\n")
+        }
+    }
+    if out.is_empty() { "No workflow runs yet." } else { out }
+}
+
+// Start a workflow by name. Interactive sessions run it in the background.
+pub fn start_workflow(s: AppState, name: str, raw_args: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let file = ""
+    for (n, f) in workflow_list(s) { if n == name { file = f.clone() } }
+    if file.is_empty() { return "No workflow named $name. /workflow list shows them." }
+    if file.ends_with(".rhai") { return "$file is a Rhai script. Ask me to convert it into $name.js beside it, then start it again." }
+
+    let budget: u64 = 128
+    let rest = raw_args.trim().clone()
+    if rest.starts_with("--agent-budget ") {
+        let (value, tail) = split_first_word(rest[15..rest.len()].trim())
+        budget = std.text.parse_u64(value) catch { _ => return "--agent-budget needs a number" }
+        rest = tail.trim().clone()
+    }
+    let args = if rest.is_empty() {
+        "null"
+    } else if rest.starts_with("{") && try_json(rest) is .Some(_) {
+        rest.clone()
+    } else {
+        "{\"query\":${json_string(rest)},\"objective\":${json_string(rest)}}"
+    }
+
+    let id = "wf_${std.sys.Process.pid()}_${sorted_names(runs_dir(s)).len()}"
+    let background = s.interactive || s.output_format == "acp"
+    let policy = if s.approval_policy == .AllowAll && !s.plan_mode { "allow" } else { "deny" }
+    let argv: Vec<str> = ["node", helper_path("workflow.mjs"), "run", file, args, "${runs_dir(s)}/$id", name.clone(), "$budget", policy.clone(), if background { deliveries_dir(s) } else { "" }, "--"]
+    argv.push(own_program())
+    for a in child_flags(s) { argv.push(a.clone()) }
+    if background {
+        let line: Vec<str> = []
+        for a in argv { line.push(shell_quote(a)) }
+        let (text, failed) = tool_background(s, std.text.join(line, " "))
+        if failed { return text }
+        return "Started workflow $name ($id). Its result arrives in this conversation when it finishes. $text"
+    }
+    let cmd = std.sys.command("node")
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "Workflows need Node.js on your PATH." }
+    truncate_text("${res.stdout}${res.stderr}".trim(), 30000)
+}
+
+// What `/workflow` and a workflow's own slash command do.
+pub fn workflow_command(s: AppState, args: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (word, rest) = split_first_word(args.trim())
+    if word.is_empty() || word == "list" {
+        let out = "Workflows:\n"
+        for (n, f) in workflow_list(s) { out.push("  $n  [$f]\n") }
+        return out
+    }
+    if word == "runs" { return workflow_runs(s) }
+    if word == "stop" {
+        let target = rest.trim().clone()
+        if target.is_empty() { return "Usage: /workflow stop <background task id>" }
+        let (text, _) = tool_kill_task(s, target)
+        return text
+    }
+    start_workflow(s, word, rest)
+}

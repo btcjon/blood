@@ -1,0 +1,38 @@
+namespace t3_desktop
+
+// Snoozed threads leave the sidebar until their time comes. One "thread-id wake-seconds" per line.
+
+fn snooze_until(lines: Vec<str>, tid: str) -> u64 {
+    for line in lines {
+        let parts: Vec<str> = Vec.new()
+        for word in line.split(" ") { parts.push(word.clone()) }
+        if parts.len() == 2 && parts[0] == tid { return script_number(parts[1].clone()) }
+    }
+    0u64
+}
+
+fn without_snooze(lines: Vec<str>, tid: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in lines {
+        if !line.starts_with("$tid ") { out.push(line.clone()) }
+    }
+    out
+}
+
+/// The entries whose wake time is still ahead.
+fn still_asleep(lines: Vec<str>, now: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in lines {
+        let parts: Vec<str> = Vec.new()
+        for word in line.split(" ") { parts.push(word.clone()) }
+        if parts.len() == 2 && script_number(parts[1].clone()) > now { out.push(line.clone()) }
+    }
+    out
+}
+
+test "snoozed threads wake at their time" {
+    let lines: Vec<str> = ["a 100", "b 300"]
+    assert snooze_until(lines.clone(), "b") == 300u64
+    assert still_asleep(lines.clone(), 200u64).len() == 1u64
+    assert without_snooze(lines, "a").len() == 1u64
+}

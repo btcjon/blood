@@ -1,0 +1,490 @@
+namespace blood_pi
+
+// pi extensions without official pi: a Deno process loads them and answers
+// over the same line protocol as an MCP server. Extensions run with full access,
+// as they do in pi.
+
+fn extension_host_js() -> str {
+    let l: Vec<str> = []
+    l.push("// blood-pi extension host: speaks JSON-RPC lines on stdin/stdout.")
+    l.push("const enc = new TextEncoder();")
+    l.push("const out = (m) => { let b = enc.encode(JSON.stringify(m) + \"\\n\"); while (b.length) b = b.subarray(Deno.stdout.writeSync(b)); };")
+    l.push("for (const k of [\"log\", \"info\", \"debug\", \"warn\"]) console[k] = console.error;")
+    l.push("")
+    l.push("const tools = new Map(), commands = new Map(), hooks = new Map();")
+    l.push("// A late error in one extension (a watcher, a timer) must not take the others down.")
+    l.push("for (const kind of ['error', 'unhandledrejection']) addEventListener(kind, (e) => { e.preventDefault(); console.error('extension error:', e.error?.message ?? e.reason?.message ?? e.reason); });")
+    l.push("const unsupported = new Set(), errors = [], notes = [];")
+    l.push("const ctx = {")
+    l.push("  cwd: Deno.cwd(), hasUI: false, mode: \"print\", signal: undefined,")
+    l.push("  ui: {")
+    l.push("    notify: (m) => notes.push(String(m)),")
+    l.push("    confirm: async () => false, select: async () => undefined, input: async () => undefined, editor: async () => undefined,")
+    l.push("    setStatus() {}, setWidget() {}, setTitle() {}, setWorkingMessage() {},")
+    l.push("  },")
+    l.push("  isIdle: () => true, abort() {},")
+    l.push("};")
+    l.push("ctx.sessionManager = { getBranch: () => [], getEntries: () => [], getSessionFile: () => undefined, getSessionId: () => '', getLeafId: () => null, getCwd: () => Deno.cwd() };")
+    l.push("const soft = (o) => new Proxy(o, { get: (t, k) => k in t ? t[k] : (...a) => { unsupported.add('ui.' + String(k)); } });")
+    l.push("ctx.ui.theme = new Proxy({}, { get: () => (...a) => String(a[a.length - 1] ?? '') });")
+    l.push("ctx.ui = soft(ctx.ui);")
+    l.push("const api = {")
+    l.push("  events: { on() { unsupported.add('events'); }, emit() {} },")
+    l.push("  registerTool: (t) => tools.set(t.name, t),")
+    l.push("  registerCommand: (name, o) => commands.set(name, o),")
+    l.push("  on: (event, fn) => { if (!hooks.has(event)) hooks.set(event, []); hooks.get(event).push(fn); },")
+    l.push("  exec: async (cmd, args = [], o = {}) => {")
+    l.push("    const r = await new Deno.Command(cmd, { args, cwd: o.cwd ?? Deno.cwd(), stdin: \"null\" }).output();")
+    l.push("    const d = new TextDecoder();")
+    l.push("    return { stdout: d.decode(r.stdout), stderr: d.decode(r.stderr), code: r.code, killed: false };")
+    l.push("  },")
+    l.push("};")
+    l.push("const pi = new Proxy(api, {")
+    l.push("  get: (t, k) => k in t ? t[k] : (...a) => { unsupported.add(String(k)); },")
+    l.push("});")
+    l.push("")
+    l.push("for (const path of Deno.args) {")
+    l.push("  try {")
+    l.push("    const mod = await import(\"file://\" + path.split(\"/\").map(encodeURIComponent).join(\"/\"));")
+    l.push("    await mod.default(pi);")
+    l.push("  } catch (e) {")
+    l.push("    errors.push(path + \": \" + (e?.message ?? e));")
+    l.push("  }")
+    l.push("}")
+    l.push("for (const fn of hooks.get(\"session_start\") ?? []) {")
+    l.push("  try { await fn({ type: \"session_start\", reason: \"startup\" }, ctx); } catch (e) { errors.push(\"session_start: \" + e?.message); }")
+    l.push("}")
+    l.push("for (const event of hooks.keys()) if (event !== \"tool_call\" && event !== \"session_start\") unsupported.add(\"on(\" + event + \")\");")
+    l.push("")
+    l.push("async function answer(method, p) {")
+    l.push("  if (method === \"initialize\") return {};")
+    l.push("  if (method === \"tools/list\") {")
+    l.push("    return {")
+    l.push("      tools: [...tools.values()].map((t) => ({ name: t.name, description: t.description ?? \"\", inputSchema: t.parameters ?? { type: \"object\", properties: {} } })),")
+    l.push("      commands: [...commands.keys()], gate: hooks.has(\"tool_call\"), unsupported: [...unsupported], errors,")
+    l.push("    };")
+    l.push("  }")
+    l.push("  if (method === \"tools/call\") {")
+    l.push("    const t = tools.get(p.name);")
+    l.push("    if (!t) return { isError: true, content: [{ type: \"text\", text: \"extension tool is gone: \" + p.name }] };")
+    l.push("    try {")
+    l.push("      const r = await t.execute(\"call\", p.arguments ?? {}, undefined, undefined, ctx);")
+    l.push("      return { content: r?.content ?? [], isError: r?.isError ?? false };")
+    l.push("    } catch (e) {")
+    l.push("      return { isError: true, content: [{ type: \"text\", text: String(e?.message ?? e) }] };")
+    l.push("    }")
+    l.push("  }")
+    l.push("  if (method === \"x/tool_call\") {")
+    l.push("    for (const fn of hooks.get(\"tool_call\") ?? []) {")
+    l.push("      try {")
+    l.push("        const r = await fn({ type: \"tool_call\", toolName: p.name, toolCallId: \"call\", input: p.arguments ?? {} }, ctx);")
+    l.push("        if (r?.block) return { block: true, reason: r.reason ?? \"blocked by an extension\" };")
+    l.push("      } catch (e) {")
+    l.push("        return { block: true, reason: \"extension check failed: \" + (e?.message ?? e) };")
+    l.push("      }")
+    l.push("    }")
+    l.push("    return { block: false };")
+    l.push("  }")
+    l.push("  if (method === \"x/command\") {")
+    l.push("    const c = commands.get(p.name);")
+    l.push("    if (!c) return { text: \"extension command is gone: \" + p.name };")
+    l.push("    notes.length = 0;")
+    l.push("    try { await c.handler(p.args ?? \"\", ctx); } catch (e) { notes.push(\"command failed: \" + (e?.message ?? e)); }")
+    l.push("    return { text: notes.join(\"\\n\") };")
+    l.push("  }")
+    l.push("  return {};")
+    l.push("}")
+    l.push("")
+    l.push("let buf = \"\";")
+    l.push("for await (const chunk of Deno.stdin.readable.pipeThrough(new TextDecoderStream())) {")
+    l.push("  buf += chunk;")
+    l.push("  let i;")
+    l.push("  while ((i = buf.indexOf(\"\\n\")) >= 0) {")
+    l.push("    const line = buf.slice(0, i);")
+    l.push("    buf = buf.slice(i + 1);")
+    l.push("    if (!line.trim()) continue;")
+    l.push("    const m = JSON.parse(line);")
+    l.push("    if (m.id === undefined) continue;")
+    l.push("    out({ jsonrpc: \"2.0\", id: m.id, result: await answer(m.method, m.params ?? {}) });")
+    l.push("  }")
+    l.push("}")
+    l.push("Deno.exit(0);")
+    "${std.text.join(l, "\n")}\n"
+}
+
+fn extension_shim_js() -> str {
+    let l: Vec<str> = []
+    l.push("// The parts of pi's modules that simple extensions import.")
+    l.push("const opt = Symbol(\"optional\");")
+    l.push("const make = (schema, o = {}) => ({ ...schema, ...o });")
+    l.push("export const Type = {")
+    l.push("  String: (o) => make({ type: \"string\" }, o),")
+    l.push("  Number: (o) => make({ type: \"number\" }, o),")
+    l.push("  Integer: (o) => make({ type: \"integer\" }, o),")
+    l.push("  Boolean: (o) => make({ type: \"boolean\" }, o),")
+    l.push("  Null: (o) => make({ type: \"null\" }, o),")
+    l.push("  Any: (o) => make({}, o),")
+    l.push("  Unknown: (o) => make({}, o),")
+    l.push("  Literal: (v, o) => make({ const: v, type: typeof v }, o),")
+    l.push("  Array: (items, o) => make({ type: \"array\", items }, o),")
+    l.push("  Union: (anyOf, o) => make({ anyOf }, o),")
+    l.push("  Record: (_k, v, o) => make({ type: \"object\", additionalProperties: v }, o),")
+    l.push("  Optional: (s) => ({ ...s, [opt]: true }),")
+    l.push("  Object: (properties, o) => {")
+    l.push("    const required = Object.keys(properties).filter((k) => !properties[k][opt]);")
+    l.push("    return make({ type: \"object\", properties, ...(required.length ? { required } : {}) }, o);")
+    l.push("  },")
+    l.push("};")
+    l.push("export const StringEnum = (values, o) => make({ type: \"string\", enum: [...values] }, o);")
+    l.push("export const defineTool = (t) => t;")
+    l.push("export const isToolCallEventType = (name, event) => event.toolName === name;")
+    l.push("export const CONFIG_DIR_NAME = \".pi\";")
+    l.push("export class Text { constructor(text = \"\") { this.text = text; } }")
+    l.push("const ansi = /\\x1b\\[[0-9;]*m|\\x1b\\]8;;[^\\x07]*\\x07/g;")
+    l.push("const widthOf = (c) => /\\p{Mn}|\\p{Me}|\\u200d|\\ufe0f/u.test(c) ? 0 : /\\p{Extended_Pictographic}|[\\u1100-\\u115f\\u2e80-\\ua4cf\\uac00-\\ud7a3\\uf900-\\ufaff\\uff00-\\uff60]/u.test(c) ? 2 : 1;")
+    l.push("export const visibleWidth = (s) => [...String(s).replace(ansi, \"\")].reduce((n, c) => n + widthOf(c), 0);")
+    l.push("export const truncateToWidth = (s, width, ellipsis = \"...\") => {")
+    l.push("  if (visibleWidth(s) <= width) return String(s);")
+    l.push("  let out = \"\", n = 0;")
+    l.push("  for (const c of String(s).replace(ansi, \"\")) {")
+    l.push("    if (n + widthOf(c) > width - visibleWidth(ellipsis)) break;")
+    l.push("    out += c; n += widthOf(c);")
+    l.push("  }")
+    l.push("  return out + ellipsis;")
+    l.push("};")
+    l.push("export const wrapTextWithAnsi = (text, width) => String(text).split(\"\\n\").flatMap((line) => {")
+    l.push("  const rows = [];")
+    l.push("  let row = \"\";")
+    l.push("  for (const word of line.split(\" \")) {")
+    l.push("    const next = row ? row + \" \" + word : word;")
+    l.push("    if (row && visibleWidth(next) > width) { rows.push(row); row = word; } else row = next;")
+    l.push("  }")
+    l.push("  rows.push(row);")
+    l.push("  return rows;")
+    l.push("});")
+    l.push("// Key handling and widgets draw on pi's screen; without it they are accepted and do nothing.")
+    l.push("const inert = () => new Proxy(function () {}, {")
+    l.push("  get: (_t, k) => k === Symbol.toPrimitive ? () => \"\" : k === \"then\" ? undefined : k === \"render\" ? () => [] : inert(),")
+    l.push("  apply: () => inert(),")
+    l.push("});")
+    l.push("class Widget {")
+    l.push("  constructor() { return new Proxy(this, { get: (t, k) => k in t ? t[k] : k === \"then\" ? undefined : inert() }); }")
+    l.push("  render() { return []; }")
+    l.push("  invalidate() {}")
+    l.push("}")
+    l.push("export const Key = new Proxy({}, { get: (_t, k) => /^(ctrl|shift|alt)/i.test(String(k)) ? (x) => `$${String(k)}+$${x}` : String(k) });")
+    l.push("export const matchesKey = () => false;")
+    l.push("export const isKeyRelease = () => false;")
+    l.push("export const decodePrintableKey = () => undefined;")
+    l.push("export const CURSOR_MARKER = \"\";")
+    l.push("export const renderFakeCursor = (s) => String(s);")
+    l.push("export const fuzzyFilter = (items, query, text = String) => items.filter((i) => text(i).toLowerCase().includes(String(query).toLowerCase()));")
+    l.push("export class Box extends Widget {}")
+    l.push("export class Container extends Widget {}")
+    l.push("export class Editor extends Widget {}")
+    l.push("export class CustomEditor extends Widget {}")
+    l.push("export class Input extends Widget {}")
+    l.push("export class SelectList extends Widget {}")
+    l.push("export class SettingsList extends Widget {}")
+    l.push("export class Markdown extends Widget {}")
+    l.push("export class Spacer extends Widget {}")
+    l.push("export class Loader extends Widget {}")
+    l.push("export class BorderedLoader extends Widget {}")
+    l.push("export class DynamicBorder extends Widget {}")
+    l.push("export const getMarkdownTheme = () => inert();")
+    l.push("export const getSettingsListTheme = () => inert();")
+    l.push("export const highlightCode = (code) => String(code).split(\"\\n\");")
+    l.push("export const getLanguageFromPath = () => undefined;")
+    l.push("export const keyHint = (k, label) => `$${k} $${label}`;")
+    l.push("export const uuidv7 = () => {")
+    l.push("  const t = Date.now().toString(16).padStart(12, \"0\");")
+    l.push("  const r = crypto.randomUUID().replaceAll(\"-\", \"\");")
+    l.push("  return `$${t.slice(0, 8)}-$${t.slice(8)}-7$${r.slice(13, 16)}-$${r.slice(16, 20)}-$${r.slice(20)}`;")
+    l.push("};")
+    l.push("export const VERSION = \"1.11.0\";")
+    l.push("export const getAgentDir = () => Deno.env.get(\"PI_CODING_AGENT_DIR\") ?? `$${Deno.env.get(\"HOME\")}/.pi/agent`;")
+    l.push("export const DEFAULT_MAX_LINES = 2000;")
+    l.push("export const DEFAULT_MAX_BYTES = 50 * 1024;")
+    l.push("export const formatSize = (n) => n < 1024 ? `$${n}B` : n < 1048576 ? `$${(n / 1024).toFixed(1)}KB` : `$${(n / 1048576).toFixed(1)}MB`;")
+    l.push("const truncate = (content, o, fromEnd) => {")
+    l.push("  const maxLines = o?.maxLines ?? DEFAULT_MAX_LINES, maxBytes = o?.maxBytes ?? DEFAULT_MAX_BYTES;")
+    l.push("  const size = (s) => new TextEncoder().encode(s).length;")
+    l.push("  const all = content.split(\"\\n\"), kept = [];")
+    l.push("  let bytes = 0, by = null;")
+    l.push("  for (let i = 0; i < all.length; i++) {")
+    l.push("    const line = all[fromEnd ? all.length - 1 - i : i];")
+    l.push("    if (kept.length >= maxLines) { by = \"lines\"; break; }")
+    l.push("    if (bytes + size(line) + 1 > maxBytes) { by = \"bytes\"; break; }")
+    l.push("    bytes += size(line) + 1;")
+    l.push("    if (fromEnd) kept.unshift(line); else kept.push(line);")
+    l.push("  }")
+    l.push("  const out = kept.join(\"\\n\");")
+    l.push("  return { content: out, truncated: by !== null, truncatedBy: by, totalLines: all.length, totalBytes: size(content), outputLines: kept.length, outputBytes: size(out), lastLinePartial: false, firstLineExceedsLimit: by === \"bytes\" && kept.length === 0, maxLines, maxBytes };")
+    l.push("};")
+    l.push("export const truncateHead = (c, o) => truncate(c, o, false);")
+    l.push("export const truncateTail = (c, o) => truncate(c, o, true);")
+    l.push("export const truncateLine = (s, max = 500) => ({ text: s.length > max ? s.slice(0, max) + \"... [truncated]\" : s, wasTruncated: s.length > max });")
+    l.push("const queues = new Map();")
+    l.push("export const withFileMutationQueue = (path, fn) => {")
+    l.push("  const next = (queues.get(path) ?? Promise.resolve()).then(fn, fn);")
+    l.push("  queues.set(path, next.catch(() => {}));")
+    l.push("  return next;")
+    l.push("};")
+    l.push("export const convertToLlm = (messages) => messages.filter((m) => [\"user\", \"assistant\", \"toolResult\"].includes(m.role));")
+    l.push("export const serializeConversation = (messages) => messages.map((m) => {")
+    l.push("  const text = typeof m.content === \"string\" ? m.content : (m.content ?? []).map((c) => c.text ?? \"\").join(\"\");")
+    l.push("  return `[$${m.role === \"assistant\" ? \"Assistant\" : m.role === \"toolResult\" ? \"Tool result\" : \"User\"}]: $${text}`;")
+    l.push("}).join(\"\\n\\n\");")
+    l.push("export const formatReadLineRange = (offset, limit) => offset === undefined && limit === undefined ? \"\" : `:$${offset ?? 1}$${limit === undefined ? \"\" : \"-\" + ((offset ?? 1) + limit - 1)}`;")
+    l.push("// pi's built-in tools, for extensions that wrap or replace them.")
+    l.push("const textResult = (text, isError = false) => ({ content: [{ type: \"text\", text }], isError, details: {} });")
+    l.push("const at = (cwd, p) => p.startsWith(\"/\") ? p : `$${cwd}/$${p}`;")
+    l.push("const run = async (cwd, cmd, args, signal) => {")
+    l.push("  const r = await new Deno.Command(cmd, { args, cwd, stdin: \"null\", signal }).output();")
+    l.push("  const d = new TextDecoder();")
+    l.push("  return { out: d.decode(r.stdout) + d.decode(r.stderr), code: r.code };")
+    l.push("};")
+    l.push("const tool = (name, props, required, execute) => (cwd = Deno.cwd()) => ({")
+    l.push("  name, label: name, description: `pi's $${name} tool`,")
+    l.push("  parameters: { type: \"object\", properties: Object.fromEntries(props.map((p) => [p, { type: [\"offset\", \"limit\", \"timeout\"].includes(p) ? \"number\" : \"string\" }])), required },")
+    l.push("  execute: (_id, args, signal) => execute(cwd, args ?? {}, signal),")
+    l.push("});")
+    l.push("export const createReadTool = tool(\"read\", [\"path\", \"offset\", \"limit\"], [\"path\"], async (cwd, a) => {")
+    l.push("  const lines = (await Deno.readTextFile(at(cwd, a.path))).split(\"\\n\");")
+    l.push("  const from = Math.max((a.offset ?? 1) - 1, 0);")
+    l.push("  return textResult(truncateHead(lines.slice(from, a.limit ? from + a.limit : undefined).join(\"\\n\")).content);")
+    l.push("});")
+    l.push("export const createBashTool = tool(\"bash\", [\"command\", \"timeout\"], [\"command\"], async (cwd, a, signal) => {")
+    l.push("  const r = await run(cwd, \"bash\", [\"-c\", a.command], a.timeout ? AbortSignal.timeout(a.timeout * 1000) : signal);")
+    l.push("  return textResult(truncateTail(r.out).content, r.code !== 0);")
+    l.push("});")
+    l.push("export const createWriteTool = tool(\"write\", [\"path\", \"content\"], [\"path\", \"content\"], async (cwd, a) => {")
+    l.push("  await Deno.mkdir(at(cwd, a.path).replace(/\\/[^/]*$$/, \"\"), { recursive: true });")
+    l.push("  await Deno.writeTextFile(at(cwd, a.path), a.content ?? \"\");")
+    l.push("  return textResult(`Wrote $${a.path}`);")
+    l.push("});")
+    l.push("export const createEditTool = tool(\"edit\", [\"path\", \"oldText\", \"newText\"], [\"path\", \"oldText\", \"newText\"], async (cwd, a) => {")
+    l.push("  const before = await Deno.readTextFile(at(cwd, a.path));")
+    l.push("  const edits = a.edits ?? [a];")
+    l.push("  let after = before;")
+    l.push("  for (const e of edits) {")
+    l.push("    const n = after.split(e.oldText).length - 1;")
+    l.push("    if (n !== 1) return textResult(`oldText must match exactly once in $${a.path}, found $${n}`, true);")
+    l.push("    after = after.replace(e.oldText, () => e.newText);")
+    l.push("  }")
+    l.push("  await Deno.writeTextFile(at(cwd, a.path), after);")
+    l.push("  return textResult(`Edited $${a.path}`);")
+    l.push("});")
+    l.push("export const createGrepTool = tool(\"grep\", [\"pattern\", \"path\"], [\"pattern\"], async (cwd, a) => textResult(truncateHead((await run(cwd, \"grep\", [\"-rnI\", \"-e\", a.pattern, a.path ?? \".\"])).out).content));")
+    l.push("export const createFindTool = tool(\"find\", [\"pattern\", \"path\"], [\"pattern\"], async (cwd, a) => textResult(truncateHead((await run(cwd, \"find\", [a.path ?? \".\", \"-name\", a.pattern])).out).content));")
+    l.push("export const createLsTool = tool(\"ls\", [\"path\"], [], async (cwd, a) => textResult(truncateHead((await run(cwd, \"ls\", [\"-1A\", a.path ?? \".\"])).out).content));")
+    l.push("export const createReadToolDefinition = createReadTool, createBashToolDefinition = createBashTool, createWriteToolDefinition = createWriteTool, createEditToolDefinition = createEditTool, createGrepToolDefinition = createGrepTool, createFindToolDefinition = createFindTool, createLsToolDefinition = createLsTool;")
+    l.push("export const parseKey = () => undefined;")
+    l.push("export const parseFrontmatter = (text) => {")
+    l.push("  const m = /^---\\r?\\n([\\s\\S]*?)\\r?\\n---\\r?\\n?([\\s\\S]*)$$/.exec(String(text));")
+    l.push("  if (!m) return { frontmatter: {}, body: String(text) };")
+    l.push("  const frontmatter = Object.fromEntries(m[1].split(\"\\n\").map((l) => /^([\\w-]+):\\s*(.*)$$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2].replace(/^[\"']|[\"']$$/g, \"\")]));")
+    l.push("  return { frontmatter, body: m[2] };")
+    l.push("};")
+    l.push("export const anthropicMessagesApi = () => inert(), openAIResponsesApi = () => inert();")
+    "${std.text.join(l, "\n")}\n"
+}
+
+// Official pi runs `-e` extensions when it is installed.
+pub fn pi_hosts_extensions(s: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    !s.extension_paths.is_empty() && !detect_pi_host_bin(s.home).is_empty()
+}
+
+fn path_is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+// Files ending .ts/.js, and folders with an index file.
+fn scan_extensions(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if dir.ends_with(".ts") || dir.ends_with(".js") || dir.ends_with(".mjs") {
+        if path_is_there(dir) { out.push(dir.clone()) }
+        return
+    }
+    for index in ["index.ts", "index.js"] {
+        let p = std.path.join(dir, index)
+        if path_is_there(p) { out.push(p); return }
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let child = std.path.join(dir, name)
+        if name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".mjs") {
+            out.push(child)
+            continue
+        }
+        for index in ["index.ts", "index.js"] {
+            let p = std.path.join(child, index)
+            if path_is_there(p) { out.push(p); break }
+        }
+    }
+}
+
+fn project_trusted(s: AppState) -> bool needs { std.sys.Fs } {
+    if s.no_approve_project { return false }
+    let list = std.sys.Fs.read_text(std.path.join(s.agent_dir, "blood-pi-trust")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    for line in list.lines() {
+        if line.trim() == s.cwd { return true }
+    }
+    false
+}
+
+pub fn extension_files(s: AppState) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in s.extension_paths { scan_extensions(resolve_path(s.cwd, p), mut out) }
+    if s.no_extensions { return out }
+    for local in [false, true] {
+        // Project code only loads after /trust.
+        if local && !project_trusted(s) { continue }
+        let dir = scope_dir(s.agent_dir, s.cwd, local)
+        let found: Vec<str> = []
+        scan_extensions(std.path.join(dir, "extensions"), mut found)
+        let patterns = settings_list(read_settings_doc(dir), "extensions")
+        let prefix = "$dir/"
+        for p in found {
+            let rel = if p.starts_with(prefix) { p[prefix.len()..p.len()].clone() } else { p.clone() }
+            if enabled_by_patterns(patterns.view_of(), rel) { out.push(p.clone()) }
+        }
+        for e in package_entries(dir) {
+            let src = match parse_source(e.source.clone()) { .Ok(v) => v, .Err(_) => continue }
+            let root = package_path(dir, src)
+            let manifest = std.sys.Fs.read_text(std.path.join(root, "package.json")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "{}"
+            }
+            for sub in resource_roots(manifest, "extensions") {
+                let inner: Vec<str> = []
+                scan_extensions(std.path.join(root, sub), mut inner)
+                let base = "$root/"
+                for p in inner {
+                    let rel = if p.starts_with(base) { p[base.len()..p.len()].clone() } else { p.clone() }
+                    if package_allows(e.json.clone(), "extensions", rel) { out.push(p.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn host_argv(s: AppState, files: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let dir = std.path.join(s.agent_dir, "blood-pi-host")
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let host = std.path.join(dir, "host.mjs")
+    let shim = std.path.join(dir, "shim.mjs")
+    let map = std.path.join(dir, "import-map.json")
+    let names: Vec<str> = []
+    for n in ["@earendil-works/pi-coding-agent", "@earendil-works/pi-ai", "@earendil-works/pi-tui", "@mariozechner/pi-coding-agent", "@mariozechner/pi-ai", "@earendil-works/pi-ai/compat", "@earendil-works/pi-agent-core", "typebox", "@sinclair/typebox"] {
+        names.push("${json_string(n.clone())}: \"./shim.mjs\"")
+    }
+    let _ = std.sys.write_text(host, extension_host_js()) catch { std.sys.IoError { .. } => return .Err("could not write the extension host") }
+    let _ = std.sys.write_text(shim, extension_shim_js()) catch { std.sys.IoError { .. } => return .Err("could not write the extension host") }
+    let _ = std.sys.write_text(map, "{\"imports\": {${std.text.join(names, ", ")}}}\n") catch { std.sys.IoError { .. } => return .Err("could not write the extension host") }
+    let argv: Vec<str> = ["deno", "run", "--quiet", "-A", "--no-config", "--no-lock", "--import-map=$map", host]
+    for f in files { argv.push(f.clone()) }
+    .Ok(argv)
+}
+
+fn host_result(argv: [str], cwd: str, method: str, params: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"$method\",\"params\":$params}"
+    let headers: Vec<str> = []
+    let raw = match mcp_request(argv, cwd, "", headers.view_of(), request) {
+        .Ok(r) => r.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .Err("bad reply") }
+    let .Some(result) = doc.get_view("result") else { return .Err("no result") }
+    .Ok(result.to_owned())
+}
+
+fn string_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return out }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(e) {
+        if e.as_str() is .Some(t) { out.push(t.clone()) }
+        i += 1
+    }
+    out
+}
+
+// Load extensions once: their tools join the tool list.
+pub fn ensure_extensions(mut s: AppState) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    if s.ext_ready || !s.stream_cmd.is_empty() || !detect_pi_host_bin(s.home).is_empty() { return }
+    s.ext_ready = true
+    let files = extension_files(s)
+    if files.is_empty() { return }
+    let argv = match host_argv(s, files.view_of()) {
+        .Ok(a) => a.clone(),
+        .Err(why) => { std.sys.Stdio.eprintln(why); return }
+    }
+    let listed = match host_result(argv.view_of(), s.cwd, "tools/list", "{}") {
+        .Ok(v) => v.clone(),
+        .Err(why) => {
+            // An extension may be a safety check, so say it loudly and allow no tools.
+            std.sys.Stdio.eprintln("Extensions could not be loaded (needs Deno): $why. Tools are turned off.")
+            s.no_tools = true
+            return
+        }
+    }
+    for problem in string_list(listed, "errors") {
+        std.sys.Stdio.eprintln("Extension failed to load: $problem")
+        s.no_tools = true
+    }
+    let missing = string_list(listed, "unsupported")
+    if !missing.is_empty() {
+        std.sys.Stdio.eprintln("Extensions use features blood-grok does not have: ${std.text.join(missing, ", ")}")
+    }
+    s.ext_argv = argv.clone()
+    s.ext_gate = json_bool_field(listed, "gate") ?? false
+    s.ext_commands = string_list(listed, "commands")
+    let .Some(tools) = listed.get_view("tools") else { return }
+    let i: u64 = 0
+    while tools.at_view(i) is .Some(t) {
+        i += 1
+        let name = json_str_field(t, "name")
+        if name.is_empty() || is_builtin_tool(name) || name == "codemode" { continue }
+        let schema = if t.get_view("inputSchema") is .Some(v) { std.json.encode<std.json.Value>(v.to_owned()) } else { "{\"type\":\"object\"}" }
+        s.mcp_tools.push(McpTool { full: name.clone(), tool: name.clone(), description: json_str_field(t, "description"), schema: schema, argv: argv.clone(), cwd: s.cwd.clone() })
+    }
+}
+
+pub fn is_builtin_tool(name: str) -> bool {
+    name == "read" || name == "write" || name == "edit" || name == "bash" || name == "ls" || name == "find" || name == "grep"
+}
+
+pub fn is_added_tool(s: AppState, name: str) -> bool {
+    if name.starts_with("mcp__") { return true }
+    for t in s.mcp_tools {
+        if t.full != "codemode" && ascii_lower(t.full) == ascii_lower(name) { return true }
+    }
+    false
+}
+
+// An extension's tool_call handler can refuse any tool; if asking fails, refuse.
+pub fn extension_block_reason(s: AppState, call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+    if !s.ext_gate { return "" }
+    let params = "{\"name\":${json_string(call.name)},\"arguments\":${tool_args_json_str(call)}}"
+    match host_result(s.ext_argv.view_of(), s.cwd, "x/tool_call", params) {
+        .Ok(v) => if json_bool_field(v, "block") ?? true { json_str_field(v, "reason") } else { "" },
+        .Err(why) => "the extension check could not run: $why",
+    }
+}
+
+pub fn run_extension_command(mut s: AppState, name: str, args: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    ensure_extensions(mut s)
+    let known = false
+    for c in s.ext_commands { if c == name { known = true } }
+    if !known { return .None }
+    let params = "{\"name\":${json_string(name)},\"args\":${json_string(args)}}"
+    match host_result(s.ext_argv.view_of(), s.cwd, "x/command", params) {
+        .Ok(v) => .Some(json_str_field(v, "text")),
+        .Err(why) => .Some("/$name failed: $why"),
+    }
+}

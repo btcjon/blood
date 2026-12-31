@@ -1,0 +1,106 @@
+namespace blood_pi
+
+// Frontmatter helpers, listings, reload and @file attachments.
+
+pub fn basename_no_ext(path: str) -> str {
+    let name = std.path.file_name(path) catch { NotFound { .. } => path.clone() }
+    if name.ends_with(".md") && name.len() > 3 {
+        return name[0..(name.len() - 3)].clone()
+    }
+    name
+}
+
+pub fn format_skills_list(skills: [SkillEntry]) -> str {
+    if skills.is_empty() {
+        return "No skills found (checked .pi/skills and <agent_dir>/skills)."
+    }
+    let out = "Skills (${skills.len()}):\n"
+    for sk in skills {
+        let d = if sk.description.is_empty() { "" } else { " — ${sk.description}" }
+        out.push("  /skill:${sk.name}$d  (${sk.path})\n")
+    }
+    out
+}
+
+pub fn format_prompts_list(templates: [PromptTemplate]) -> str {
+    if templates.is_empty() {
+        return "No prompt templates found (checked .pi/prompts and <agent_dir>/prompts)."
+    }
+    let out = "Prompt templates (${templates.len()}):\n"
+    for tpl in templates {
+        let d = if tpl.description.is_empty() { "" } else { " — ${tpl.description}" }
+        out.push("  /${tpl.name}$d  (${tpl.path})\n")
+    }
+    out
+}
+
+pub fn reload_project_resources(mut s: AppState) -> str needs { std.sys.Fs } {
+    s.context_files = if !s.no_context_files { find_context_files(s.cwd, s.agent_dir) } else { [] }
+    load_resources(mut s)
+    // SYSTEM.md files follow the folder and its trust.
+    let flag = s.prompt_flag.clone()
+    let appends = s.append_flags.clone()
+    load_prompt_overrides(mut s, flag, appends.view_of())
+    refresh_system_prompt(mut s)
+    "Reloaded: ${s.context_files.len()} context files, ${s.skills.len()} skills, ${s.prompt_templates.len()} prompt templates."
+}
+
+// Resolve --append-system-prompt entries: if an entry points to an existing readable
+// file (resolved relative to cwd), append its contents; otherwise append literal text.
+pub fn resolve_append_system_prompt(cwd: str, items: [str]) -> str needs { std.sys.Fs } {
+    let out = ""
+    for item in items {
+        let trimmed = item.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let full = resolve_path(cwd, trimmed)
+        let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        let chunk = if exists {
+            std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => item.clone()
+            }
+        } else {
+            item.clone()
+        }
+        if !chunk.trim().is_empty() {
+            out.push("\n\n")
+            out.push(chunk.trim())
+        }
+    }
+    out
+}
+
+// Expand CLI @file attachments into <file name="...">...</file> blocks ahead of the prompt.
+// Fails with an explicit error if any attachment is missing or unreadable.
+pub fn expand_at_files(cwd: str, files: [str], prompt: str) -> Result<str, str> needs { std.sys.Fs } {
+    if files.is_empty() {
+        return .Ok(prompt.clone())
+    }
+    let out = ""
+    for rel in files {
+        let full = resolve_path(cwd, rel)
+        let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return .Err("error: attachment file not found: '$rel'")
+        }
+        let content = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { kind, .. } => return .Err("error: could not read attachment '$rel': ${kind.message()}"),
+            std.Malformed { .. } => return .Err("error: attachment '$rel' is not valid UTF-8 text"),
+        }
+        if !out.is_empty() {
+            out.push("\n\n")
+        }
+        out.push("<file name=\"$rel\">\n")
+        out.push(content)
+        if !content.ends_with("\n") {
+            out.push("\n")
+        }
+        out.push("</file>")
+    }
+    if !prompt.is_empty() {
+        out.push("\n\n")
+        out.push(prompt)
+    }
+    .Ok(out)
+}

@@ -1,0 +1,679 @@
+namespace blood_pi
+
+@derive(Eq, Show)
+pub enum StreamEvent {
+    TextDelta { text: str },
+    ThinkingDelta { text: str },
+    ToolStart { index: u64, id: str, name: str },
+    ToolArgsDelta { index: u64, delta: str },
+    ToolDone { index: u64 },
+    Usage { tokens_in: u64, tokens_out: u64 },
+    Error { message: str },
+    Done { stop_reason: str },
+}
+
+@derive(Eq, Show)
+pub struct PartialToolCall {
+    pub index: u64,
+    pub id: str = "",
+    pub name: str = "",
+    pub args_buf: str = "",
+}
+
+pub struct StreamState {
+    pub provider: str,
+    pub text: str = "",
+    pub thinking: str = "",
+    pub pending_tools: Vec<PartialToolCall>,
+    pub raw_fallback: str = "",
+    pub line_buf: str = "",
+    pub current_event: str = "",
+    pub tokens_in: u64 = 0,
+    pub tokens_out: u64 = 0,
+    pub stop_reason: str = "",
+    pub is_error: bool = false,
+    pub error_message: str = "",
+    pub cancelled: bool = false,
+    pub done: bool = false,
+    pub saw_sse: bool = false,
+    pub chunk_count: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    // Finished replay items (JSON text) and the thinking block being read.
+    pub sig_items: Vec<str>,
+    pub sig_field: str = "",
+    pub block_index: u64 = 0,
+    pub block_open: bool = false,
+    pub block_text: str = "",
+    pub block_sig: str = "",
+    pub text_sig: str = "",
+}
+
+pub fn StreamState.new(provider: str) -> StreamState {
+    StreamState {
+        provider: provider.clone(),
+        pending_tools: [],
+        sig_items: [],
+    }
+}
+
+pub fn cancel_stream(mut st: StreamState) {
+    st.cancelled = true
+    st.stop_reason = "cancelled"
+    st.done = true
+}
+
+pub fn find_partial_tool(tools: [PartialToolCall], index: u64) -> Option<u64> {
+    for i in 0..tools.len() {
+        if tools[i].index == index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ensure_partial_tool(mut st: StreamState, index: u64) -> u64 {
+    if find_partial_tool(st.pending_tools.view_of(), index) is .Some(pos) {
+        return pos
+    }
+    let pos = st.pending_tools.len()
+    st.pending_tools.push(PartialToolCall { index })
+    pos
+}
+
+pub fn feed_anthropic_event(mut st: StreamState, data: str, mut events: Vec<StreamEvent>) {
+    let doc = std.json.Value.parse(data) catch {
+        std.json.Bad { .. } => {
+            st.is_error = true
+            st.error_message = "malformed Anthropic SSE JSON"
+            events.push(.Error { message: st.error_message.clone() })
+            return
+        }
+    }
+    let typ = json_str_field(doc, "type")
+    let effective = if !typ.is_empty() { typ } else { st.current_event.clone() }
+    match effective {
+        "message_start" => {
+            if doc.get_view("message") is .Some(msg) {
+                if msg.get_view("usage") is .Some(u) {
+                    let tin = json_u64_field(u, "input_tokens")
+                    let tout = json_u64_field(u, "output_tokens")
+                    if tin > 0 { st.tokens_in = tin }
+                    if tout > 0 { st.tokens_out = tout }
+                    st.cache_read = json_u64_field(u, "cache_read_input_tokens")
+                    st.cache_write = json_u64_field(u, "cache_creation_input_tokens")
+                    events.push(.Usage { tokens_in: st.tokens_in, tokens_out: st.tokens_out })
+                }
+            }
+        }
+        "content_block_start" => {
+            let idx = json_u64_field(doc, "index")
+            if doc.get_view("content_block") is .Some(cb) {
+                let ctype = json_str_field(cb, "type")
+                if ctype == "tool_use" {
+                    let id = json_str_field(cb, "id")
+                    let name = json_str_field(cb, "name")
+                    let pos = ensure_partial_tool(mut st, idx)
+                    st.pending_tools[pos].id = id.clone()
+                    st.pending_tools[pos].name = name.clone()
+                    st.pending_tools[pos].args_buf = ""
+                    events.push(.ToolStart { index: idx, id, name })
+                } else if ctype == "thinking" {
+                    st.block_index = idx
+                    st.block_open = true
+                    st.block_text = json_str_field(cb, "thinking")
+                    st.block_sig = json_str_field(cb, "signature")
+                } else if ctype == "redacted_thinking" {
+                    st.sig_items.push("{\"type\":\"redacted_thinking\",\"data\":${json_string(json_str_field(cb, "data"))}}")
+                }
+            }
+        }
+        "content_block_delta" => {
+            let idx = json_u64_field(doc, "index")
+            if doc.get_view("delta") is .Some(delta) {
+                let dtype = json_str_field(delta, "type")
+                if dtype == "text_delta" {
+                    let t = json_str_field(delta, "text")
+                    if !t.is_empty() {
+                        st.text.push(t)
+                        events.push(.TextDelta { text: t })
+                    }
+                } else if dtype == "thinking_delta" {
+                    let th = json_str_field(delta, "thinking")
+                    if !th.is_empty() {
+                        st.thinking.push(th)
+                        st.block_text.push(th)
+                        events.push(.ThinkingDelta { text: th })
+                    }
+                } else if dtype == "signature_delta" {
+                    st.block_sig.push(json_str_field(delta, "signature"))
+                } else if dtype == "input_json_delta" {
+                    let partial = json_str_field(delta, "partial_json")
+                    if !partial.is_empty() {
+                        let pos = ensure_partial_tool(mut st, idx)
+                        st.pending_tools[pos].args_buf.push(partial)
+                        events.push(.ToolArgsDelta { index: idx, delta: partial })
+                    }
+                }
+            }
+        }
+        "content_block_stop" => {
+            let idx = json_u64_field(doc, "index")
+            if st.block_open && st.block_index == idx {
+                st.block_open = false
+                if !st.block_sig.is_empty() {
+                    st.sig_items.push("{\"type\":\"thinking\",\"thinking\":${json_string(st.block_text.clone())},\"signature\":${json_string(st.block_sig.clone())}}")
+                }
+            }
+            if find_partial_tool(st.pending_tools.view_of(), idx).is_some() {
+                events.push(.ToolDone { index: idx })
+            }
+        }
+        "message_delta" => {
+            if doc.get_view("delta") is .Some(d) {
+                let sr = json_str_field(d, "stop_reason")
+                if !sr.is_empty() { st.stop_reason = sr }
+            }
+            if doc.get_view("usage") is .Some(u) {
+                let tout = json_u64_field(u, "output_tokens")
+                if tout > 0 { st.tokens_out = tout }
+                let tin = json_u64_field(u, "input_tokens")
+                if tin > 0 { st.tokens_in = tin }
+                let cr = json_u64_field(u, "cache_read_input_tokens")
+                if cr > 0 { st.cache_read = cr }
+                let cw = json_u64_field(u, "cache_creation_input_tokens")
+                if cw > 0 { st.cache_write = cw }
+                events.push(.Usage { tokens_in: st.tokens_in, tokens_out: st.tokens_out })
+            }
+        }
+        "message_stop" => {
+            st.done = true
+            events.push(.Done { stop_reason: st.stop_reason.clone() })
+        }
+        "error" => {
+            let msg = if doc.get_view("error") is .Some(eobj) {
+                let m = json_str_field(eobj, "message")
+                if m.is_empty() { eobj.encode() } else { m }
+            } else {
+                json_str_field(doc, "message")
+            }
+            st.is_error = true
+            st.error_message = "Anthropic stream error: $msg"
+            st.done = true
+            events.push(.Error { message: st.error_message.clone() })
+        }
+        _ => ()
+    }
+}
+
+pub fn feed_openai_event(mut st: StreamState, data: str, mut events: Vec<StreamEvent>) {
+    if data.trim() == "[DONE]" {
+        st.done = true
+        events.push(.Done { stop_reason: st.stop_reason.clone() })
+        return
+    }
+    let doc = std.json.Value.parse(data) catch {
+        std.json.Bad { .. } => {
+            st.is_error = true
+            st.error_message = "malformed OpenAI SSE JSON"
+            events.push(.Error { message: st.error_message.clone() })
+            return
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let m = json_str_field(err_obj, "message")
+        let msg = if m.is_empty() { err_obj.encode() } else { m }
+        st.is_error = true
+        st.error_message = "OpenAI stream error: $msg"
+        st.done = true
+        events.push(.Error { message: st.error_message.clone() })
+        return
+    }
+    if doc.get_view("usage") is .Some(u) {
+        let (tin, cr, cw) = openai_prompt_usage(u.to_owned())
+        let tout = json_u64_field(u, "completion_tokens")
+        st.cache_read = cr
+        st.cache_write = cw
+        if tin > 0 { st.tokens_in = tin }
+        if tout > 0 { st.tokens_out = tout }
+        events.push(.Usage { tokens_in: st.tokens_in, tokens_out: st.tokens_out })
+    }
+    if doc.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            let sr = json_str_field(c0, "finish_reason")
+            if !sr.is_empty() { st.stop_reason = sr }
+            if c0.get_view("delta") is .Some(delta) {
+                let reasoning = ""
+                for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+                    reasoning = json_str_field(delta, field)
+                    if !reasoning.is_empty() {
+                        if st.sig_field.is_empty() { st.sig_field = field.clone() }
+                        break
+                    }
+                }
+                if !reasoning.is_empty() {
+                    st.thinking.push(reasoning)
+                    events.push(.ThinkingDelta { text: reasoning })
+                }
+                let content = json_str_field(delta, "content")
+                if !content.is_empty() {
+                    st.text.push(content)
+                    events.push(.TextDelta { text: content })
+                }
+                if delta.get_view("tool_calls") is .Some(tcs) {
+                    for i in 0..tcs.len() {
+                        let .Some(tc) = tcs.at_view(i) else { continue }
+                        let idx = json_u64_field(tc, "index")
+                        let pos = ensure_partial_tool(mut st, idx)
+                        let id = json_str_field(tc, "id")
+                        if !id.is_empty() {
+                            st.pending_tools[pos].id = id.clone()
+                        }
+                        if tc.get_view("function") is .Some(fn_obj) {
+                            let name = json_str_field(fn_obj, "name")
+                            if !name.is_empty() {
+                                st.pending_tools[pos].name = name.clone()
+                                events.push(.ToolStart {
+                                    index: idx,
+                                    id: st.pending_tools[pos].id.clone(),
+                                    name,
+                                })
+                            }
+                            let args_delta = json_str_field(fn_obj, "arguments")
+                            if !args_delta.is_empty() {
+                                st.pending_tools[pos].args_buf.push(args_delta)
+                                events.push(.ToolArgsDelta { index: idx, delta: args_delta })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn feed_gemini_event(mut st: StreamState, data: str, mut events: Vec<StreamEvent>) {
+    let doc = std.json.Value.parse(data) catch {
+        std.json.Bad { .. } => {
+            st.is_error = true
+            st.error_message = "malformed Gemini SSE JSON"
+            events.push(.Error { message: st.error_message.clone() })
+            return
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let m = json_str_field(err_obj, "message")
+        let msg = if m.is_empty() { err_obj.encode() } else { m }
+        st.is_error = true
+        st.error_message = "Gemini stream error: $msg"
+        st.done = true
+        events.push(.Error { message: st.error_message.clone() })
+        return
+    }
+    if doc.get_view("candidates") is .Some(cands) {
+        if cands.at_view(0) is .Some(c0) {
+            let sr = json_str_field(c0, "finishReason")
+            if !sr.is_empty() { st.stop_reason = sr }
+            if c0.get_view("content") is .Some(content) {
+                if content.get_view("parts") is .Some(parts) {
+                    for i in 0..parts.len() {
+                        let .Some(pt) = parts.at_view(i) else { continue }
+                        let signature = json_str_field(pt, "thoughtSignature")
+                        let thought = json_bool_field(pt.to_owned(), "thought") ?? false
+                        if pt.get_view("text") is .Some(tv) {
+                            let t = tv.as_str() ?? ""
+                            if thought {
+                                if !signature.is_empty() { st.block_sig = signature.clone() }
+                                if !t.is_empty() {
+                                    st.thinking.push(t)
+                                    events.push(.ThinkingDelta { text: t })
+                                }
+                                continue
+                            }
+                            if !signature.is_empty() { st.text_sig = signature.clone() }
+                            if !t.is_empty() {
+                                st.text.push(t)
+                                events.push(.TextDelta { text: t })
+                            }
+                        }
+                        if pt.get_view("functionCall") is .Some(fc) {
+                            let name = json_str_field(fc, "name")
+                            let idx = st.pending_tools.len()
+                            let own = json_str_field(fc, "id")
+                            let id = if own.is_empty() { "gem-call-$idx" } else { own }
+                            if !signature.is_empty() { st.sig_items.push("${json_string(id.clone())}:${json_string(signature.clone())}") }
+                            let pos = ensure_partial_tool(mut st, idx)
+                            st.pending_tools[pos].id = id.clone()
+                            st.pending_tools[pos].name = name.clone()
+                            events.push(.ToolStart { index: idx, id, name })
+                            if fc.get_view("args") is .Some(args_val) {
+                                let enc = args_val.encode()
+                                st.pending_tools[pos].args_buf = enc.clone()
+                                events.push(.ToolArgsDelta { index: idx, delta: enc })
+                            }
+                            events.push(.ToolDone { index: idx })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if doc.get_view("usageMetadata") is .Some(u) {
+        let cached = json_u64_field(u, "cachedContentTokenCount")
+        let prompt = json_u64_field(u, "promptTokenCount")
+        let tin: u64 = if prompt > cached { prompt - cached } else { 0 }
+        let tout = json_u64_field(u, "candidatesTokenCount") + json_u64_field(u, "thoughtsTokenCount")
+        st.cache_read = cached
+        if tin > 0 { st.tokens_in = tin }
+        if tout > 0 { st.tokens_out = tout }
+        events.push(.Usage { tokens_in: st.tokens_in, tokens_out: st.tokens_out })
+    }
+}
+
+pub fn feed_sse_line(mut st: StreamState, raw_line: str) -> Vec<StreamEvent> {
+    let events: Vec<StreamEvent> = []
+    if st.cancelled || st.done {
+        return events
+    }
+    let line = raw_line.trim()
+    if line.is_empty() {
+        st.current_event = ""
+        return events
+    }
+    if line.starts_with(":") {
+        // SSE comment / keepalive
+        return events
+    }
+    if line.starts_with("event:") {
+        st.saw_sse = true
+        st.current_event = line[6..line.len()].trim()
+        return events
+    }
+    if line.starts_with("data:") {
+        st.saw_sse = true
+        st.chunk_count += 1
+        let data = line[5..line.len()].trim()
+        match st.provider {
+            "anthropic" => feed_anthropic_event(mut st, data, mut events),
+            "google" => feed_gemini_event(mut st, data, mut events),
+            "responses" => feed_responses_event(mut st, data, mut events),
+            _ => feed_openai_event(mut st, data, mut events),
+        }
+        return events
+    }
+    // Accumulate non-SSE body for clean fallback (e.g. plain JSON error response)
+    st.raw_fallback.push(raw_line)
+    st.raw_fallback.push("\n")
+    events
+}
+
+pub fn feed_sse_chunk(mut st: StreamState, chunk: str) -> Vec<StreamEvent> {
+    let all_events: Vec<StreamEvent> = []
+    if st.cancelled || st.done {
+        return all_events
+    }
+    st.line_buf.push(chunk)
+    while true {
+        let nl = st.line_buf.find("\n") catch { NotFound { .. } => break }
+        let line = st.line_buf[0..nl].clone()
+        st.line_buf = st.line_buf[(nl + 1)..st.line_buf.len()].clone()
+        let evs = feed_sse_line(mut st, line)
+        for ev in move evs {
+            all_events.push(move ev)
+        }
+        if st.cancelled || st.done {
+            break
+        }
+    }
+    all_events
+}
+
+pub fn finalize_stream(mut st: StreamState) -> ProviderReply {
+    if !st.line_buf.trim().is_empty() && !st.cancelled && !st.done {
+        let tail = st.line_buf.clone()
+        st.line_buf = ""
+        let _ = feed_sse_line(mut st, tail)
+    }
+    if !st.saw_sse && !st.raw_fallback.trim().is_empty() {
+        return match st.provider {
+            "anthropic" => parse_anthropic_response(st.raw_fallback),
+            "google" => parse_gemini_response(st.raw_fallback),
+            "responses" => parse_responses_response(st.raw_fallback),
+            _ => parse_openai_response(st.raw_fallback),
+        }
+    }
+    if st.is_error {
+        return ProviderReply {
+            thinking: st.thinking.clone(),
+            text: if st.error_message.is_empty() { st.text.clone() } else { st.error_message.clone() },
+            tokens_in: st.tokens_in,
+            tokens_out: st.tokens_out,
+            stop_reason: if st.stop_reason.is_empty() { "error" } else { st.stop_reason.clone() },
+            is_error: true,
+        }
+    }
+    if st.cancelled {
+        // Never return partial or incomplete tool calls when cancelled.
+        return ProviderReply {
+            thinking: st.thinking.clone(),
+            text: st.text.clone(),
+            tool_calls: [],
+            tokens_in: st.tokens_in,
+            tokens_out: st.tokens_out,
+            stop_reason: "cancelled",
+            is_error: false,
+        }
+    }
+    let calls: Vec<ToolCall> = []
+    for pt in st.pending_tools {
+        if pt.name.is_empty() {
+            continue
+        }
+        let raw_args = if pt.args_buf.trim().is_empty() { "{}" } else { pt.args_buf.clone() }
+        let args_val = std.json.Value.parse(raw_args) catch {
+            std.json.Bad { .. } => return ProviderReply {
+                thinking: st.thinking.clone(),
+                text: "error: invalid tool_call JSON arguments for '${pt.name}': $raw_args",
+                tokens_in: st.tokens_in,
+                tokens_out: st.tokens_out,
+                stop_reason: "error",
+                is_error: true,
+            }
+        }
+        calls.push(tool_call_from_json(pt.id, pt.name, args_val))
+    }
+    ProviderReply {
+        thinking: st.thinking.clone(),
+        text: st.text.clone(),
+        tool_calls: calls,
+        cache_read: st.cache_read,
+        cache_write: st.cache_write,
+        signature: stream_signature(st),
+        tokens_in: st.tokens_in,
+        tokens_out: st.tokens_out,
+        stop_reason: st.stop_reason.clone(),
+        is_error: false,
+    }
+}
+
+// Input tokens without the cached part, then cache reads and writes.
+pub fn openai_prompt_usage(u: std.json.Value) -> (u64, u64, u64) {
+    let prompt = json_u64_field(u, "prompt_tokens")
+    let read: u64 = 0
+    let write: u64 = 0
+    if u.get_view("prompt_tokens_details") is .Some(d) {
+        read = json_u64_field(d, "cached_tokens")
+        write = json_u64_field(d, "cache_write_tokens")
+    }
+    if read == 0 { read = json_u64_field(u, "prompt_cache_hit_tokens") }
+    let tin: u64 = if prompt > read + write { prompt - read - write } else { 0 }
+    (tin, read, write)
+}
+
+fn stream_signature(st: StreamState) -> str {
+    match st.provider {
+        "google" => {
+            if st.block_sig.is_empty() && st.text_sig.is_empty() && st.sig_items.is_empty() { return "" }
+            "{\"thinking\":${json_string(st.block_sig.clone())},\"text\":${json_string(st.text_sig.clone())},\"calls\":{${std.text.join(st.sig_items.clone(), ",")}}}"
+        }
+        "openai" => st.sig_field.clone(),
+        _ => {
+            if st.sig_items.is_empty() { "" } else { "[${std.text.join(st.sig_items.clone(), ",")}]" }
+        }
+    }
+}
+
+fn responses_usage(mut st: StreamState, response: std.json.Value) {
+    let .Some(u) = response.get_view("usage") else { return }
+    let total = json_u64_field(u, "input_tokens")
+    let cached: u64 = 0
+    let written: u64 = 0
+    if u.get_view("input_tokens_details") is .Some(d) {
+        cached = json_u64_field(d, "cached_tokens")
+        written = json_u64_field(d, "cache_write_tokens")
+    }
+    st.tokens_in = if total > cached + written { total - cached - written } else { 0 }
+    st.tokens_out = json_u64_field(u, "output_tokens")
+    st.cache_read = cached
+    st.cache_write = written
+}
+
+// A finished output item: reasoning is kept for replay, calls get final arguments.
+fn responses_item(mut st: StreamState, item: std.json.Value, index: u64, mut events: Vec<StreamEvent>) {
+    let kind = json_str_field(item, "type")
+    if kind == "reasoning" {
+        st.sig_items.push(std.json.encode<std.json.Value>(item.clone()))
+        return
+    }
+    if kind == "function_call" {
+        let pos = ensure_partial_tool(mut st, index)
+        let item_id = json_str_field(item, "id")
+        let call_id = json_str_field(item, "call_id")
+        st.pending_tools[pos].id = if item_id.is_empty() { call_id } else { "$call_id|$item_id" }
+        st.pending_tools[pos].name = json_str_field(item, "name")
+        let args = json_str_field(item, "arguments")
+        if !args.is_empty() { st.pending_tools[pos].args_buf = args }
+        events.push(.ToolDone { index: index })
+    }
+}
+
+pub fn feed_responses_event(mut st: StreamState, data: str, mut events: Vec<StreamEvent>) {
+    if data.trim() == "[DONE]" {
+        st.done = true
+        events.push(.Done { stop_reason: st.stop_reason.clone() })
+        return
+    }
+    let doc = std.json.Value.parse(data) catch {
+        std.json.Bad { .. } => {
+            st.is_error = true
+            st.error_message = "malformed OpenAI SSE JSON"
+            events.push(.Error { message: st.error_message.clone() })
+            return
+        }
+    }
+    let kind = json_str_field(doc, "type")
+    let index = json_u64_field(doc, "output_index")
+    match kind {
+        "response.output_item.added" => {
+            if doc.get_view("item") is .Some(item) {
+                if json_str_field(item, "type") == "function_call" {
+                    let pos = ensure_partial_tool(mut st, index)
+                    let item_id = json_str_field(item, "id")
+                    let call_id = json_str_field(item, "call_id")
+                    st.pending_tools[pos].id = if item_id.is_empty() { call_id } else { "$call_id|$item_id" }
+                    st.pending_tools[pos].name = json_str_field(item, "name")
+                    events.push(.ToolStart { index: index, id: st.pending_tools[pos].id.clone(), name: st.pending_tools[pos].name.clone() })
+                }
+            }
+        }
+        "response.output_text.delta" | "response.refusal.delta" => {
+            let t = json_str_field(doc, "delta")
+            if !t.is_empty() {
+                st.text.push(t)
+                events.push(.TextDelta { text: t })
+            }
+        }
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            let t = json_str_field(doc, "delta")
+            if !t.is_empty() {
+                st.thinking.push(t)
+                events.push(.ThinkingDelta { text: t })
+            }
+        }
+        "response.reasoning_summary_part.done" => {
+            st.thinking.push("\n\n")
+            events.push(.ThinkingDelta { text: "\n\n" })
+        }
+        "response.function_call_arguments.delta" => {
+            let t = json_str_field(doc, "delta")
+            let pos = ensure_partial_tool(mut st, index)
+            st.pending_tools[pos].args_buf.push(t)
+            events.push(.ToolArgsDelta { index: index, delta: t })
+        }
+        "response.output_item.done" => {
+            if doc.get_view("item") is .Some(item) { responses_item(mut st, item.to_owned(), index, mut events) }
+        }
+        "response.completed" | "response.done" | "response.incomplete" => {
+            if doc.get_view("response") is .Some(r) {
+                responses_usage(mut st, r.to_owned())
+                st.stop_reason = if kind == "response.incomplete" { "length" } else if st.pending_tools.is_empty() { "stop" } else { "tool_calls" }
+            }
+            st.done = true
+            events.push(.Done { stop_reason: st.stop_reason.clone() })
+        }
+        "response.failed" | "error" => {
+            let msg = ""
+            if doc.get_view("response") is .Some(r) {
+                if r.get_view("error") is .Some(e) { msg = "${json_str_field(e, "code")}: ${json_str_field(e, "message")}" }
+            }
+            if msg.is_empty() { msg = json_str_field(doc, "message") }
+            if msg.is_empty() {
+                if doc.get_view("error") is .Some(e) { msg = json_str_field(e, "message") }
+            }
+            st.is_error = true
+            st.error_message = "OpenAI stream error: $msg"
+            st.done = true
+            events.push(.Error { message: st.error_message.clone() })
+        }
+        _ => {
+            if doc.get_view("error") is .Some(e) {
+                st.is_error = true
+                st.error_message = "OpenAI stream error: ${json_str_field(e, "message")}"
+                st.done = true
+                events.push(.Error { message: st.error_message.clone() })
+            }
+        }
+    }
+}
+
+// A reply that arrived as one JSON body instead of a stream.
+pub fn parse_responses_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply { text: "error: invalid JSON from OpenAI: ${truncate_text(raw, 200)}", is_error: true }
+    }
+    if doc.get_view("error") is .Some(e) {
+        let msg = json_str_field(e, "message")
+        if !msg.is_empty() { return ProviderReply { text: "OpenAI API error: $msg", is_error: true } }
+    }
+    let st = StreamState.new("responses")
+    let events: Vec<StreamEvent> = []
+    if doc.get_view("output") is .Some(items) {
+        for i in 0..items.len() {
+            let .Some(item) = items.at_view(i) else { continue }
+            if json_str_field(item, "type") == "message" {
+                if item.get_view("content") is .Some(parts) {
+                    for j in 0..parts.len() {
+                        let .Some(part) = parts.at_view(j) else { continue }
+                        st.text.push(json_str_field(part, "text"))
+                    }
+                }
+            } else {
+                responses_item(mut st, item.to_owned(), i, mut events)
+            }
+        }
+    }
+    responses_usage(mut st, doc.clone())
+    st.saw_sse = true
+    st.done = true
+    finalize_stream(mut st)
+}

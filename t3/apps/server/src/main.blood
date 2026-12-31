@@ -1,0 +1,928 @@
+namespace server
+
+fn run_demo(state_dir: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { orchestrator.OrchestratorError, std.sys.IoError } {
+    let reg = providers.ProviderRegistry.with_defaults()
+    reg.probe_local()
+
+    let sink = orchestrator.EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "demo-create-1"
+        thread_id: "thr-demo"
+        workspace_path: "."
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "demo-msg-1"
+        thread_id: "thr-demo"
+        body: "Port the orchestrator boundary to Blood"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordStep {
+        command_id: "demo-step-1"
+        thread_id: "thr-demo"
+        step_id: "step-1"
+        kind: "tool_call"
+        summary: "inspected packages/orchestrator"
+        inline_work_output: false
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordAssistantMessage {
+        command_id: "demo-asst-1"
+        thread_id: "thr-demo"
+        provider_instance_id: "inst-claude-default"
+        body: "Done—EventSink commits events, projections, receipts, and outbox effects together."
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.SwitchProvider {
+        command_id: "demo-switch-1"
+        thread_id: "thr-demo"
+        provider_instance_id: "inst-codex-default"
+    })?
+    let handoff = providers.build_handoff_context(sink.messages_for("thr-demo").view_of(), 8)
+    let _ = sink.handle(move contracts.ThreadCommand.StopThread {
+        command_id: "demo-stop-1"
+        thread_id: "thr-demo"
+    })?
+    let control_done = sink.drain_lane(.Control)
+    let pruned = sink.prune_old_steps(0)
+    sink.save_to_dir(state_dir)?
+
+    let reloaded = orchestrator.EventSink.load_from_dir(state_dir)?
+    let rt = client_runtime.ClientRuntime.new()
+    rt.connect("local")
+    for ev in reloaded.events_since(0) {
+        try {
+            rt.apply_event("local", ev)?
+        } catch {
+            client_runtime.ClientError.EnvironmentUnavailable | client_runtime.ClientError.EnvironmentNotFound => ()
+        }
+    }
+
+    std.sys.Stdio.write_out(
+        "blood-t3 demo ok: providers=${reg.instances.len()}, events=${reloaded.events.len()}, control_drained=${control_done}, steps_pruned=${pruned}, client_threads=${rt.envs[0].threads.len()}, handoff_bytes=${handoff.len()}\n",
+    )?
+}
+
+fn check_providers() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let reg = providers.ProviderRegistry.with_defaults()
+    reg.probe_local()
+    for inst in reg.instances {
+        let status = if inst.available { "found" } else { "missing" }
+        std.sys.Stdio.write_out("${inst.instance_id}\t${inst.executable}\t${status}\n")?
+    }
+}
+
+fn list_threads(sink: orchestrator.EventSink) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if sink.projections.len() == 0 {
+        std.sys.Stdio.write_out("no threads\n")?
+        return
+    }
+    for p in sink.projections {
+        std.sys.Stdio.write_out(
+            "${p.thread_id}\t${p.status}\t${p.provider_instance_id}\tmsgs=${p.message_count}\tseq=${p.last_seq}\t${p.workspace_path}\n",
+        )?
+    }
+}
+
+fn list_events(sink: orchestrator.EventSink, since_seq: u64) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let evs = sink.events_since(since_seq)
+    if evs.len() == 0 {
+        std.sys.Stdio.write_out("no events after seq=$since_seq\n")?
+        return
+    }
+    for ev in evs {
+        std.sys.Stdio.write_out("${ev.seq()}\t$ev\n")?
+    }
+}
+
+fn tx_handle(
+    state_dir: str,
+    move cmd: contracts.ThreadCommand,
+) -> contracts.CommandReceipt needs { std.sys.Fs } fails { orchestrator.OrchestratorError } {
+    orchestrator.apply_and_persist(state_dir, move cmd)?
+}
+
+fn run_stdio_rpc(state_dir: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { orchestrator.OrchestratorError, std.sys.IoError } {
+    let _ = orchestrator.with_state_tx<u64>(state_dir, { mut sink =>
+        .Ok(sink.retire_lost_provider_effects())
+    })?
+    // Read until end of input, answering each complete line as soon as it arrives.
+    let buf = std.bytes.Bytes.new()
+    let eof = false
+    while !eof {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        eof = n == 0
+        loop {
+            let end: u64 = buf.len()
+            let found = false
+            let view = buf.view_of()
+            for i in 0..view.len() {
+                if view[i] == 10 {
+                    end = i
+                    found = true
+                    break
+                }
+            }
+            if !found && !(eof && buf.len() > 0) {
+                break
+            }
+            let line = try {
+                buf.to_str_range(0, end)?
+            } catch {
+                std.Malformed { .. } => "not utf-8"
+            }
+            buf.consume(if found { end + 1 } else { end })
+            answer_rpc_line(state_dir, line)?
+        }
+    }
+}
+
+fn answer_rpc_line(state_dir: str, line: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+        return
+    }
+    let reply = try {
+        let cmd = contracts.decode_command(trimmed)?
+        let receipt = tx_handle(state_dir, move cmd)?
+        contracts.encode_receipt(receipt)
+    } catch {
+        std.json.Bad { .. } => r#"{"error":"invalid_json_command"}"#
+        orchestrator.OrchestratorError.ThreadAlreadyExists => r#"{"error":"thread_already_exists"}"#
+        orchestrator.OrchestratorError.ThreadNotFound => r#"{"error":"thread_not_found"}"#
+        orchestrator.OrchestratorError.EmptyMessage => r#"{"error":"empty_message"}"#
+        orchestrator.OrchestratorError.WorktreeShared => r#"{"error":"worktree_shared"}"#
+        orchestrator.OrchestratorError.PersistenceFailed => r#"{"error":"persistence_failed"}"#
+        orchestrator.OrchestratorError.InvalidThreadId => r#"{"error":"invalid_thread_id"}"#
+    }
+    std.sys.Stdio.write_out("$reply\n")?
+}
+
+fn print_help() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = "blood-t3 — unofficial Blood control plane for coding agents\n\nCommands:\n  status                          Show environment, provider, thread, and outbox summary\n  check-providers                 Probe installed agent CLIs (claude, codex, opencode, pi, copilot, cursor-agent, kiro, grok)\n  threads                         List persisted threads\n  new <id> [path] [provider]      Create a new thread (inherits t3.json defaults when omitted)\n  send <id> <message>             Send a user message & enqueue ProviderCall\n  run <id>                        Execute thread's active provider CLI & record reply\n  switch <id> <provider>          Switch provider mid-thread & show handoff context\n  stop <id>                       Request stop via independent Control lane\n  archive <id>                    Archive a thread\n  rewind <id> <target_seq>        Rewind thread (checks exclusive worktree)\n  events [since_seq]              Show events in the bounded replay window\n  drain <provider|control|checkpoint>  Drain pending outbox effects for a lane\n  compact                         Compact event log to bounded replay window\n  prune [keep_last]               Prune old tool steps (keeps inline_work_output)\n  git-status [path]               Show git status --short for workspace\n  diff [path]                     Show git diff for workspace\n  branch [path]                   Show current git branch for workspace\n  worktrees [repo]                List git worktrees for repository\n  worktree-add <repo> <wt> <id>   Create isolated thread git worktree\n  worktree-remove <repo> <wt>     Remove isolated thread git worktree\n  pr-list [path]                  List GitHub PRs via gh CLI\n  pr-create <ws> <title> <body>   Create GitHub PR via gh CLI\n  config [ws]                     Show workspace t3.json configuration\n  config-init [ws]                Write default t3.json configuration\n  mcp-list [ws]                   List declared MCP servers in t3.json\n  mcp-add <ws> <server>           Add an MCP server declaration to t3.json\n  mcp-remove <ws> <server>        Remove an MCP server declaration from t3.json\n  mcp-register <ws> <name> <prog> [args...]  Register a live stdio MCP server in t3.mcp.json\n  mcp-register-http <ws> <name> <url> [tok]  Register a live HTTP MCP server in t3.mcp.json\n  mcp-unregister <ws> <name>      Remove a live MCP server from t3.mcp.json\n  mcp-specs [ws]                  List live MCP servers in t3.mcp.json\n  mcp-tools <ws> <name>           List tools from a live stdio/HTTP MCP server\n  mcp-call <ws> <name> <tool> [args_json]    Call a tool on a live stdio/HTTP MCP server\n  usage                           Show local observed EventSink usage telemetry\n  voice-check [locale]            Check macOS Speech.framework & mic readiness\n  voice-transcribe <audio> [loc]  Transcribe local audio file on-device (never auto-sends)\n  preview <file_path>             Preview PDF/DOCX/RTF/HTML/Markdown/code text locally\n  quicklook <file_path>           Open native macOS Quick Look preview window\n  demo                            Run full end-to-end lifecycle & reload verification\n  stdio                           Run newline-delimited JSON RPC on stdin/stdout\n"
+    std.sys.Stdio.write_out(msg)?
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback
+    }
+}
+
+fn next_cmd_id(sink: orchestrator.EventSink, prefix: str) -> str {
+    "$prefix-${sink.next_seq}"
+}
+
+fn cli_state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_T3_STATE_DIR") is .Some(d) {
+        let t = d.trim()
+        if t.len() > 0 {
+            return t
+        }
+    }
+    ".blood-t3"
+}
+
+fn is_known_provider(instance_id: str) -> bool {
+    let reg = providers.ProviderRegistry.with_defaults()
+    for inst in reg.instances {
+        if inst.instance_id == instance_id {
+            return true
+        }
+    }
+    false
+}
+
+fn clear_stop_request(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let state_dir = cli_state_dir()
+        let cmd = if args.len() > 0 { args[0].clone() } else { "status" }
+        try {
+            if cmd == "--help" || cmd == "-h" || cmd == "help" {
+                print_help()?
+            } else if cmd == "--demo" || cmd == "demo" {
+                run_demo(state_dir)?
+            } else if cmd == "--check-providers" || cmd == "check-providers" {
+                check_providers()?
+            } else if cmd == "--stdio" || cmd == "stdio" {
+                run_stdio_rpc(state_dir)?
+            } else if cmd == "threads" {
+                let sink = orchestrator.EventSink.load_from_dir(state_dir)?
+                list_threads(sink)?
+            } else if cmd == "events" {
+                let since = if args.len() > 1 { parse_u64_or(args[1], 0) } else { 0 }
+                let sink = orchestrator.EventSink.load_from_dir(state_dir)?
+                list_events(sink, since)?
+            } else if cmd == "new" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 new <thread_id> [workspace_path] [provider_instance_id]")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let ws_arg = if args.len() > 2 { args[2].clone() } else { "." }
+                let .Some(ws) = git_ops.resolve_workspace(ws_arg.clone()) else {
+                    std.sys.Stdio.eprintln("blood-t3: workspace directory not found: $ws_arg")
+                    return 1
+                }
+                let cfg_opt = orchestrator.load_project_config(ws.clone())
+                let prov = if args.len() > 3 {
+                    args[3].clone()
+                } else {
+                    match cfg_opt {
+                        .Some(cfg) => cfg.default_provider.clone()
+                        .None => "inst-claude-default"
+                    }
+                }
+                if !is_known_provider(prov.clone()) {
+                    std.sys.Stdio.eprintln("blood-t3: unknown provider: $prov (see: blood-t3 check-providers)")
+                    return 1
+                }
+                let perm: contracts.PermissionMode = match cfg_opt {
+                    .Some(cfg) => cfg.default_permission_mode
+                    .None => .Ask
+                }
+                let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut sink =>
+                    let cid = next_cmd_id(sink, "cli-new")
+                    try {
+                        .Ok(sink.handle(move contracts.ThreadCommand.CreateThread {
+                            command_id: cid
+                            thread_id: tid.clone()
+                            workspace_path: ws.clone()
+                            provider_instance_id: prov.clone()
+                            permission_mode: perm
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                std.sys.Stdio.write_out("${contracts.encode_receipt(r)}\n")?
+            } else if cmd == "send" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 send <thread_id> <message>")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let body = args[2].clone()
+                let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut sink =>
+                    let cid = next_cmd_id(sink, "cli-send")
+                    try {
+                        .Ok(sink.handle(move contracts.ThreadCommand.SendUserMessage {
+                            command_id: cid
+                            thread_id: tid.clone()
+                            body: body.clone()
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                std.sys.Stdio.write_out("${contracts.encode_receipt(r)}\n")?
+            } else if cmd == "switch" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 switch <thread_id> <provider_instance_id>")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let prov = args[2].clone()
+                if !is_known_provider(prov.clone()) {
+                    std.sys.Stdio.eprintln("blood-t3: unknown provider: $prov (see: blood-t3 check-providers)")
+                    return 1
+                }
+                let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut sink =>
+                    let cid = next_cmd_id(sink, "cli-switch")
+                    try {
+                        .Ok(sink.handle(move contracts.ThreadCommand.SwitchProvider {
+                            command_id: cid
+                            thread_id: tid.clone()
+                            provider_instance_id: prov.clone()
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                let sink_after = orchestrator.EventSink.load_from_dir(state_dir)?
+                let handoff = providers.build_handoff_context(sink_after.messages_for(tid).view_of(), 8)
+                std.sys.Stdio.write_out("${contracts.encode_receipt(r)}\n$handoff")?
+            } else if cmd == "stop" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 stop <thread_id>")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut sink =>
+                    let cid = next_cmd_id(sink, "cli-stop")
+                    try {
+                        .Ok(sink.handle(move contracts.ThreadCommand.StopThread {
+                            command_id: cid
+                            thread_id: tid.clone()
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                let stop_path = std.path.join(state_dir, "stop-$tid")
+                let _ = std.sys.write_text(stop_path, "stop\n")?
+                std.sys.Stdio.write_out("${contracts.encode_receipt(r)}\n")?
+            } else if cmd == "archive" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 archive <thread_id>")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut sink =>
+                    let cid = next_cmd_id(sink, "cli-archive")
+                    try {
+                        .Ok(sink.handle(move contracts.ThreadCommand.ArchiveThread {
+                            command_id: cid
+                            thread_id: tid.clone()
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                std.sys.Stdio.write_out("${contracts.encode_receipt(r)}\n")?
+            } else if cmd == "rewind" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 rewind <thread_id> <target_seq>")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let target_seq = parse_u64_or(args[2], 0)
+                if target_seq == 0 {
+                    std.sys.Stdio.eprintln("blood-t3 rewind: <target_seq> must be a positive number")
+                    return 2
+                }
+                let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut sink =>
+                    let cid = next_cmd_id(sink, "cli-rewind")
+                    try {
+                        .Ok(sink.handle(move contracts.ThreadCommand.RewindThread {
+                            command_id: cid
+                            thread_id: tid.clone()
+                            target_seq
+                        })?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                std.sys.Stdio.write_out("${contracts.encode_receipt(r)}\n")?
+                std.sys.Stdio.eprintln("note: the rewind request is recorded; files and messages are not restored yet")
+            } else if cmd == "drain" {
+                let lane_arg = if args.len() > 1 { args[1].clone() } else { "control" }
+                let lane: contracts.EffectLane = if lane_arg == "provider" {
+                    .ProviderCall
+                } else if lane_arg == "checkpoint" {
+                    .Checkpoint
+                } else {
+                    .Control
+                }
+                let count = orchestrator.with_state_tx<u64>(state_dir, { mut sink =>
+                    .Ok(sink.drain_lane(lane))
+                })?
+                std.sys.Stdio.write_out("drained $count effect(s) from $lane\n")?
+            } else if cmd == "compact" {
+                let dropped = orchestrator.with_state_tx<u64>(state_dir, { mut sink =>
+                    .Ok(sink.compact_event_log())
+                })?
+                std.sys.Stdio.write_out("compacted $dropped event(s)\n")?
+            } else if cmd == "prune" {
+                let keep = if args.len() > 1 { parse_u64_or(args[1], 200) } else { 200 }
+                let pruned = orchestrator.with_state_tx<u64>(state_dir, { mut sink =>
+                    .Ok(sink.prune_old_steps(keep))
+                })?
+                std.sys.Stdio.write_out("pruned $pruned step(s)\n")?
+            } else if cmd == "git-status" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                let out = try {
+                    git_ops.status_short(ws)?
+                } catch {
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("blood-t3 git-status failed for $ws")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out(out)?
+            } else if cmd == "diff" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                let out = try {
+                    git_ops.diff(ws)?
+                } catch {
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("blood-t3 diff failed for $ws")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out(out)?
+            } else if cmd == "branch" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                let out = try {
+                    git_ops.current_branch(ws)?
+                } catch {
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("blood-t3 branch failed for $ws")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out("$out\n")?
+            } else if cmd == "pr-list" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                let out = try {
+                    git_ops.pr_list(ws)?
+                } catch {
+                    git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("gh CLI not found; install GitHub CLI to list PRs")
+                        return 1
+                    }
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread => {
+                        std.sys.Stdio.eprintln("blood-t3 pr-list failed for $ws")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out(out)?
+            } else if cmd == "pr-create" {
+                if args.len() < 4 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 pr-create <workspace_path> <title> <body>")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let title = args[2].clone()
+                let body = args[3].clone()
+                let out = try {
+                    git_ops.pr_create(ws, title, body)?
+                } catch {
+                    git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("gh CLI not found; install GitHub CLI to create PRs")
+                        return 1
+                    }
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread => {
+                        std.sys.Stdio.eprintln("blood-t3 pr-create failed")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out(out)?
+            } else if cmd == "config" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                match orchestrator.load_project_config(ws.clone()) {
+                    .Some(cfg) => std.sys.Stdio.write_out("${orchestrator.format_project_config(ws, cfg)}\n")?
+                    .None => std.sys.Stdio.write_out("no t3.json found in $ws (run: blood-t3 config-init $ws)\n")?
+                }
+            } else if cmd == "config-init" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                let cfg = orchestrator.ProjectConfig.default()
+                let path = orchestrator.save_project_config(ws, cfg)?
+                std.sys.Stdio.write_out("wrote $path\n")?
+            } else if cmd == "mcp-list" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                match orchestrator.load_project_config(ws.clone()) {
+                    .Some(cfg) => {
+                        if cfg.mcp_servers.len() == 0 {
+                            std.sys.Stdio.write_out("no mcp_servers configured in $ws\n")?
+                        } else {
+                            for srv in cfg.mcp_servers {
+                                std.sys.Stdio.write_out("$srv\n")?
+                            }
+                        }
+                    }
+                    .None => std.sys.Stdio.write_out("no t3.json found in $ws\n")?
+                }
+            } else if cmd == "mcp-add" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-add <workspace_path> <server_name>")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let srv = args[2].clone()
+                let cfg = orchestrator.mcp_add_server(ws, srv.clone())?
+                std.sys.Stdio.write_out("mcp_servers=${cfg.mcp_servers.len()} (added $srv)\n")?
+            } else if cmd == "mcp-remove" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-remove <workspace_path> <server_name>")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let srv = args[2].clone()
+                let cfg = orchestrator.mcp_remove_server(ws, srv.clone())?
+                std.sys.Stdio.write_out("mcp_servers=${cfg.mcp_servers.len()} (removed $srv)\n")?
+            } else if cmd == "mcp-register" {
+                if args.len() < 4 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-register <workspace_path> <name> <program> [args...]")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let name = args[2].clone()
+                let program = args[3].clone()
+                let srv_args: Vec<str> = Vec.new()
+                for i in 4..args.len() {
+                    srv_args.push(args[i].clone())
+                }
+                let spec = orchestrator.McpServerSpec {
+                    name: name.clone()
+                    command: program
+                    args: srv_args
+                    enabled: true
+                }
+                let saved = orchestrator.register_mcp_spec(ws, move spec)?
+                std.sys.Stdio.write_out("mcp_specs=${saved.len()} (registered $name)\n")?
+            } else if cmd == "mcp-register-http" {
+                if args.len() < 4 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-register-http <workspace_path> <name> <url> [bearer_token]")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let name = args[2].clone()
+                let url = args[3].clone()
+                let token = if args.len() > 4 { args[4].clone() } else { "" }
+                let spec = orchestrator.McpServerSpec {
+                    name: name.clone()
+                    transport: "http"
+                    url
+                    bearer_token: token
+                    enabled: true
+                }
+                let saved = orchestrator.register_mcp_spec(ws, move spec)?
+                std.sys.Stdio.write_out("mcp_specs=${saved.len()} (registered http $name)\n")?
+            } else if cmd == "mcp-unregister" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-unregister <workspace_path> <name>")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let name = args[2].clone()
+                let kept = orchestrator.remove_mcp_spec(ws, name.clone())?
+                std.sys.Stdio.write_out("mcp_specs=${kept.len()} (unregistered $name)\n")?
+            } else if cmd == "mcp-specs" {
+                let ws = if args.len() > 1 { args[1].clone() } else { "." }
+                let specs = orchestrator.load_mcp_specs(ws.clone())
+                if specs.len() == 0 {
+                    std.sys.Stdio.write_out("no live MCP servers registered in $ws (t3.mcp.json)\n")?
+                } else {
+                    for s in specs {
+                        let st = if s.enabled { "enabled" } else { "disabled" }
+                        let kind = if orchestrator.is_http_mcp_spec(s.clone()) { "http" } else { "stdio" }
+                        let target = if orchestrator.is_http_mcp_spec(s.clone()) { s.url.clone() } else { s.command.clone() }
+                        std.sys.Stdio.write_out("${s.name}\t$kind\t$st\t$target\n")?
+                    }
+                }
+            } else if cmd == "mcp-tools" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-tools <workspace_path> <name>")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let name = args[2].clone()
+                let .Some(spec) = orchestrator.find_mcp_spec(ws.clone(), name.clone()) else {
+                    std.sys.Stdio.eprintln("MCP server not found: $name")
+                    return 1
+                }
+                let res = orchestrator.mcp_list_tools(spec, ws)
+                if res.stderr_output.len() > 0 {
+                    std.sys.Stdio.eprintln(res.stderr_output.trim())
+                }
+                if !res.ok {
+                    std.sys.Stdio.eprintln(res.error)
+                    return 1
+                }
+                std.sys.Stdio.write_out("${res.content}\n")?
+            } else if cmd == "mcp-call" {
+                if args.len() < 4 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 mcp-call <workspace_path> <name> <tool> [args_json]")
+                    return 2
+                }
+                let ws = args[1].clone()
+                let name = args[2].clone()
+                let tool = args[3].clone()
+                let a_json = if args.len() > 4 { args[4].clone() } else { "{}" }
+                let .Some(spec) = orchestrator.find_mcp_spec(ws.clone(), name.clone()) else {
+                    std.sys.Stdio.eprintln("MCP server not found: $name")
+                    return 1
+                }
+                let res = orchestrator.mcp_call_tool(spec, ws, tool, a_json)
+                if res.stderr_output.len() > 0 {
+                    std.sys.Stdio.eprintln(res.stderr_output.trim())
+                }
+                if !res.ok {
+                    std.sys.Stdio.eprintln(res.error)
+                    return 1
+                }
+                std.sys.Stdio.write_out("${res.content}\n")?
+            } else if cmd == "worktrees" {
+                let repo = if args.len() > 1 { args[1].clone() } else { "." }
+                let out = try {
+                    git_ops.worktree_list(repo.clone())?
+                } catch {
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("blood-t3 worktrees failed for $repo")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out(out)?
+            } else if cmd == "voice-check" {
+                let loc = if args.len() > 1 { args[1].clone() } else { "en-US" }
+                let res = orchestrator.voice_check(loc)
+                if !res.ok {
+                    std.sys.Stdio.eprintln(res.error)
+                    return 1
+                }
+                std.sys.Stdio.write_out("${res.content}\n")?
+            } else if cmd == "voice-transcribe" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 voice-transcribe <audio_path> [locale]")
+                    return 2
+                }
+                let audio = args[1].clone()
+                let loc = if args.len() > 2 { args[2].clone() } else { "en-US" }
+                let res = orchestrator.voice_transcribe_file(audio, loc)
+                if !res.ok {
+                    std.sys.Stdio.eprintln(res.error)
+                    return 1
+                }
+                std.sys.Stdio.write_out("${res.content}\n")?
+            } else if cmd == "preview" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 preview <file_path>")
+                    return 2
+                }
+                let res = orchestrator.preview_document(args[1].clone())
+                if !res.ok {
+                    std.sys.Stdio.eprintln(res.error)
+                    return 1
+                }
+                std.sys.Stdio.write_out("${res.content}\n")?
+            } else if cmd == "quicklook" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 quicklook <file_path>")
+                    return 2
+                }
+                let res = orchestrator.open_quick_look(args[1].clone())
+                if !res.ok {
+                    std.sys.Stdio.eprintln(res.error)
+                    return 1
+                }
+            } else if cmd == "usage" {
+                let sink = orchestrator.EventSink.load_from_dir(state_dir)?
+                std.sys.Stdio.write_out("${orchestrator.format_usage_summary(sink)}\n")?
+            } else if cmd == "worktree-add" {
+                if args.len() < 4 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 worktree-add <repo_path> <worktree_path> <thread_id>")
+                    return 2
+                }
+                let repo = args[1].clone()
+                let wt_arg = args[2].clone()
+                let wt = if wt_arg.starts_with("/") {
+                    wt_arg
+                } else {
+                    std.path.join(git_ops.resolve_workspace(".") ?? ".", wt_arg)
+                }
+                let tid = args[3].clone()
+                let branch = try {
+                    git_ops.worktree_add(repo, wt.clone(), tid)?
+                } catch {
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("blood-t3 worktree-add failed")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out("created worktree $wt on branch $branch\n")?
+            } else if cmd == "worktree-remove" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 worktree-remove <repo_path> <worktree_path>")
+                    return 2
+                }
+                let repo = args[1].clone()
+                let wt = args[2].clone()
+                try {
+                    git_ops.worktree_remove(repo, wt.clone())?
+                } catch {
+                    git_ops.GitError.CommandFailed | git_ops.GitError.WorkspaceMissing | git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.CliUnavailable => {
+                        std.sys.Stdio.eprintln("blood-t3 worktree-remove failed (uncommitted or untracked files are never discarded; check the path and `git status`)")
+                        return 1
+                    }
+                }
+                std.sys.Stdio.write_out("removed worktree $wt\n")?
+            } else if cmd == "run-cmd" {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 run-cmd <thread_id> <program> [args...]")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let program = args[2].clone()
+                let cmd_args: Vec<str> = Vec.new()
+                for i in 3..args.len() {
+                    cmd_args.push(args[i].clone())
+                }
+                let stop_path = std.path.join(state_dir, "stop-$tid")
+                clear_stop_request(stop_path.clone())
+                let acc = ""
+                let res = try {
+                    providers.stream_command(
+                        program,
+                        cmd_args.view_of(),
+                        150_000_000,
+                        { chunk =>
+                            acc = "$acc$chunk"
+                            let _ = try {
+                                std.sys.Stdio.write_out(chunk)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                        },
+                        { =>
+                            try {
+                                std.sys.Fs.exists(stop_path.clone())?
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                        },
+                    )?
+                } catch {
+                    providers.ProviderError.Unavailable
+                    | providers.ProviderError.NotFound
+                    | providers.ProviderError.ExecutionFailed
+                    | providers.ProviderError.UnsupportedCapability => {
+                        std.sys.Stdio.eprintln("stream command failed")
+                        return 1
+                    }
+                }
+                if res.cancelled {
+                    std.sys.Stdio.write_out("[cancelled after ${res.chunks_received} chunk(s)]\n")?
+                }
+                if res.stderr_output.len() > 0 {
+                    std.sys.Stdio.eprintln(res.stderr_output.trim())
+                }
+                let _ = try {
+                    let _ = std.sys.Fs.remove(stop_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !res.cancelled && res.exit_code != 0 {
+                    return 1
+                }
+            } else if cmd == "run" {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood-t3 run <thread_id>")
+                    return 2
+                }
+                let tid = args[1].clone()
+                let reg = providers.ProviderRegistry.with_defaults()
+                reg.probe_local()
+                let sink = orchestrator.EventSink.load_from_dir(state_dir)?
+                let .Some(proj) = sink.find_thread(tid.clone()) else {
+                    std.sys.Stdio.eprintln("blood-t3 thread not found: $tid")
+                    return 1
+                }
+                let inst = try {
+                    reg.find_instance(proj.provider_instance_id.clone())?
+                } catch {
+                    providers.ProviderError.NotFound
+                    | providers.ProviderError.UnsupportedCapability
+                    | providers.ProviderError.Unavailable
+                    | providers.ProviderError.ExecutionFailed => {
+                        std.sys.Stdio.eprintln("provider not found: ${proj.provider_instance_id}")
+                        return 1
+                    }
+                }
+                if !inst.available {
+                    std.sys.Stdio.eprintln("provider unavailable: ${proj.provider_instance_id}")
+                    return 1
+                }
+                let exe = inst.active_executable()
+                let prompt = providers.build_handoff_context(sink.messages_for(tid.clone()).view_of(), 8)
+                if prompt.len() == 0 {
+                    std.sys.Stdio.eprintln("blood-t3: nothing to run; send a message to $tid first")
+                    return 1
+                }
+                let spec = providers.build_turn_spec(proj.provider_instance_id.clone(), exe, proj.workspace_path, proj.permission_mode, prompt)
+                let stop_path = std.path.join(state_dir, "stop-$tid")
+                clear_stop_request(stop_path.clone())
+                let acc = ""
+                let res = try {
+                    providers.stream_command_in(
+                        spec.program,
+                        spec.args.view_of(),
+                        spec.cwd,
+                        150_000_000,
+                        { chunk =>
+                            acc = "$acc$chunk"
+                            let _ = try {
+                                std.sys.Stdio.write_out(chunk)?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                        },
+                        { =>
+                            try {
+                                std.sys.Fs.exists(stop_path.clone())?
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                        },
+                    )?
+                } catch {
+                    providers.ProviderError.Unavailable
+                    | providers.ProviderError.NotFound
+                    | providers.ProviderError.ExecutionFailed
+                    | providers.ProviderError.UnsupportedCapability => {
+                        std.sys.Stdio.eprintln("provider execution failed: ${proj.provider_instance_id}")
+                        return 1
+                    }
+                }
+                let _ = try {
+                    let _ = std.sys.Fs.remove(stop_path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if res.stderr_output.len() > 0 {
+                    std.sys.Stdio.eprintln(res.stderr_output.trim())
+                }
+                if res.cancelled {
+                    std.sys.Stdio.write_out("[cancelled by user after ${res.chunks_received} chunk(s)]\n")?
+                    let _ = orchestrator.with_state_tx<u64>(state_dir, { mut locked_sink =>
+                        locked_sink.settle_stopped(tid.clone())
+                        .Ok(0)
+                    })?
+                    return 0
+                }
+                if res.exit_code != 0 {
+                    std.sys.Stdio.eprintln("provider exited with code ${res.exit_code}: ${proj.provider_instance_id}")
+                    return 1
+                }
+                if acc.len() > 0 {
+                    let pid = proj.provider_instance_id.clone()
+                    let r = orchestrator.with_state_tx<contracts.CommandReceipt>(state_dir, { mut locked_sink =>
+                        let cid = next_cmd_id(locked_sink, "cli-reply")
+                        try {
+                            .Ok(locked_sink.handle(move contracts.ThreadCommand.RecordAssistantMessage {
+                                command_id: cid
+                                thread_id: tid.clone()
+                                provider_instance_id: pid.clone()
+                                body: acc.clone()
+                            })?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                    })?
+                    std.sys.Stdio.write_out("\n${contracts.encode_receipt(r)}\n")?
+                }
+            } else if cmd != "status" {
+                std.sys.Stdio.eprintln("blood-t3: unknown command: $cmd (see: blood-t3 help)")
+                return 2
+            } else {
+                let reg = providers.ProviderRegistry.with_defaults()
+                reg.probe_local()
+                let sink = orchestrator.EventSink.load_from_dir(state_dir)?
+                let retired = sink.retire_lost_provider_effects()
+                let available: u64 = 0
+                for inst in reg.instances {
+                    if inst.available {
+                        available = available + 1
+                    }
+                }
+                std.sys.Stdio.write_out(
+                    "blood-t3 server ready (providers=${reg.instances.len()}, available=${available}, threads=${sink.projections.len()}, events=${sink.events.len()}, retired_effects=${retired})\n",
+                )?
+            }
+            0
+        } catch {
+            orchestrator.OrchestratorError.ThreadAlreadyExists => {
+                std.sys.Stdio.eprintln("blood-t3: thread already exists")
+                1
+            }
+            orchestrator.OrchestratorError.ThreadNotFound => {
+                std.sys.Stdio.eprintln("blood-t3: thread not found")
+                1
+            }
+            orchestrator.OrchestratorError.EmptyMessage => {
+                std.sys.Stdio.eprintln("blood-t3: message is empty")
+                1
+            }
+            orchestrator.OrchestratorError.WorktreeShared => {
+                std.sys.Stdio.eprintln("blood-t3: workspace is shared with another active thread")
+                1
+            }
+            orchestrator.OrchestratorError.PersistenceFailed => {
+                std.sys.Stdio.eprintln("blood-t3: could not read or write state or config (is the JSON file damaged?)")
+                1
+            }
+            orchestrator.OrchestratorError.InvalidThreadId => {
+                std.sys.Stdio.eprintln("blood-t3: invalid thread id (use letters, digits, '-', '_' or '.')")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-t3 io error")
+                1
+            }
+        }
+    }
+}

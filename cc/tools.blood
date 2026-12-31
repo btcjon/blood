@@ -1,0 +1,684 @@
+namespace claude_code_blood
+
+pub const SESSION_FILE_NAME: str = ".blood-claude-session"
+pub const SESSIONS_LIST_FILE_NAME: str = ".blood-claude-sessions"
+
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub input_json: str,
+}
+
+@derive(Eq, Show)
+pub struct ToolResult {
+    pub output: str,
+    pub is_error: bool,
+}
+
+/// Whether a tool requires explicit user approval under the given `PermissionMode`.
+pub fn tool_needs_approval(name: str, mode: PermissionMode) -> bool {
+    match mode {
+        .BypassPermissions => false,
+        .AcceptEdits => name == "Bash",
+        .Manual => name == "Write" || name == "Edit" || name == "Bash",
+        .Auto => name == "Write" || name == "Edit" || name == "Bash",
+        .DontAsk => name == "Write" || name == "Edit" || name == "Bash",
+        .Plan => name == "Write" || name == "Edit" || name == "Bash",
+        .Default => name == "Write" || name == "Edit" || name == "Bash",
+    }
+}
+
+/// Human-readable one-line summary of a tool call for UI cards and permission prompts.
+pub fn summarize_tool_call(call: ToolCall) -> str {
+    let bytes = std.text.into_bytes(call.input_json.clone())
+    let cur = std.json.Cursor.new(bytes.view_of())
+    if call.name == "Read" || call.name == "Write" || call.name == "Edit" || call.name == "LS" {
+        let p = cur.str_or("path", "") catch { std.json.Bad { .. } => return call.name.clone() }
+        if !p.is_empty() {
+            return "${call.name}: ${p}"
+        }
+    }
+    if call.name == "Bash" {
+        let c = cur.str_or("command", "") catch { std.json.Bad { .. } => return call.name.clone() }
+        if !c.is_empty() {
+            return "Bash: ${truncate_line(c, 80u64)}"
+        }
+    }
+    if call.name == "Glob" || call.name == "Grep" {
+        let pat = cur.str_or("pattern", "") catch { std.json.Bad { .. } => return call.name.clone() }
+        if !pat.is_empty() {
+            return "${call.name}: ${pat}"
+        }
+    }
+    call.name.clone()
+}
+
+/// Resolve a tool path relative to `cwd`. Rejects parent-directory traversal (`..`).
+pub fn resolve_workspace_path(cwd: str, raw_path: str) -> Result<str, str> {
+    let p = std.text.trim(raw_path)
+    if p.is_empty() || p == "." {
+        return .Ok(cwd.clone())
+    }
+    if std.text.contains(p, "..") {
+        return .Err("Refused path containing '..': ${p}")
+    }
+    if std.path.is_abs(p) {
+        return .Ok(p)
+    }
+    .Ok(std.path.join(cwd, p))
+}
+
+/// Load `CLAUDE.md` from `cwd` if present to provide project instructions in HTTP mode.
+pub fn load_claude_md(cwd: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(cwd, "CLAUDE.md")
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !exists {
+        return ""
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+}
+
+pub fn claude_md_exists(cwd: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(cwd, "CLAUDE.md")
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn starter_claude_md(cwd: str) -> str {
+    let out = "# Project Instructions\n\n"
+    out.push("Workspace: `${cwd}`\n\n")
+    out.push("## Commands\n")
+    out.push("- Build / test / lint commands go here.\n\n")
+    out.push("## Conventions\n")
+    out.push("- Keep changes minimal, focused, and verified.\n")
+    out.push("- Do not commit secrets or modify unrelated files.\n")
+    out
+}
+
+pub fn write_claude_md(cwd: str, content: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path = std.path.join(cwd, "CLAUDE.md")
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to write ${path}: ${kind.message()}"),
+    }
+    .Ok(path)
+}
+
+priv fn list_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => return names,
+    }
+    if !exists {
+        return names
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return names,
+    }
+    let i: u64 = 0u64
+    let n = entries.len()
+    while i < n {
+        match entries.get_view(i) {
+            .Some(e) => {
+                if !e.name.starts_with(".") {
+                    names.push(e.name.clone())
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    names
+}
+
+/// Read-only inventory of project and user Claude skills/commands.
+pub fn inspect_skills_inventory(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let sections: Vec<str> = []
+    let proj_skills = std.path.join(std.path.join(cwd, ".claude"), "skills")
+    let proj_cmds = std.path.join(std.path.join(cwd, ".claude"), "commands")
+    let ps = list_dir_names(proj_skills)
+    if !ps.is_empty() {
+        sections.push("project skills (${proj_skills}): ${std.text.join(ps, ", ")}")
+    }
+    let pc = list_dir_names(proj_cmds)
+    if !pc.is_empty() {
+        sections.push("project commands (${proj_cmds}): ${std.text.join(pc, ", ")}")
+    }
+    if !home.is_empty() {
+        let user_skills = std.path.join(std.path.join(home, ".claude"), "skills")
+        let user_cmds = std.path.join(std.path.join(home, ".claude"), "commands")
+        let us = list_dir_names(user_skills)
+        if !us.is_empty() {
+            sections.push("user skills (${user_skills}): ${std.text.join(us, ", ")}")
+        }
+        let uc = list_dir_names(user_cmds)
+        if !uc.is_empty() {
+            sections.push("user commands (${user_cmds}): ${std.text.join(uc, ", ")}")
+        }
+    }
+    if sections.is_empty() {
+        return "Skills (read-only): none found in project (.claude/skills, .claude/commands) or user (~/.claude/skills, ~/.claude/commands)."
+    }
+    "Skills (read-only): ${std.text.join(sections, " | ")}"
+}
+
+priv fn inspect_hooks_file(label: str, path: str) -> str needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !exists {
+        return ""
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    if !std.text.contains(raw, "hooks") {
+        return ""
+    }
+    "${label} (${path}): hooks configured (${truncate_line(raw, 220u64)})"
+}
+
+priv fn read_settings_preview(label: str, path: str) -> str needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !exists {
+        return ""
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return "${label} (${path}): unreadable (${kind.message()})",
+        std.Malformed { .. } => return "${label} (${path}): invalid UTF-8",
+    }
+    "${label} (${path}): ${truncate_line(raw, 180u64)}"
+}
+
+/// Read-only inspection of project, project-local, and user Claude settings.json files.
+pub fn inspect_settings_inventory(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let p1 = read_settings_preview("project", std.path.join(std.path.join(cwd, ".claude"), "settings.json"))
+    if !p1.is_empty() { found.push(p1) }
+    let p2 = read_settings_preview("project-local", std.path.join(std.path.join(cwd, ".claude"), "settings.local.json"))
+    if !p2.is_empty() { found.push(p2) }
+    if !home.is_empty() {
+        let p3 = read_settings_preview("user", std.path.join(std.path.join(home, ".claude"), "settings.json"))
+        if !p3.is_empty() { found.push(p3) }
+    }
+    if found.is_empty() {
+        return "settings files: none found (.claude/settings.json, .claude/settings.local.json, ~/.claude/settings.json)"
+    }
+    "settings files: ${std.text.join(found, " | ")}"
+}
+
+/// Read-only inventory of hooks configured in project and user settings.json files.
+pub fn inspect_hooks_inventory(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let p1 = inspect_hooks_file("project", std.path.join(std.path.join(cwd, ".claude"), "settings.json"))
+    if !p1.is_empty() {
+        found.push(p1)
+    }
+    let p2 = inspect_hooks_file("project-local", std.path.join(std.path.join(cwd, ".claude"), "settings.local.json"))
+    if !p2.is_empty() {
+        found.push(p2)
+    }
+    if !home.is_empty() {
+        let p3 = inspect_hooks_file("user", std.path.join(std.path.join(home, ".claude"), "settings.json"))
+        if !p3.is_empty() {
+            found.push(p3)
+        }
+    }
+    if found.is_empty() {
+        return "Hooks (read-only): no hooks entries found in .claude/settings.json, .claude/settings.local.json, or ~/.claude/settings.json."
+    }
+    "Hooks (read-only): ${std.text.join(found, " | ")}"
+}
+
+/// Save last session ID to `<cwd>/.blood-claude-session` for `--continue`
+/// and append/update `<cwd>/.blood-claude-sessions` for the local `/resume` picker.
+pub fn save_last_session(cwd: str, session_id: str) needs { std.sys.Fs } {
+    if session_id.is_empty() {
+        return
+    }
+    let path = std.path.join(cwd, SESSION_FILE_NAME)
+    std.sys.write_text(path, session_id) catch {
+        std.sys.IoError { .. } => return,
+    }
+    record_session_entry(cwd, session_id, "")
+}
+
+/// Record a session ID and optional display label in `<cwd>/.blood-claude-sessions`.
+pub fn record_session_entry(cwd: str, session_id: str, label: str) needs { std.sys.Fs } {
+    let sid = std.text.trim(session_id)
+    if sid.is_empty() {
+        return
+    }
+    let list_path = std.path.join(cwd, SESSIONS_LIST_FILE_NAME)
+    let existing = if dir_exists(list_path) {
+        std.sys.Fs.read_text(list_path) catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = kind
+                return
+            },
+            std.Malformed { .. } => return,
+        }
+    } else {
+        ""
+    }
+    let kept: Vec<str> = []
+    let new_line = if label.is_empty() {
+        sid.clone()
+    } else {
+        "${sid}  (${std.text.trim(label)})"
+    }
+    kept.push(new_line)
+    if !existing.is_empty() {
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        let n = existing.len()
+        while i <= n {
+            let is_nl = if i == n { true } else { existing.byte(i) == 10u8 }
+            if is_nl {
+                let line = std.text.trim(existing[start..i])
+                if !line.is_empty() && !std.text.starts_with(line, sid) {
+                    kept.push(line)
+                }
+                start = i + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    let capped: Vec<str> = []
+    let ci: u64 = 0u64
+    let cn = if kept.len() < 20u64 { kept.len() } else { 20u64 }
+    while ci < cn {
+        match kept.get_view(ci) {
+            .Some(v) => capped.push(v.to_owned()),
+            .None => {},
+        }
+        ci = ci + 1u64
+    }
+    std.sys.write_text(list_path, std.text.join(capped, "\n")) catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+/// List local session entries for the interactive `/resume` picker.
+pub fn list_local_sessions(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let list_path = std.path.join(cwd, SESSIONS_LIST_FILE_NAME)
+    let raw = if dir_exists(list_path) {
+        std.sys.Fs.read_text(list_path) catch {
+            std.sys.IoError { .. } => return out,
+            std.Malformed { .. } => return out,
+        }
+    } else {
+        ""
+    }
+    if !raw.is_empty() {
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        let n = raw.len()
+        while i <= n {
+            let is_nl = if i == n { true } else { raw.byte(i) == 10u8 }
+            if is_nl {
+                let line = std.text.trim(raw[start..i])
+                if !line.is_empty() {
+                    out.push(line)
+                }
+                start = i + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    if out.is_empty() {
+        let last = load_last_session(cwd)
+        if !last.is_empty() {
+            out.push(last)
+        }
+    }
+    out
+}
+
+/// Extract the bare session ID from a picker row like `sess_1  (my label)`.
+pub fn extract_session_id(entry: str) -> str {
+    let parts = std.text.split_whitespace(entry)
+    if parts.is_empty() {
+        return ""
+    }
+    (parts.get_view(0u64) ?? "").to_owned()
+}
+
+/// Read-only inspection of keybindings files in project and user `.claude/` dirs.
+pub fn inspect_keybindings(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let proj_kb = std.path.join(std.path.join(cwd, ".claude"), "keybindings.json")
+    let proj_exists = std.sys.Fs.exists(proj_kb) catch { std.sys.IoError { .. } => false }
+    if proj_exists {
+        let raw = std.sys.Fs.read_text(proj_kb) catch {
+            std.sys.IoError { kind, .. } => "(unreadable: ${kind.message()})",
+            std.Malformed { .. } => "(invalid UTF-8)",
+        }
+        found.push("project (${proj_kb}): ${truncate_line(raw, 200u64)}")
+    }
+    if !home.is_empty() {
+        let user_kb = std.path.join(std.path.join(home, ".claude"), "keybindings.json")
+        let user_exists = std.sys.Fs.exists(user_kb) catch { std.sys.IoError { .. } => false }
+        if user_exists {
+            let raw = std.sys.Fs.read_text(user_kb) catch {
+                std.sys.IoError { kind, .. } => "(unreadable: ${kind.message()})",
+                std.Malformed { .. } => "(invalid UTF-8)",
+            }
+            found.push("user (${user_kb}): ${truncate_line(raw, 200u64)}")
+        }
+    }
+    let built_in = "blood-cc keys: Enter=Send/Queue  Tab=Complete  Up/Down=Menu/Scroll/Recall  Ctrl+P/N=History  Ctrl+L=Clear  Esc=Close/Normal/Quit  Ctrl+C=Quit  (/vim toggles modal editing)"
+    if found.is_empty() {
+        return "Keybindings (read-only): no .claude/keybindings.json found. ${built_in}"
+    }
+    "Keybindings (read-only): ${std.text.join(found, " | ")} | ${built_in}"
+}
+
+/// Check if a directory exists on disk.
+pub fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Export transcript text to a new file under `cwd`, refusing to overwrite existing files.
+pub fn export_transcript_file(cwd: str, filename: str, content: str) -> Result<str, str> needs { std.sys.Fs } {
+    let full = match resolve_workspace_path(cwd, filename) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let exists = std.sys.Fs.exists(full) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        return .Err("Refusing to overwrite existing file: ${full}")
+    }
+    std.sys.write_text(full, content) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to write ${full}: ${kind.message()}"),
+    }
+    .Ok(full)
+}
+
+/// Copy UTF-8 text to the macOS clipboard via `pbcopy` using a temporary file
+/// so Unicode, quotes, and multiline content are preserved intact.
+pub fn copy_to_clipboard(text: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if text.is_empty() {
+        return .Err("Nothing to copy (text is empty).")
+    }
+    let tmp_path = "/tmp/blood-cc-clip.txt"
+    std.sys.write_text(tmp_path, text) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to stage clipboard temp file: ${kind.message()}"),
+    }
+    let args: Vec<str> = ["-c", "pbcopy < \"$$1\"; rc=$$?; rm -f \"$$1\"; exit $$rc", "--", tmp_path]
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: args,
+        cwd: "/tmp",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("Failed to run pbcopy: ${kind.message()}"),
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                let detail = std.text.trim(out.stdout)
+                if detail.is_empty() {
+                    return .Err("pbcopy failed with exit status ${code}.")
+                }
+                return .Err("pbcopy failed (exit ${code}): ${truncate_line(detail, 120u64)}")
+            }
+        },
+        .Signal { number } => return .Err("pbcopy terminated by signal ${number}."),
+        .Unknown => return .Err("pbcopy exited with unknown status."),
+    }
+    .Ok("Copied ${text.len()} byte(s) to clipboard via pbcopy.")
+}
+
+/// Load last session ID from `<cwd>/.blood-claude-session` if present.
+pub fn load_last_session(cwd: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(cwd, SESSION_FILE_NAME)
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if !exists {
+        return ""
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    std.text.trim(raw)
+}
+
+/// Execute a coding tool inside `cwd` and return its textual output.
+pub fn execute_tool(cwd: str, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let bytes = std.text.into_bytes(call.input_json.clone())
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    if call.name == "Read" {
+        let raw_path = cur.str_or("path", "") catch { std.json.Bad { .. } => return ToolResult { output: "Invalid JSON input for Read", is_error: true } }
+        let full = match resolve_workspace_path(cwd, raw_path) {
+            .Ok(p) => p,
+            .Err(e) => return ToolResult { output: e, is_error: true },
+        }
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => return ToolResult { output: "Failed to read file: ${raw_path}", is_error: true },
+            std.Malformed { .. } => return ToolResult { output: "File is not valid UTF-8: ${raw_path}", is_error: true },
+        }
+        return ToolResult { output: cap_output(text, 24000u64), is_error: false }
+    }
+
+    if call.name == "Write" {
+        let raw_path = cur.str_or("path", "") catch { std.json.Bad { .. } => return ToolResult { output: "Invalid JSON input for Write", is_error: true } }
+        let content = cur.str_or("content", "") catch { std.json.Bad { .. } => return ToolResult { output: "Missing content for Write", is_error: true } }
+        let full = match resolve_workspace_path(cwd, raw_path) {
+            .Ok(p) => p,
+            .Err(e) => return ToolResult { output: e, is_error: true },
+        }
+        let parent = std.path.parent(full) catch { NotFound => cwd.clone() }
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => return ToolResult { output: "Failed to create parent dir for ${raw_path}", is_error: true },
+            }
+        }
+        std.sys.write_text(full, content) catch {
+            std.sys.IoError { .. } => return ToolResult { output: "Failed to write file: ${raw_path}", is_error: true },
+        }
+        return ToolResult { output: "Wrote ${content.len()} bytes to ${raw_path}", is_error: false }
+    }
+
+    if call.name == "Edit" {
+        let raw_path = cur.str_or("path", "") catch { std.json.Bad { .. } => return ToolResult { output: "Invalid JSON input for Edit", is_error: true } }
+        let old_s = cur.str_or("old_string", "") catch { std.json.Bad { .. } => return ToolResult { output: "Missing old_string for Edit", is_error: true } }
+        let new_s = cur.str_or("new_string", "") catch { std.json.Bad { .. } => return ToolResult { output: "Missing new_string for Edit", is_error: true } }
+        if old_s.is_empty() {
+            return ToolResult { output: "old_string must be non-empty", is_error: true }
+        }
+        let full = match resolve_workspace_path(cwd, raw_path) {
+            .Ok(p) => p,
+            .Err(e) => return ToolResult { output: e, is_error: true },
+        }
+        let orig = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => return ToolResult { output: "Failed to read file for Edit: ${raw_path}", is_error: true },
+            std.Malformed { .. } => return ToolResult { output: "File is not valid UTF-8: ${raw_path}", is_error: true },
+        }
+        if !std.text.contains(orig, old_s) {
+            return ToolResult { output: "old_string not found in ${raw_path}", is_error: true }
+        }
+        let updated = std.text.replace(orig, old_s, new_s)
+        std.sys.write_text(full, updated) catch {
+            std.sys.IoError { .. } => return ToolResult { output: "Failed to write edited file: ${raw_path}", is_error: true },
+        }
+        return ToolResult { output: "Edited ${raw_path}", is_error: false }
+    }
+
+    if call.name == "LS" {
+        let raw_path = cur.str_or("path", ".") catch { std.json.Bad { .. } => "." }
+        let full = match resolve_workspace_path(cwd, raw_path) {
+            .Ok(p) => p,
+            .Err(e) => return ToolResult { output: e, is_error: true },
+        }
+        let entries = std.sys.Fs.list(full) catch {
+            std.sys.IoError { .. } => return ToolResult { output: "Failed to list directory: ${raw_path}", is_error: true },
+        }
+        let lines: Vec<str> = []
+        let i: u64 = 0u64
+        let n = entries.len()
+        while i < n {
+            match entries.get_view(i) {
+                .Some(e) => lines.push(e.name.clone()),
+                .None => {},
+            }
+            i = i + 1u64
+        }
+        if lines.is_empty() {
+            return ToolResult { output: "(empty directory)", is_error: false }
+        }
+        return ToolResult { output: std.text.join(lines, "\n"), is_error: false }
+    }
+
+    if call.name == "Glob" {
+        let pat = cur.str_or("pattern", "*") catch { std.json.Bad { .. } => return ToolResult { output: "Invalid pattern for Glob", is_error: true } }
+        return run_shell_tool(cwd, "find . -maxdepth 4 -name '${shell_escape_single(pat)}' | sort | head -n 200")
+    }
+
+    if call.name == "Grep" {
+        let pat = cur.str_or("pattern", "") catch { std.json.Bad { .. } => return ToolResult { output: "Invalid pattern for Grep", is_error: true } }
+        if pat.is_empty() {
+            return ToolResult { output: "pattern must be non-empty", is_error: true }
+        }
+        return run_shell_tool(cwd, "grep -rnF -- '${shell_escape_single(pat)}' . | head -n 100")
+    }
+
+    if call.name == "Bash" {
+        let command = cur.str_or("command", "") catch { std.json.Bad { .. } => return ToolResult { output: "Invalid command for Bash", is_error: true } }
+        if std.text.trim(command).is_empty() {
+            return ToolResult { output: "command must be non-empty", is_error: true }
+        }
+        return run_shell_tool(cwd, command)
+    }
+
+    ToolResult { output: "Unknown tool: ${call.name}", is_error: true }
+}
+
+pub fn run_shell_tool(cwd: str, command: str) -> ToolResult needs { std.sys.Process } {
+    let args: Vec<str> = ["-c", command.clone()]
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: args,
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        timeout_ns: 60_000_000_000u64,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return ToolResult { output: "Failed to run shell command", is_error: true },
+    }
+    let is_err = match out.status {
+        .Code { code } => code != 0u8,
+        .Signal { .. } => true,
+        .Unknown => true,
+    }
+    let text = if out.stdout.is_empty() && !is_err {
+        "(no output)"
+    } else {
+        cap_output(out.stdout, 24000u64)
+    }
+    ToolResult { output: text, is_error: is_err }
+}
+
+priv fn shell_escape_single(s: str) -> str {
+    std.text.replace(s, "'", "'\\''")
+}
+
+priv fn cap_output(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    let out = s[0..end].clone()
+    out.push("\n... (truncated)")
+    out
+}
+
+test "permission mode gating" {
+    assert(!tool_needs_approval("Read", PermissionMode.Default))
+    assert(tool_needs_approval("Write", PermissionMode.Default))
+    assert(tool_needs_approval("Edit", PermissionMode.Default))
+    assert(tool_needs_approval("Bash", PermissionMode.Default))
+
+    assert(!tool_needs_approval("Write", PermissionMode.AcceptEdits))
+    assert(!tool_needs_approval("Edit", PermissionMode.AcceptEdits))
+    assert(tool_needs_approval("Bash", PermissionMode.AcceptEdits))
+
+    assert(!tool_needs_approval("Read", PermissionMode.Plan))
+    assert(tool_needs_approval("Write", PermissionMode.Plan))
+    assert(tool_needs_approval("Edit", PermissionMode.Plan))
+    assert(tool_needs_approval("Bash", PermissionMode.Plan))
+
+    assert(!tool_needs_approval("Bash", PermissionMode.BypassPermissions))
+}
+
+test "write read edit ls and path safety in temp dir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blood-cc-tools")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let bad = resolve_workspace_path(dir, "../escape.txt")
+        assert(bad.is_err())
+
+        let wr = execute_tool(dir, ToolCall {
+            id: "1",
+            name: "Write",
+            input_json: "{\"path\":\"hello.txt\",\"content\":\"hello world\"}",
+        })
+        assert(!wr.is_error)
+
+        let rd = execute_tool(dir, ToolCall {
+            id: "2",
+            name: "Read",
+            input_json: "{\"path\":\"hello.txt\"}",
+        })
+        assert(!rd.is_error)
+        assert(rd.output == "hello world")
+
+        let ed = execute_tool(dir, ToolCall {
+            id: "3",
+            name: "Edit",
+            input_json: "{\"path\":\"hello.txt\",\"old_string\":\"world\",\"new_string\":\"blood\"}",
+        })
+        assert(!ed.is_error)
+
+        let rd2 = execute_tool(dir, ToolCall {
+            id: "4",
+            name: "Read",
+            input_json: "{\"path\":\"hello.txt\"}",
+        })
+        assert(rd2.output == "hello blood")
+
+        let ls = execute_tool(dir, ToolCall {
+            id: "5",
+            name: "LS",
+            input_json: "{\"path\":\".\"}",
+        })
+        assert(!ls.is_error)
+        assert(std.text.contains(ls.output, "hello.txt"))
+
+        save_last_session(dir, "sess_abc")
+        assert(load_last_session(dir) == "sess_abc")
+    }
+}

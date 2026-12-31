@@ -1,0 +1,291 @@
+namespace blood_pi
+
+// Grok Build's other tools: web_fetch, todo_write, ask_user_question, background
+// commands and memory. Also the agent definitions subagents can use.
+
+pub fn state_dir(home: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("BLOOD_GROK_HOME") ?? std.path.join(home, ".blood-grok")
+}
+
+fn ensure_dir(dir: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+}
+
+fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn shell_out(script: str, argv: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone(), "sh"] { std.sys.arg(mut cmd, a.clone()) }
+    for a in argv { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    res.stdout.clone()
+}
+
+// Readable text from a web page. Only http and https are fetched.
+pub fn tool_web_fetch(url: str) -> (str, bool) needs { std.sys.Process } {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return ("only http and https URLs can be fetched", true) }
+    let script = "curl -sSL --proto '=http,https' --proto-redir '=http,https' --max-time 30 --max-filesize 5000000 -- \"$$1\" 2>&1 | /usr/bin/perl -0777 -pe 's/<(script|style)\\b.*?<\\/\\1>//gis; s/<(br|\\/p|\\/div|\\/h[1-6]|\\/li|\\/tr)[^>]*>/\\n/gi; s/<[^>]+>//g; s/&nbsp;/ /g; s/&lt;/</g; s/&gt;/>/g; s/&quot;/\"/g; s/&amp;/&/g; s/[ \\t]+/ /g; s/\\n\\s*\\n+/\\n\\n/g' | head -c 40000"
+    let text = shell_out(script, [url.clone()])
+    if text.trim().is_empty() { return ("nothing could be read from $url", true) }
+    (text, false)
+}
+
+fn todo_path(s: AppState) -> str needs { std.sys.Env } {
+    "${state_dir(s.home)}/todos/${s.session_id}.json"
+}
+
+pub fn render_todos(raw: str) -> str {
+    let .Some(doc) = try_json(raw) else { return "No tasks yet." }
+    let .Some(todos) = doc.get_view("todos") else { return "No tasks yet." }
+    let out = ""
+    for i in 0..todos.len() {
+        let .Some(item) = todos.at_view(i) else { continue }
+        let mark = match json_str_field(item, "status") {
+            "completed" => "[x]",
+            "in_progress" => "[>]",
+            "cancelled" => "[-]",
+            _ => "[ ]",
+        }
+        out.push("$mark ${json_str_field(item, "content")}\n")
+    }
+    if out.is_empty() { "No tasks yet." } else { out }
+}
+
+pub fn read_todos(s: AppState) -> str needs { std.sys.Fs, std.sys.Env } {
+    render_todos(read_or_empty(todo_path(s)))
+}
+
+fn tool_todo_write(s: AppState, args: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    ensure_dir("${state_dir(s.home)}/todos")
+    if !save_text(todo_path(s), args) { return ("could not save the task list", true) }
+    (render_todos(args), false)
+}
+
+pub fn tool_ask_user(s: AppState, question: str, options: str) -> (str, bool) needs { std.sys.Process } {
+    if !s.interactive { return ("no user is available in this run; choose the most reasonable option and say which", false) }
+    let script = "exec </dev/tty; old=$$(stty -g); stty sane; trap 'stty \"$$old\"' EXIT INT TERM; printf '\\n? %s\\n' \"$$1\" >/dev/tty; [ -n \"$$2\" ] && printf '  (%s)\\n' \"$$2\" >/dev/tty; printf '> ' >/dev/tty; IFS= read -r a; printf %s \"$$a\""
+    let answer = shell_out(script, [question.clone(), options.clone()])
+    if answer.trim().is_empty() { return ("the user gave no answer", false) }
+    ("the user answered: $answer", false)
+}
+
+fn task_dir(s: AppState) -> str needs { std.sys.Env } {
+    "${state_dir(s.home)}/tasks/${s.session_id}"
+}
+
+// Start a command that outlives the turn. Its own process group lets it be stopped whole.
+pub fn tool_background(s: AppState, command: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if command.is_empty() { return ("a command is required", true) }
+    let dir = task_dir(s)
+    ensure_dir(dir)
+    let script = "cd \"$$2\" || exit 1; log=\"$$1/$$$$.log\"; /usr/bin/perl -e 'setpgrp(0,0); exec @ARGV' /bin/sh -c '/bin/sh -c \"$$1\"; echo \"$$?\" >\"$$2\"' sh \"$$3\" \"$$1/$$$$.exit\" >\"$$log\" 2>&1 </dev/null & p=$$!; mv \"$$log\" \"$$1/$$p.log\"; echo $$$$ >\"$$1/$$p.tag\"; printf %s \"$$p\""
+    let id = shell_out(script, [dir.clone(), s.cwd.clone(), command.clone()]).trim().clone()
+    if id.is_empty() { return ("could not start the command", true) }
+    ("started background task $id. Read it with get_task_output, stop it with kill_task.", false)
+}
+
+fn known_task(s: AppState, id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let _ = std.text.parse_u64(id) catch { _ => return false }
+    file_exists("${task_dir(s)}/$id.log")
+}
+
+fn tool_task_output(s: AppState, id: str, wait_secs: u64) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !known_task(s, id) { return ("no background task with id '$id'", true) }
+    let dir = task_dir(s)
+    let tag = read_or_empty("$dir/$id.tag").trim().clone()
+    let ticks = if wait_secs > 300 { 1500u64 } else { wait_secs * 5 }
+    let _ = shell_out("i=0; while [ $$i -lt \"$$2\" ] && kill -0 \"$$1\" 2>/dev/null; do sleep 0.2; i=$$((i+1)); done", [id.clone(), "$ticks"])
+    let code = read_or_empty("$dir/$tag.exit").trim().clone()
+    let status = if code.is_empty() { "running" } else { "exited with code $code" }
+    let text = read_or_empty("$dir/$id.log")
+    let shown = if text.len() > 20000 { shell_out("tail -c 20000 \"$$1\"", ["$dir/$id.log"]) } else { text }
+    ("task $id: $status\n$shown", false)
+}
+
+fn tool_kill_task(s: AppState, id: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !known_task(s, id) { return ("no background task with id '$id'", true) }
+    let _ = shell_out("kill -TERM -- \"-$$1\" 2>/dev/null; sleep 0.3; kill -KILL -- \"-$$1\" 2>/dev/null; true", [id.clone()])
+    ("stopped task $id", false)
+}
+
+@derive(Eq, Show)
+pub struct AgentDef {
+    pub name: str,
+    pub description: str = "",
+    pub prompt: str = "",
+    pub tools: Vec<str> = [],
+    pub model: str = "",
+    pub permission_mode: str = "",
+}
+
+// Grok's and Claude's tool names, as blood-grok spells them.
+pub fn canonical_tool(name: str) -> str {
+    let low = ascii_lower(name.trim())
+    match low {
+        "read_file" => "read",
+        "search_replace" | "multiedit" => "edit",
+        "create_file" => "write",
+        "run_terminal_command" | "run_terminal_cmd" | "shell" => "bash",
+        "list_dir" => "ls",
+        "glob" => "find",
+        "websearch" => "web_search",
+        "webfetch" => "web_fetch",
+        "xsearch" => "x_search",
+        "spawn_subagent" | "agent" => "task",
+        "todowrite" => "todo_write",
+        "askuserquestion" => "ask_user_question",
+        _ => low,
+    }
+}
+
+pub fn canonical_tools(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in list.replace("[", "").replace("]", "").replace("\"", "").split(",") {
+        if !t.trim().is_empty() { out.push(canonical_tool(t)) }
+    }
+    out
+}
+
+fn add_agent(def: AgentDef, mut out: Vec<AgentDef>) {
+    for a in out {
+        if ascii_lower(a.name) == ascii_lower(def.name) { return }
+    }
+    out.push(def.clone())
+}
+
+pub fn agent_from_file(path: str) -> Option<AgentDef> needs { std.sys.Fs } {
+    let raw = read_or_empty(path)
+    if raw.is_empty() { return .None }
+    let name = parse_frontmatter_field(raw, "name")
+    let model = parse_frontmatter_field(raw, "model")
+    .Some(AgentDef {
+        name: if name.is_empty() { basename_no_ext(path) } else { name },
+        description: parse_frontmatter_field(raw, "description"),
+        prompt: strip_frontmatter(raw),
+        tools: canonical_tools(parse_frontmatter_field(raw, "tools")),
+        model: if model.starts_with("grok") { model } else { "" },
+        permission_mode: parse_frontmatter_field(raw, "permissionMode"),
+    })
+}
+
+// `--agents '{"name":{"description":..,"prompt":..,"tools":[..]}}'`
+pub fn agents_from_json(raw: str, mut out: Vec<AgentDef>) -> bool {
+    let .Some(doc) = try_json(raw) else { return false }
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values[i].clone()
+            let tools: Vec<str> = []
+            for t in json_str_array_field(v, "tools") { tools.push(canonical_tool(t)) }
+            add_agent(AgentDef {
+                name: keys[i].clone(),
+                description: json_str_field(v, "description"),
+                prompt: json_str_field(v, "prompt"),
+                tools: tools,
+                model: json_str_field(v, "model"),
+                permission_mode: json_str_field(v, "permissionMode"),
+            }, mut out)
+        }
+        return true
+    }
+    false
+}
+
+pub fn load_agents(home: str, cwd: str, include_project: bool, plugins: [str]) -> Vec<AgentDef> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = []
+    if include_project {
+        for dir in project_chain(cwd) {
+            dirs.push("$dir/.grok/agents")
+            dirs.push("$dir/.claude/agents")
+        }
+    }
+    dirs.push("${grok_home(home)}/agents")
+    dirs.push("$home/.claude/agents")
+    for p in plugins { dirs.push("$p/agents") }
+    let out: Vec<AgentDef> = []
+    for dir in dirs {
+        for name in sorted_names(dir) {
+            if !name.ends_with(".md") { continue }
+            if agent_from_file("$dir/$name") is .Some(def) { add_agent(def, mut out) }
+        }
+    }
+    add_agent(AgentDef { name: "general-purpose", description: "any task" }, mut out)
+    add_agent(AgentDef {
+        name: "explore",
+        description: "search and read a codebase; cannot edit files",
+        prompt: "You are exploring a codebase. Search and read, then report what you found with file paths. Do not change anything.",
+        tools: ["read", "grep", "find", "ls", "bash", "web_search", "web_fetch"],
+    }, mut out)
+    add_agent(AgentDef {
+        name: "plan",
+        description: "explore and return an implementation plan; cannot edit files",
+        prompt: "Explore as needed, then return a step-by-step implementation plan naming the files to change. Do not change anything.",
+        permission_mode: "plan",
+    }, mut out)
+    out
+}
+
+// xAI image generation, saved into the working folder.
+fn tool_image_gen(s: AppState, prompt: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if prompt.trim().is_empty() { return ("a prompt is required", true) }
+    let base = if s.base_url.is_empty() { std.sys.Env.var_non_empty("XAI_BASE_URL") ?? "https://api.x.ai/v1" } else { s.base_url.clone() }
+    let model = std.sys.Env.var_non_empty("BLOOD_GROK_IMAGE_MODEL") ?? "grok-imagine-image"
+    let body = "{\"model\":${json_string(model)},\"prompt\":${json_string(prompt)},\"response_format\":\"b64_json\"}"
+    let dir = if s.sandbox.name.is_empty() { s.cwd.clone() } else { real_path(s.cwd) }
+    if sandbox_refuses(s.sandbox, dir, true) { return ("blocked by the ${s.sandbox.name} sandbox", true) }
+    let path = "$dir/image-${std.sys.Process.pid()}-${s.next_id}.jpg"
+    let reply = "$path.json"
+    // The key goes to curl on stdin so it never shows in the process list.
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "-m", "120", "-K", "-", "-H", "Content-Type: application/json", "--data-raw", body.clone(), "-o", reply.clone(), "$base/images/generations"] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return ("could not run curl", true) }
+    let _ = child.write_all(std.bytes.of_str("header = \"Authorization: Bearer ${s.api_key}\"\n").view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let ignored = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_within(mut ignored, 130_000_000_000) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let decode = "if /usr/bin/perl -MMIME::Base64 -0777 -e 'open my $$i, \"<\", $$ARGV[0] or exit 1; my $$t = <$$i>; $$t =~ /\"b64_json\"\\s*:\\s*\"([^\"]+)\"/ or exit 1; my $$d = $$1; $$d =~ s{\\\\/}{/}g; open my $$o, \">\", $$ARGV[1] or exit 1; binmode $$o; print $$o decode_base64($$d)' \"$$1\" \"$$2\"; then printf saved; else head -c 300 \"$$1\"; fi; rm -f \"$$1\""
+    let out = shell_out(decode, [reply.clone(), path.clone()]).trim().clone()
+    if out != "saved" { return ("image generation failed: $out", true) }
+    ("saved the image to $path", false)
+}
+
+// The tools in this file that take arguments from the model.
+pub fn run_local_grok_tool(s: AppState, name: str, args: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let doc = try_json(if args.is_empty() { "{}" } else { args.clone() })
+    let .Some(v) = doc else { return ("the arguments were not valid JSON", true) }
+    match name {
+        "web_fetch" => tool_web_fetch(json_str_field(v, "url")),
+        "image_gen" => tool_image_gen(s, json_str_field(v, "prompt")),
+        "todo_write" => tool_todo_write(s, args),
+        "ask_user_question" => {
+            let options = std.text.join(json_str_array_field(v, "options"), " / ")
+            tool_ask_user(s, json_str_field(v, "question"), options)
+        }
+        "background_bash" => {
+            let command = json_str_field(v, "command")
+            tool_background(s, if command.is_empty() { "" } else { sandboxed_command(s.sandbox, command) })
+        }
+        "get_task_output" => tool_task_output(s, json_str_field(v, "task_id"), json_u64_field(v, "wait_seconds")),
+        "kill_task" => tool_kill_task(s, json_str_field(v, "task_id")),
+        "memory_remember" => (remember(s.home, s.cwd, json_str_field(v, "note"), json_bool_field(v, "everywhere") ?? false), false),
+        "memory_search" => (recall(s.home, s.cwd, json_str_field(v, "query")), false),
+        "memory_forget" => (forget(s.home, s.cwd, json_str_field(v, "query")), false),
+        _ => ("unknown tool: $name", true),
+    }
+}
+
+// Grok's grep: regular expressions over a file or a whole tree, honoring ignore files.
+pub fn grok_grep(cwd: str, path: str, pattern: str) -> (str, bool) needs { std.sys.Process } {
+    if pattern.is_empty() { return ("a pattern is required", true) }
+    let target = if path.trim().is_empty() { "." } else { path.trim() }
+    let script = "cd \"$$1\" || exit 1; if command -v rg >/dev/null 2>&1; then rg -n --no-heading --max-columns 300 -e \"$$3\" -- \"$$2\" 2>&1; else grep -rnIE --exclude-dir=.git --exclude-dir=node_modules -e \"$$3\" -- \"$$2\" 2>&1; fi | head -n 200"
+    let text = shell_out(script, [cwd.clone(), target.clone(), pattern.clone()])
+    if text.trim().is_empty() { return ("no matches", false) }
+    (text, false)
+}

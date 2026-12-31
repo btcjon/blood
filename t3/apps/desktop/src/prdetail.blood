@@ -1,0 +1,92 @@
+namespace t3_desktop
+
+// One pull request in full (description, checks, review), and desktop notifications.
+
+fn field_text(v: view std.json.Value, key: str) -> str {
+    json_str(v, key)
+}
+
+/// `gh pr view --json ...` output as the lines the panel shows.
+pub fn pr_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    let title = json_str(v, "title")
+    if title.len() == 0 { return out }
+    out.push(title)
+    out.push("${json_str(v, "state").lower()} · ${json_str(v, "headRefName")} into ${json_str(v, "baseRefName")}")
+    let review = json_str(v, "reviewDecision")
+    if review.len() > 0 { out.push("Review: ${review.replace("_", " ").lower()}") }
+    if v.get_view("statusCheckRollup") is .Some(checks) {
+        let i = 0u64
+        while checks.at_view(i) is .Some(check) {
+            let name = json_str(check, "name")
+            if name.len() == 0 { name = json_str(check, "context") }
+            let result = json_str(check, "conclusion")
+            if result.len() == 0 { result = json_str(check, "state") }
+            if result.len() == 0 { result = json_str(check, "status") }
+            let mark = if result == "SUCCESS" { "✓" } else if result == "FAILURE" || result == "ERROR" { "✕" } else { "•" }
+            out.push("$mark $name  ${result.replace("_", " ").lower()}")
+            i = i + 1
+        }
+    }
+    out.push("")
+    for line in json_str(v, "body").lines() {
+        if out.len() >= 60 { break }
+        out.push(line.clone())
+    }
+    out
+}
+
+fn load_pr(workspace: str, gh: str, num: u64) -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(gh)
+    cmd.cwd = workspace.clone()
+    for a in ["pr", "view", "$num", "--json", "title,state,body,headRefName,baseRefName,reviewDecision,statusCheckRollup"] { cmd.args.push(a.clone()) }
+    let text = try {
+        let done = std.sys.Process.run(cmd)?
+        done.stdout.clone()
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => ""
+    }
+    let out = pr_lines(text)
+    if out.len() == 0 { out.push("Could not load #$num from GitHub.") }
+    out
+}
+
+fn checkout_pr(workspace: str, gh: str, num: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(gh)
+    cmd.cwd = workspace.clone()
+    for a in ["pr", "checkout", "$num"] { cmd.args.push(a.clone()) }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+/// A macOS notification. The words travel as arguments, never as script.
+fn notify(title: str, body: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    for a in ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"] { cmd.args.push(a.clone()) }
+    cmd.args.push(title.clone())
+    cmd.args.push(body.clone())
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+test "a pull request reads as title, branches, checks and description" {
+    let text = "{\"title\":\"Fix\",\"state\":\"OPEN\",\"headRefName\":\"f\",\"baseRefName\":\"main\",\"reviewDecision\":\"\",\"body\":\"why\",\"statusCheckRollup\":[{\"name\":\"ci\",\"conclusion\":\"SUCCESS\"}]}"
+    let lines = pr_lines(text)
+    assert lines[0] == "Fix"
+    assert lines[1] == "open · f into main"
+    assert lines[2] == "✓ ci  success"
+    assert lines[4] == "why"
+}

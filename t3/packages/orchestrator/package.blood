@@ -1,0 +1,9 @@
+Package {
+    name: "orchestrator"
+    version: "0.1.0"
+    caps: [.Clock, .Db, .Fs, .Process]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "git_ops", caps: [.Fs, .Process] }
+    ]
+}

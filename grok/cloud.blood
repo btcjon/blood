@@ -1,0 +1,399 @@
+namespace blood_pi
+
+// Native cloud providers: Azure OpenAI, Cloudflare (Workers AI, AI Gateway) and Amazon Bedrock.
+// Azure and Cloudflare speak OpenAI chat completions; Bedrock uses the non-streaming Converse API.
+
+pub struct CloudConfig {
+    pub api_key: str,
+    pub has_key: bool,
+    pub key_var: str,
+    pub base_url: str,
+}
+
+pub fn is_cloud_openai_provider(provider: str) -> bool {
+    provider == "azure" || provider == "azure-openai-responses" || provider == "cloudflare-workers-ai" || provider == "cloudflare-ai-gateway"
+}
+
+pub fn cloud_default_model(provider: str) -> str {
+    match provider {
+        "azure" | "azure-openai-responses" => "gpt-5",
+        "cloudflare-workers-ai" => "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "cloudflare-ai-gateway" => "openai/gpt-5",
+        "amazon-bedrock" => "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        _ => "",
+    }
+}
+
+// Value of `key` in one profile of an AWS shared credentials file.
+pub fn aws_profile_value(raw: str, profile: str, key: str) -> str {
+    let inside = false
+    for line in raw.split("\n") {
+        let t = line.trim()
+        if t.starts_with("[") {
+            inside = t == "[$profile]"
+        } else if inside {
+            let eq = t.find("=") catch { NotFound { .. } => continue }
+            if t[0..eq].trim() == key {
+                return t[(eq + 1)..t.len()].trim()
+            }
+        }
+    }
+    ""
+}
+
+pub struct AwsKeys {
+    pub access: str,
+    pub secret: str,
+    pub token: str,
+}
+
+pub fn load_aws_keys(home: str) -> AwsKeys needs { std.sys.Env, std.sys.Fs } {
+    let access = std.sys.Env.var_non_empty("AWS_ACCESS_KEY_ID") ?? ""
+    let secret = std.sys.Env.var_non_empty("AWS_SECRET_ACCESS_KEY") ?? ""
+    if !access.is_empty() && !secret.is_empty() {
+        let token = std.sys.Env.var_non_empty("AWS_SESSION_TOKEN") ?? ""
+        return AwsKeys { access, secret, token }
+    }
+    let profile = std.sys.Env.var_non_empty("AWS_PROFILE") ?? "default"
+    let path = std.sys.Env.var_non_empty("AWS_SHARED_CREDENTIALS_FILE") ?? std.path.join(home, ".aws/credentials")
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return AwsKeys { access: "", secret: "", token: "" }
+    }
+    AwsKeys {
+        access: aws_profile_value(raw, profile, "aws_access_key_id"),
+        secret: aws_profile_value(raw, profile, "aws_secret_access_key"),
+        token: aws_profile_value(raw, profile, "aws_session_token"),
+    }
+}
+
+pub fn aws_region() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("AWS_REGION") ?? (std.sys.Env.var_non_empty("AWS_DEFAULT_REGION") ?? "us-east-1")
+}
+
+pub fn azure_base_url(explicit: str, resource: str) -> str {
+    let raw = explicit.trim().clone()
+    if raw.is_empty() {
+        if resource.is_empty() {
+            return ""
+        }
+        return "https://$resource.openai.azure.com"
+    }
+    let end = raw.len()
+    while end > 0 && raw[0..end].ends_with("/") { end = end - 1 }
+    if raw[0..end].ends_with("/openai/v1") { end = end - 10 }
+    raw[0..end].clone()
+}
+
+// AZURE_OPENAI_DEPLOYMENT_NAME_MAP is "model=deployment,model=deployment".
+pub fn azure_deployment(model: str, mapping: str) -> str {
+    for pair in mapping.split(",") {
+        let eq = pair.find("=") catch { NotFound { .. } => continue }
+        if pair[0..eq].trim() == model {
+            return pair[(eq + 1)..pair.len()].trim()
+        }
+    }
+    model.clone()
+}
+
+pub fn cloud_config(provider: str, home: str) -> CloudConfig needs { std.sys.Env, std.sys.Fs } {
+    if provider == "azure" || provider == "azure-openai-responses" {
+        let key = std.sys.Env.var_non_empty("AZURE_OPENAI_API_KEY") ?? load_auth_key(home, "azure-openai-responses")
+        let explicit = std.sys.Env.var_non_empty("AZURE_OPENAI_BASE_URL") ?? ""
+        let resource = std.sys.Env.var_non_empty("AZURE_OPENAI_RESOURCE_NAME") ?? ""
+        let version = std.sys.Env.var_non_empty("AZURE_OPENAI_API_VERSION") ?? "v1"
+        let base = azure_base_url(explicit, resource)
+        if !base.is_empty() && version != "v1" { base.push("?api-version=$version") }
+        let has = !key.is_empty() && !base.is_empty()
+        return CloudConfig { api_key: key, has_key: has, key_var: "AZURE_OPENAI_API_KEY", base_url: base }
+    }
+    if provider == "cloudflare-workers-ai" || provider == "cloudflare-ai-gateway" {
+        let key = std.sys.Env.var_non_empty("CLOUDFLARE_API_KEY") ?? load_auth_key(home, provider)
+        let account = std.sys.Env.var_non_empty("CLOUDFLARE_ACCOUNT_ID") ?? ""
+        let gateway = std.sys.Env.var_non_empty("CLOUDFLARE_GATEWAY_ID") ?? ""
+        let base = if account.is_empty() {
+            ""
+        } else if provider == "cloudflare-workers-ai" {
+            "https://api.cloudflare.com/client/v4/accounts/$account/ai/v1"
+        } else if gateway.is_empty() {
+            ""
+        } else {
+            "https://gateway.ai.cloudflare.com/v1/$account/$gateway/compat"
+        }
+        let has = !key.is_empty() && !base.is_empty()
+        return CloudConfig { api_key: key, has_key: has, key_var: "CLOUDFLARE_API_KEY", base_url: base }
+    }
+    let bearer = std.sys.Env.var_non_empty("AWS_BEARER_TOKEN_BEDROCK") ?? load_auth_key(home, "amazon-bedrock")
+    let keys = load_aws_keys(home)
+    let has = !bearer.is_empty() || (!keys.access.is_empty() && !keys.secret.is_empty())
+    let zone = aws_region()
+    let secret = bearer.clone()
+    if secret.is_empty() && has {
+        secret = "sigv4\t$zone\t${keys.access}\t${keys.secret}\t${keys.token}"
+    }
+    CloudConfig { api_key: secret, has_key: has, key_var: "AWS_BEARER_TOKEN_BEDROCK", base_url: "https://bedrock-runtime.$zone.amazonaws.com" }
+}
+
+pub struct CloudRequest {
+    pub url: str,
+    pub headers: Vec<str>,
+    pub payload: str,
+}
+
+// No environment reads here: this also runs on the interactive stream worker.
+pub fn cloud_openai_request(s: AppState, active: [Message]) -> CloudRequest {
+    let headers: Vec<str> = []
+    if s.provider == "azure" || s.provider == "azure-openai-responses" {
+        headers.push("api-key: ${s.api_key}")
+        let base = ""
+        let query = ""
+        for part in s.base_url.split("?") {
+            if base.is_empty() { base = part.clone() } else { query = "?$part" }
+        }
+        return CloudRequest { url: "$base/openai/v1/chat/completions$query", headers, payload: build_openai_payload(s, active, true) }
+    }
+    if s.provider == "cloudflare-ai-gateway" {
+        headers.push("cf-aig-authorization: Bearer ${s.api_key}")
+    } else {
+        headers.push("Authorization: Bearer ${s.api_key}")
+    }
+    CloudRequest { url: "${s.base_url}/chat/completions", headers, payload: build_openai_payload(s, active, true) }
+}
+
+// curl config for Bedrock auth: a bearer key, or SigV4 parts packed by `cloud_config`.
+pub fn bedrock_curl_config(secret: str) -> str {
+    let parts: Vec<str> = []
+    for part in secret.split("\t") { parts.push(part.clone()) }
+    if parts.len() != 5 || parts[0] != "sigv4" {
+        return "header = \"Authorization: Bearer $secret\"\n"
+    }
+    let out = "aws-sigv4 = \"aws:amz:${parts[1]}:bedrock\"\nuser = \"${parts[2]}:${parts[3]}\"\n"
+    if !parts[4].is_empty() {
+        out.push("header = \"x-amz-security-token: ${parts[4]}\"\n")
+    }
+    out
+}
+
+fn push_bedrock_tool_config(mut b: std.bytes.Bytes, s: AppState) {
+    let tools = std.json.Value.parse(openai_tools_with_mcp(s)) catch { std.json.Bad { .. } => return }
+    b.push_str(",\"toolConfig\":{\"tools\":[")
+    let first = true
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { continue }
+        let .Some(f) = tool.get_view("function") else { continue }
+        let .Some(params) = f.get_view("parameters") else { continue }
+        if !first { b.push_str(",") }
+        first = false
+        b.push_str("{\"toolSpec\":{\"name\":")
+        std.json.push_str(mut b, json_str_field(f, "name"))
+        b.push_str(",\"description\":")
+        std.json.push_str(mut b, json_str_field(f, "description"))
+        b.push_str(",\"inputSchema\":{\"json\":")
+        b.push_str(params.encode())
+        b.push_str("}}}")
+    }
+    b.push_str("]}")
+}
+
+// Converse requires alternating roles, so adjacent blocks of one role share a message.
+fn open_bedrock_block(mut b: std.bytes.Bytes, last_role: str, role: str) {
+    if last_role == role {
+        b.push_str(",")
+        return
+    }
+    if !last_role.is_empty() { b.push_str("]},") }
+    b.push_str("{\"role\":")
+    std.json.push_str(mut b, role)
+    b.push_str(",\"content\":[")
+}
+
+pub fn build_bedrock_payload(s: AppState, active: [Message]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"system\":[{\"text\":")
+    std.json.push_str(mut b, s.system_prompt)
+    b.push_str("}],\"messages\":[")
+    let last = ""
+    for m in active {
+        match m.role {
+            .User => {
+                open_bedrock_block(mut b, last, "user")
+                last = "user"
+                b.push_str("{\"text\":")
+                std.json.push_str(mut b, m.content)
+                b.push_str("}")
+                for img in m.images {
+                    let kind = image_media_type(img)
+                    b.push_str(",{\"image\":{\"format\":")
+                    std.json.push_str(mut b, kind[6..kind.len()])
+                    b.push_str(",\"source\":{\"bytes\":")
+                    std.json.push_str(mut b, image_data(img))
+                    b.push_str("}}}")
+                }
+            }
+            .Assistant => {
+                if m.content.is_empty() && m.tool_calls.is_empty() { continue }
+                open_bedrock_block(mut b, last, "assistant")
+                last = "assistant"
+                let first = true
+                if !m.content.is_empty() {
+                    b.push_str("{\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    b.push_str("}")
+                    first = false
+                }
+                for tc in m.tool_calls {
+                    if !first { b.push_str(",") }
+                    first = false
+                    b.push_str("{\"toolUse\":{\"toolUseId\":")
+                    std.json.push_str(mut b, tc.id)
+                    b.push_str(",\"name\":")
+                    std.json.push_str(mut b, tc.name)
+                    b.push_str(",\"input\":")
+                    b.push_str(tool_args_json_str(tc))
+                    b.push_str("}}")
+                }
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    open_bedrock_block(mut b, last, "user")
+                    last = "user"
+                    b.push_str("{\"toolResult\":{\"toolUseId\":")
+                    std.json.push_str(mut b, tr.tool_call_id)
+                    b.push_str(",\"status\":")
+                    b.push_str(if tr.is_error { "\"error\"" } else { "\"success\"" })
+                    b.push_str(",\"content\":[{\"text\":")
+                    std.json.push_str(mut b, tr.output)
+                    b.push_str("}]}}")
+                }
+            }
+            .System => ()
+        }
+    }
+    if !last.is_empty() { b.push_str("]}") }
+    b.push_str("]")
+    push_bedrock_tool_config(mut b, s)
+    b.push_str(",\"inferenceConfig\":{\"maxTokens\":8192}}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn parse_bedrock_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from Bedrock: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    let .Some(output) = doc.get_view("output") else {
+        let msg = json_str_field(doc, "message")
+        if msg.is_empty() { msg = truncate_text(raw, 200) }
+        return ProviderReply { text: "Bedrock API error: $msg", is_error: true }
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    if output.get_view("message") is .Some(msg) {
+        if msg.get_view("content") is .Some(arr) {
+            for i in 0..arr.len() {
+                let .Some(block) = arr.at_view(i) else { continue }
+                let t = json_str_field(block, "text")
+                if !t.is_empty() {
+                    if !text.is_empty() { text.push("\n") }
+                    text.push(t)
+                }
+                if block.get_view("toolUse") is .Some(tu) {
+                    let id = json_str_field(tu, "toolUseId")
+                    let name = json_str_field(tu, "name")
+                    if tu.get_view("input") is .Some(inp) {
+                        calls.push(tool_call_from_json(id, name, inp.clone()))
+                    } else {
+                        calls.push(ToolCall { id, name })
+                    }
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    if doc.get_view("usage") is .Some(u) {
+        tin = json_u64_field(u, "inputTokens")
+        tout = json_u64_field(u, "outputTokens")
+    }
+    ProviderReply { text, tool_calls: calls, tokens_in: tin, tokens_out: tout, stop_reason: json_str_field(doc, "stopReason") }
+}
+
+pub fn bedrock_url(base: str, model: str) -> str {
+    let id = std.bytes.Bytes.new()
+    let first = true
+    for part in model.split(":") {
+        if !first { id.push_str("%3A") }
+        first = false
+        id.push_str(part)
+    }
+    let encoded = id.to_str() catch { std.Malformed { .. } => "" }
+    "$base/model/$encoded/converse"
+}
+
+// Secrets go to curl through a config on stdin so they never appear in the process list.
+pub fn call_bedrock(
+    s: AppState,
+    active: [Message],
+    cancel_flag: std.sync.Atomic<bool>,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process } {
+    let tmp = "/tmp/blood_pi_req_${std.sys.Process.pid()}.json"
+    std.sys.write_text(tmp, build_bedrock_payload(s, active)) catch {
+        std.sys.IoError { kind, .. } => return ProviderReply { text: "error writing request payload: ${kind.message()}", is_error: true }
+    }
+    let config = bedrock_curl_config(s.api_key)
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--max-time", "300", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "@$tmp")
+    std.sys.arg(mut cmd, bedrock_url(s.base_url, s.model))
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => () }
+            return ProviderReply { text: "error spawning curl: ${kind.message()}", is_error: true }
+        }
+    }
+    let _ = child.write_all(std.bytes.of_str(config).view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+
+    let body = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let cancelled = false
+    while true {
+        if cancel_flag.load(.Acquire) {
+            cancelled = true
+            break
+        }
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut body, 25_000_000)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.TimedOut { break }
+            }
+        }
+    }
+    if cancelled {
+        child.abort()
+    } else {
+        let _ = child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+        let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    }
+    let _ = std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => () }
+    if cancelled {
+        return ProviderReply { text: "", stop_reason: "cancelled" }
+    }
+    let raw = body.to_str() catch { std.Malformed { .. } => "" }
+    if raw.is_empty() {
+        let stderr_str = err_buf.to_str() catch { std.Malformed { .. } => "" }
+        return ProviderReply { text: "curl failed: ${stderr_str.trim()}", is_error: true }
+    }
+    parse_bedrock_response(raw)
+}

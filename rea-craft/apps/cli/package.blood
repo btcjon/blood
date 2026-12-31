@@ -1,0 +1,12 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Process]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../../pkg/core" }, caps: [] }
+        Dep { name: "formats", source: .Path { path: "../../pkg/formats" }, caps: [] }
+        Dep { name: "store", source: .Path { path: "../../pkg/store" }, caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [.Fs, .Stdio, .Clock, .Process] }
+        Dep { name: "conversion", source: .Path { path: "../../pkg/conversion" }, caps: [] }
+    ]
+}

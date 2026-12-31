@@ -1,0 +1,18 @@
+namespace blood_pi
+
+// What bash sees, as in pi: the session's PI_* variables, pi's bin folder on
+// PATH, and the shellPath / shellCommandPrefix settings.
+pub fn tool_context(s: AppState) -> ToolContext needs { std.sys.Env, std.sys.Fs } {
+    let env: Vec<str> = ["PI_CODING_AGENT=true", "AI_AGENT=pi", "PI_SESSION_ID=${s.session_id}"]
+    let file = if s.no_session { "" } else { s.session_file.clone() }
+    if file.is_empty() { env.push("PI_SESSION_FILE") } else { env.push("PI_SESSION_FILE=$file") }
+    env.push("PI_PROVIDER=${s.provider}")
+    env.push("PI_MODEL=${s.model}")
+    env.push("PI_REASONING_LEVEL=${if s.reasoning_effort.is_empty() { "medium" } else { s.reasoning_effort.clone() }}")
+    let bin = std.path.join(s.agent_dir, "bin")
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    if !s.agent_dir.is_empty() && !path.split(":").contains(bin) { env.push("PATH=$bin:$path") }
+    let shell = s.shell_path.clone()
+    if shell.starts_with("~/") { shell = std.path.join(s.home, shell[2..shell.len()].clone()) }
+    ToolContext { cwd: s.cwd.clone(), home: s.home.clone(), agent_dir: s.agent_dir.clone(), shell, prefix: s.shell_prefix.clone(), env }
+}

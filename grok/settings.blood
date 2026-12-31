@@ -1,0 +1,442 @@
+namespace blood_pi
+
+// Settings loader and writer with user (<agent_dir>/settings.json) and
+// project (<cwd>/.pi/settings.json) precedence. CLI flags always win over both.
+
+@derive(Eq, Show)
+pub struct PiSettings {
+    pub default_provider: str = "",
+    pub default_model: str = "",
+    pub default_thinking_level: str = "",
+    pub theme: str = "",
+    pub session_dir: str = "",
+    pub approval_policy: str = "",
+    pub extra_tools: bool = false,
+    pub default_tools: Vec<str> = [],
+    pub has_extra_tools: bool = false,
+    pub show_thinking: bool = true,
+    pub has_show_thinking: bool = false,
+    pub enabled_models: Vec<str> = [],
+    pub packages: Vec<str> = [],
+    pub mcp_servers: Vec<str> = [],
+    pub loaded_sources: Vec<str> = [],
+    pub retry_off: bool = false,
+    pub retry_max: u64 = 0,
+    pub retry_delay_ms: u64 = 0,
+    pub compaction_off: bool = false,
+    pub compaction_reserve: u64 = 0,
+    pub compaction_keep: u64 = 0,
+}
+
+pub fn json_bool_field(obj: std.json.Value, key: str) -> Option<bool> {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn json_str_array_field(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj.get_view(key) is .Some(arr) {
+        for i in 0..arr.len() {
+            let .Some(it) = arr.at_view(i) else { continue }
+            if it.as_str() is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_settings_json(raw: str, source_label: str, mut dst: PiSettings) -> bool {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return false
+    }
+    let dp = json_str_field(val, "defaultProvider")
+    if !dp.is_empty() { dst.default_provider = dp }
+    let dm = json_str_field(val, "defaultModel")
+    if !dm.is_empty() { dst.default_model = dm }
+    let dt = json_str_field(val, "defaultThinkingLevel")
+    if !dt.is_empty() { dst.default_thinking_level = dt }
+    let th = json_str_field(val, "theme")
+    if !th.is_empty() { dst.theme = th }
+    let sd = json_str_field(val, "sessionDir")
+    if !sd.is_empty() { dst.session_dir = sd }
+    let ap = json_str_field(val, "approvalPolicy")
+    if !ap.is_empty() { dst.approval_policy = ap }
+
+    if json_bool_field(val, "extraTools") is .Some(b) {
+        dst.extra_tools = b
+        dst.has_extra_tools = true
+    }
+    if json_bool_field(val, "showThinking") is .Some(b) {
+        dst.show_thinking = b
+        dst.has_show_thinking = true
+    }
+
+    if val.get_view("retry") is .Some(r) {
+        if json_bool_field(r, "enabled") is .Some(b) { dst.retry_off = !b }
+        let max = json_u64_field(r, "maxRetries")
+        if max > 0 { dst.retry_max = max }
+        let delay = json_u64_field(r, "baseDelayMs")
+        if delay > 0 { dst.retry_delay_ms = delay }
+    }
+
+    if val.get_view("compaction") is .Some(c) {
+        if json_bool_field(c, "enabled") is .Some(b) { dst.compaction_off = !b }
+        let reserve = json_u64_field(c, "reserveTokens")
+        if reserve > 0 { dst.compaction_reserve = reserve }
+        let keep = json_u64_field(c, "keepRecentTokens")
+        if keep > 0 { dst.compaction_keep = keep }
+    }
+
+    let dt = json_str_array_field(val, "defaultTools")
+    if !dt.is_empty() { dst.default_tools = dt }
+    let em = json_str_array_field(val, "enabledModels")
+    if !em.is_empty() { dst.enabled_models = em }
+    let pkgs = json_str_array_field(val, "packages")
+    if !pkgs.is_empty() {
+        for p in pkgs {
+            dst.packages.push(p.clone())
+        }
+    }
+    let mcps = json_str_array_field(val, "mcpServers")
+    if !mcps.is_empty() {
+        for m in mcps {
+            dst.mcp_servers.push(m.clone())
+        }
+    }
+    dst.loaded_sources.push(source_label.clone())
+    true
+}
+
+pub fn load_merged_settings_scoped(agent_dir: str, cwd: str, include_project: bool) -> PiSettings needs { std.sys.Fs } {
+    let dst = PiSettings {}
+    if !agent_dir.is_empty() {
+        let user_path = std.path.join(agent_dir, "settings.json")
+        let raw_u = std.sys.Fs.read_text(user_path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => ""
+        }
+        if !raw_u.trim().is_empty() {
+            let _ = apply_settings_json(raw_u, user_path, mut dst)
+        }
+    }
+    if include_project {
+        let proj_path = resolve_path(cwd, ".pi/settings.json")
+        let raw_p = std.sys.Fs.read_text(proj_path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => ""
+        }
+        if !raw_p.trim().is_empty() {
+            let _ = apply_settings_json(raw_p, proj_path, mut dst)
+        }
+    }
+    dst
+}
+
+pub fn load_merged_settings(agent_dir: str, cwd: str) -> PiSettings needs { std.sys.Fs } {
+    load_merged_settings_scoped(agent_dir, cwd, true)
+}
+
+@derive(Eq, Show)
+pub struct BloodPiDefaults {
+    pub default_provider: str = "",
+    pub default_model: str = "",
+    pub source_path: str = "",
+}
+
+pub fn blood_pi_settings_path(agent_dir: str) -> str {
+    std.path.join(agent_dir, "blood-pi.json")
+}
+
+pub fn load_blood_pi_defaults(agent_dir: str) -> BloodPiDefaults needs { std.sys.Fs } {
+    if agent_dir.is_empty() {
+        return BloodPiDefaults {}
+    }
+    let path = blood_pi_settings_path(agent_dir)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return BloodPiDefaults {}
+    }
+    if raw.trim().is_empty() {
+        return BloodPiDefaults {}
+    }
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return BloodPiDefaults {}
+    }
+    let dp = json_str_field(val, "defaultProvider").trim()
+    let dm = json_str_field(val, "defaultModel").trim()
+    if dp.is_empty() && dm.is_empty() {
+        return BloodPiDefaults {}
+    }
+    BloodPiDefaults {
+        default_provider: dp,
+        default_model: dm,
+        source_path: path,
+    }
+}
+
+// Writes only non-credential Blood Pi default provider/model selection to
+// <agent_dir>/blood-pi.json. Never touches official Pi settings.json or auth files.
+pub fn save_blood_pi_defaults(agent_dir: str, provider: str, model: str) -> Result<str, str> needs { std.sys.Fs } {
+    if agent_dir.is_empty() {
+        return .Err("cannot save Blood Pi default: agent directory is empty")
+    }
+    let prov = provider.trim()
+    let mdl = model.trim()
+    if prov.is_empty() {
+        return .Err("provider cannot be empty")
+    }
+    if ascii_lower(prov) == "codex" && ascii_lower(mdl) == "default" {
+        mdl = ""
+    }
+    let path = blood_pi_settings_path(agent_dir)
+    let parent = std.path.parent(path) catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"defaultProvider\": ")
+    std.json.push_str(mut b, prov)
+    if !mdl.is_empty() {
+        b.push_str(",\n  \"defaultModel\": ")
+        std.json.push_str(mut b, mdl)
+    }
+    b.push_str("\n}\n")
+    let out = b.to_str() catch { std.Malformed { .. } => "{}\n" }
+    let res: Result<str, str> = try {
+        std.sys.write_text(path, out)?
+        Result.Ok(path.clone())
+    } catch {
+        e => Result.Err("failed to write '$path': $e")
+    }
+    res
+}
+
+pub fn clear_blood_pi_defaults(agent_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if agent_dir.is_empty() {
+        return .Ok("")
+    }
+    let path = blood_pi_settings_path(agent_dir)
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Ok(path)
+    }
+    let res: Result<str, str> = try {
+        std.sys.Fs.remove(path)?
+        Result.Ok(path.clone())
+    } catch {
+        e => Result.Err("failed to remove '$path': $e")
+    }
+    res
+}
+
+pub fn format_settings_summary(s: AppState) -> str {
+    let out = "Settings:\n"
+    let sources = if s.settings_sources.is_empty() {
+        "none (defaults)"
+    } else {
+        std.text.join(s.settings_sources, ", ")
+    }
+    out.push("  sources:       $sources\n")
+    let bp_label = if s.blood_default_provider.is_empty() && s.blood_default_model.is_empty() {
+        "(unset; falls back to settings.json)"
+    } else {
+        "${s.blood_default_provider}/${codex_display_model(s.blood_default_provider, s.blood_default_model)}"
+    }
+    out.push("  bloodDefault:  $bp_label\n")
+    if !s.agent_dir.is_empty() {
+        out.push("  bloodConfig:   ${blood_pi_settings_path(s.agent_dir)}\n")
+    }
+    out.push("  provider:      ${s.provider}\n")
+    out.push("  model:         ${codex_display_model(s.provider, s.model)}\n")
+    out.push("  effort:        ${if s.reasoning_effort.is_empty() { "default" } else { s.reasoning_effort.clone() }}\n")
+    out.push("  theme:         ${s.theme}\n")
+    out.push("  approval:      ${s.approval_policy}\n")
+    out.push("  showThinking:  ${s.show_thinking}\n")
+    out.push("  sessionDir:    ${if s.session_dir.is_empty() { "(default)" } else { s.session_dir.clone() }}\n")
+    let scoped = if s.scoped_models.is_empty() { "(all)" } else { std.text.join(s.scoped_models, ", ") }
+    out.push("  enabledModels: $scoped\n")
+    if !s.packages.is_empty() {
+        out.push("  packages:      ${std.text.join(s.packages, ", ")}\n")
+    }
+    if !s.mcp_servers.is_empty() {
+        out.push("  mcpServers:    ${std.text.join(s.mcp_servers, ", ")}\n")
+    }
+    out.push("\nUpdate live with: /settings <key> <value>  (theme, approval, thinking, effort, model, provider, default)")
+    out
+}
+
+pub fn builtin_model_catalog() -> Vec<str> {
+    [
+        "codex/default",
+        "codex/gpt-6.2-sol",
+        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-opus-4-5",
+        "anthropic/claude-haiku-4-5",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "openai/gpt-4.1",
+        "google/gemini-2.5-pro",
+        "google/gemini-2.5-flash",
+        "xai/grok-4.7",
+        "xai/grok-4",
+        "openrouter/anthropic/claude-sonnet-4.5",
+        "deepseek/deepseek-chat",
+        "groq/llama-3.3-70b-versatile",
+        "mistral/mistral-large-latest",
+        "together/meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "fireworks/accounts/fireworks/models/llama-v3p3-70b-instruct",
+        "cerebras/llama-3.3-70b",
+        "azure-openai-responses/gpt-5",
+        "amazon-bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "cloudflare-workers-ai/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "cloudflare-ai-gateway/openai/gpt-5",
+        "ollama/qwen3-coder",
+        "local/blood-local",
+    ]
+}
+
+// Simple glob matcher supporting `*` wildcards (case-insensitive).
+pub fn match_glob_ci(text: str, pattern: str) -> bool {
+    let t = ascii_lower(text)
+    let p = ascii_lower(pattern.trim())
+    if p.is_empty() || p == "*" {
+        return true
+    }
+    if !p.contains("*") {
+        return t.contains(p)
+    }
+    let parts = p.split("*")
+    let pos: u64 = 0
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            continue
+        }
+        let found = false
+        if i == 0 && !p.starts_with("*") {
+            if t.starts_with(seg) {
+                pos = seg.len()
+                found = true
+            }
+        } else {
+            let k = pos
+            while k + seg.len() <= t.len() {
+                if t[k..(k + seg.len())] == seg {
+                    pos = k + seg.len()
+                    found = true
+                    break
+                }
+                k += 1
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    if !p.ends_with("*") && parts.len() > 0 {
+        let last = parts[parts.len() - 1]
+        if !last.is_empty() && !t.ends_with(last) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn filter_models(catalog: [str], patterns: [str]) -> Vec<str> {
+    if patterns.is_empty() {
+        let all: Vec<str> = []
+        for m in catalog {
+            all.push(m.clone())
+        }
+        return all
+    }
+    let out: Vec<str> = []
+    for m in catalog {
+        for pat in patterns {
+            let (pat_base, _) = split_model_thinking_suffix(pat)
+            if match_glob_ci(m, pat_base) {
+                out.push(m.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn split_csv_trimmed(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn is_tool_enabled(s: AppState, name: str) -> bool {
+    if s.no_tools || (s.no_builtin_tools && !is_added_tool(s, name)) {
+        return false
+    }
+    let low = ascii_lower(name)
+    // Denylist always wins
+    for ex in s.excluded_tools {
+        if match_glob_ci(low, ex) {
+            return false
+        }
+    }
+    if !s.enabled_tools.is_empty() {
+        // Check if purely delta entries (+name / -name)
+        let has_plain = false
+        for en in s.enabled_tools {
+            if !en.starts_with("+") && !en.starts_with("-") {
+                has_plain = true
+                break
+            }
+        }
+        if has_plain {
+            for en in s.enabled_tools {
+                if en.starts_with("+") {
+                    if match_glob_ci(low, en[1..en.len()]) { return true }
+                } else if en.starts_with("-") {
+                    if match_glob_ci(low, en[1..en.len()]) { return false }
+                } else if match_glob_ci(low, en) {
+                    return true
+                }
+            }
+            return false
+        } else {
+            // Delta-only mode against default tools
+            let base = if low == "read" || low == "write" || low == "edit" || low == "bash" || is_added_tool(s, low) {
+                true
+            } else {
+                s.extra_tools
+            }
+            let allowed = base
+            for en in s.enabled_tools {
+                if en.starts_with("+") && match_glob_ci(low, en[1..en.len()]) {
+                    allowed = true
+                } else if en.starts_with("-") && match_glob_ci(low, en[1..en.len()]) {
+                    allowed = false
+                }
+            }
+            return allowed
+        }
+    }
+    if low == "read" || low == "write" || low == "edit" || low == "bash" || is_added_tool(s, low) {
+        true
+    } else {
+        s.extra_tools
+    }
+}
+
+pub fn active_tools_list(s: AppState) -> Vec<str> {
+    let all = ["read", "write", "edit", "bash", "ls", "find", "grep"]
+    let out: Vec<str> = []
+    for t in all {
+        if is_tool_enabled(s, t) {
+            out.push(t.clone())
+        }
+    }
+    out
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    entry: "server.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "providers", caps: [.Env, .Fs, .Process] }
+        Dep { name: "git_ops", caps: [.Fs, .Process] }
+        Dep { name: "orchestrator", caps: [.Clock, .Db, .Fs, .Process] }
+        Dep { name: "client_runtime", caps: [] }
+    ]
+}

@@ -1,0 +1,664 @@
+namespace t3_tui
+
+@derive(Copy, Eq)
+pub enum Msg {
+    NewThread
+    NextThread
+    SendSample
+    SwitchProvider
+    StopSelected
+    ArchiveSelected
+    DrainControl
+    CompactEvents
+    PruneSteps
+    Refresh
+    Quit
+}
+
+pub struct AppState {
+    pub state_dir: str = ".blood-t3"
+    pub persist_to_disk: bool = false
+    pub sink: orchestrator.EventSink
+    pub registry: providers.ProviderRegistry
+    pub selected_idx: u64 = 0
+    pub notice: str = "Ready — Tab cycles controls, Enter runs, q quits"
+    pub should_quit: bool = false
+}
+
+pub fn AppState.new(move sink: orchestrator.EventSink, move registry: providers.ProviderRegistry) -> AppState {
+    AppState {
+        sink
+        registry
+    }
+}
+
+pub fn AppState.new_persistent(
+    state_dir: str,
+    move sink: orchestrator.EventSink,
+    move registry: providers.ProviderRegistry,
+) -> AppState {
+    AppState {
+        state_dir: state_dir.clone()
+        persist_to_disk: true
+        sink
+        registry
+    }
+}
+
+fn selected_thread_id(s: AppState) -> Option<str> {
+    let total = s.sink.projections.len()
+    if total == 0 {
+        return .None
+    }
+    let idx = if s.selected_idx < total { s.selected_idx } else { 0 }
+    .Some(s.sink.projections[idx].thread_id.clone())
+}
+
+fn count_pending_lane(sink: orchestrator.EventSink, lane: contracts.EffectLane) -> u64 {
+    let n: u64 = 0
+    for eff in sink.outbox {
+        if eff.lane == lane && !eff.completed && !eff.retired {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn draw(s: AppState, mut v: tui.View<Msg>) {
+    let p_prov = count_pending_lane(s.sink, .ProviderCall)
+    let p_ctrl = count_pending_lane(s.sink, .Control)
+    let p_ckpt = count_pending_lane(s.sink, .Checkpoint)
+
+    v.col(tui.Box { padding: .all(1), gap: 1 }) { mut v =>
+        v.text("BLOOD T3 — Coding Agent Control Plane", .{ bold: true })
+        v.text(
+            "providers=${s.registry.instances.len()}  threads=${s.sink.projections.len()}  events=${s.sink.events.len()}  outbox=[prov=$p_prov ctrl=$p_ctrl ckpt=$p_ckpt]",
+            .{ dim: true },
+        )
+
+        v.row(tui.Box { gap: 1 }) { mut v =>
+            v.button("new", "New", .NewThread)
+            v.button("next", "Next", .NextThread)
+            v.button("send", "Send", .SendSample)
+            v.button("switch", "Switch", .SwitchProvider)
+            v.button("stop", "Stop", .StopSelected)
+            v.button("archive", "Archive", .ArchiveSelected)
+            v.button("drain", "Drain Ctrl", .DrainControl)
+            v.button("compact", "Compact", .CompactEvents)
+            v.button("prune", "Prune", .PruneSteps)
+            v.button("quit", "Quit", .Quit)
+        }
+
+        v.text("Threads", .{ bold: true })
+        let total_t = s.sink.projections.len()
+        if total_t == 0 {
+            v.text("  (no threads yet — press New)", .{ dim: true })
+        } else {
+            let active_idx = if s.selected_idx < total_t { s.selected_idx } else { 0 }
+            for i in 0..total_t {
+                let p = s.sink.projections[i]
+                let marker = if i == active_idx { ">" } else { " " }
+                v.text(
+                    "$marker ${p.thread_id}  [${p.status}]  ${p.provider_instance_id}  msgs=${p.message_count}  seq=${p.last_seq}",
+                    .{},
+                )
+            }
+        }
+
+        if selected_thread_id(s) is .Some(tid) {
+            v.text("Messages ($tid)", .{ bold: true })
+            let msgs = s.sink.messages_for(tid)
+            if msgs.len() == 0 {
+                v.text("  (no messages yet)", .{ dim: true })
+            } else {
+                let mstart = if msgs.len() > 4 { msgs.len() - 4 } else { 0 }
+                for i in mstart..msgs.len() {
+                    let m = msgs[i]
+                    v.text("  [${m.role}] ${m.content}", .{})
+                }
+            }
+        }
+
+        v.text("Recent Events", .{ bold: true })
+        let total = s.sink.events.len()
+        let start = if total > 5 { total - 5 } else { 0 }
+        for i in start..total {
+            let ev = s.sink.events[i]
+            v.text("  #${ev.seq()}  $ev", .{ dim: true })
+        }
+
+        v.text(s.notice, .{ dim: true })
+    }
+}
+
+fn sync_from_disk(mut s: AppState) needs { std.sys.Fs } {
+    let reloaded = try {
+        orchestrator.EventSink.load_from_dir(s.state_dir)?
+    } catch {
+        orchestrator.OrchestratorError.ThreadAlreadyExists
+        | orchestrator.OrchestratorError.ThreadNotFound
+        | orchestrator.OrchestratorError.EmptyMessage
+        | orchestrator.OrchestratorError.WorktreeShared
+        | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => s.sink.clone()
+    }
+    s.sink = reloaded
+}
+
+fn update_disk(mut s: AppState, msg: Msg) -> tui.Action needs { std.sys.Fs } {
+    match msg {
+        .Quit => {
+            s.should_quit = true
+            .Quit
+        }
+        .Refresh => {
+            sync_from_disk(mut s)
+            s.notice = "Refreshed from disk"
+            .Redraw
+        }
+        .NextThread => {
+            let total = s.sink.projections.len()
+            if total > 0 {
+                s.selected_idx = (s.selected_idx + 1) % total
+                s.notice = "Selected ${s.sink.projections[s.selected_idx].thread_id}"
+            } else {
+                s.notice = "No threads to select"
+            }
+            .Redraw
+        }
+        .NewThread => {
+            let res = try {
+                let tid = orchestrator.with_state_tx<str>(s.state_dir, { mut sink =>
+                    let new_tid = sink.next_thread_id()
+                    let cid = "tui-new-${sink.next_seq}"
+                    try {
+                        let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+                            command_id: cid
+                            thread_id: new_tid.clone()
+                            workspace_path: "."
+                            provider_instance_id: "inst-claude-default"
+                            permission_mode: .Ask
+                        })?
+                        .Ok(new_tid)
+                    } catch {
+                        e => .Err(e)
+                    }
+                })?
+                sync_from_disk(mut s)
+                s.selected_idx = s.sink.projections.len() - 1
+                "Created $tid"
+            } catch {
+                orchestrator.OrchestratorError.ThreadAlreadyExists
+                | orchestrator.OrchestratorError.ThreadNotFound
+                | orchestrator.OrchestratorError.EmptyMessage
+                | orchestrator.OrchestratorError.WorktreeShared
+                | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to create thread"
+            }
+            s.notice = res
+            .Redraw
+        }
+        .SendSample => {
+            if selected_thread_id(s) is .Some(tid) {
+                let res = try {
+                    let _ = orchestrator.with_state_tx<contracts.CommandReceipt>(s.state_dir, { mut sink =>
+                        let cid = "tui-send-${sink.next_seq}"
+                        try {
+                            .Ok(sink.handle(move contracts.ThreadCommand.SendUserMessage {
+                                command_id: cid
+                                thread_id: tid.clone()
+                                body: "Inspect repo and summarize next step"
+                            })?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                    })?
+                    sync_from_disk(mut s)
+                    "Queued ProviderCall on $tid"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to send message"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .SwitchProvider => {
+            if selected_thread_id(s) is .Some(tid) {
+                let idx = if s.selected_idx < s.sink.projections.len() { s.selected_idx } else { 0 }
+                let current = s.sink.projections[idx].provider_instance_id.clone()
+                let next = if current == "inst-claude-default" {
+                    "inst-codex-default"
+                } else {
+                    "inst-claude-default"
+                }
+                let res = try {
+                    let _ = orchestrator.with_state_tx<contracts.CommandReceipt>(s.state_dir, { mut sink =>
+                        let cid = "tui-switch-${sink.next_seq}"
+                        try {
+                            .Ok(sink.handle(move contracts.ThreadCommand.SwitchProvider {
+                                command_id: cid
+                                thread_id: tid.clone()
+                                provider_instance_id: next.clone()
+                            })?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                    })?
+                    sync_from_disk(mut s)
+                    "Switched $tid -> $next"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to switch provider"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .StopSelected => {
+            if selected_thread_id(s) is .Some(tid) {
+                let res = try {
+                    let _ = orchestrator.with_state_tx<contracts.CommandReceipt>(s.state_dir, { mut sink =>
+                        let cid = "tui-stop-${sink.next_seq}"
+                        try {
+                            .Ok(sink.handle(move contracts.ThreadCommand.StopThread {
+                                command_id: cid
+                                thread_id: tid.clone()
+                            })?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                    })?
+                    sync_from_disk(mut s)
+                    "Stop queued on Control lane for $tid"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to stop thread"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .ArchiveSelected => {
+            if selected_thread_id(s) is .Some(tid) {
+                let res = try {
+                    let _ = orchestrator.with_state_tx<contracts.CommandReceipt>(s.state_dir, { mut sink =>
+                        let cid = "tui-archive-${sink.next_seq}"
+                        try {
+                            .Ok(sink.handle(move contracts.ThreadCommand.ArchiveThread {
+                                command_id: cid
+                                thread_id: tid.clone()
+                            })?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                    })?
+                    sync_from_disk(mut s)
+                    "Archived $tid"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to archive thread"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .DrainControl => {
+            let res = try {
+                let drained = orchestrator.with_state_tx<u64>(s.state_dir, { mut sink =>
+                    .Ok(sink.drain_lane(.Control))
+                })?
+                sync_from_disk(mut s)
+                "Drained $drained Control effect(s)"
+            } catch {
+                orchestrator.OrchestratorError.ThreadAlreadyExists
+                | orchestrator.OrchestratorError.ThreadNotFound
+                | orchestrator.OrchestratorError.EmptyMessage
+                | orchestrator.OrchestratorError.WorktreeShared
+                | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to drain Control"
+            }
+            s.notice = res
+            .Redraw
+        }
+        .CompactEvents => {
+            let res = try {
+                let dropped = orchestrator.with_state_tx<u64>(s.state_dir, { mut sink =>
+                    .Ok(sink.compact_event_log())
+                })?
+                sync_from_disk(mut s)
+                "Compacted $dropped event(s)"
+            } catch {
+                orchestrator.OrchestratorError.ThreadAlreadyExists
+                | orchestrator.OrchestratorError.ThreadNotFound
+                | orchestrator.OrchestratorError.EmptyMessage
+                | orchestrator.OrchestratorError.WorktreeShared
+                | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to compact events"
+            }
+            s.notice = res
+            .Redraw
+        }
+        .PruneSteps => {
+            let res = try {
+                let pruned = orchestrator.with_state_tx<u64>(s.state_dir, { mut sink =>
+                    .Ok(sink.prune_old_steps(sink.env_settings.max_retained_steps_per_thread))
+                })?
+                sync_from_disk(mut s)
+                "Pruned $pruned step(s)"
+            } catch {
+                orchestrator.OrchestratorError.ThreadAlreadyExists
+                | orchestrator.OrchestratorError.ThreadNotFound
+                | orchestrator.OrchestratorError.EmptyMessage
+                | orchestrator.OrchestratorError.WorktreeShared
+                | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to prune steps"
+            }
+            s.notice = res
+            .Redraw
+        }
+    }
+}
+
+fn update_pure(mut s: AppState, msg: Msg) -> tui.Action {
+    match msg {
+        .Quit => {
+            s.should_quit = true
+            .Quit
+        }
+        .NextThread => {
+            let total = s.sink.projections.len()
+            if total > 0 {
+                s.selected_idx = (s.selected_idx + 1) % total
+                s.notice = "Selected ${s.sink.projections[s.selected_idx].thread_id}"
+            } else {
+                s.notice = "No threads to select"
+            }
+            .Redraw
+        }
+        .NewThread => {
+            let tid = s.sink.next_thread_id()
+            let cid = "tui-new-${s.sink.next_seq}"
+            let res = try {
+                let _ = s.sink.handle(move contracts.ThreadCommand.CreateThread {
+                    command_id: cid
+                    thread_id: tid.clone()
+                    workspace_path: "."
+                    provider_instance_id: "inst-claude-default"
+                    permission_mode: .Ask
+                })?
+                s.selected_idx = s.sink.projections.len() - 1
+                "Created $tid"
+            } catch {
+                orchestrator.OrchestratorError.ThreadAlreadyExists
+                | orchestrator.OrchestratorError.ThreadNotFound
+                | orchestrator.OrchestratorError.EmptyMessage
+                | orchestrator.OrchestratorError.WorktreeShared
+                | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to create thread"
+            }
+            s.notice = res
+            .Redraw
+        }
+        .SendSample => {
+            if selected_thread_id(s) is .Some(tid) {
+                let cid = "tui-send-${s.sink.next_seq}"
+                let res = try {
+                    let _ = s.sink.handle(move contracts.ThreadCommand.SendUserMessage {
+                        command_id: cid
+                        thread_id: tid.clone()
+                        body: "Inspect repo and summarize next step"
+                    })?
+                    "Queued ProviderCall on $tid"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to send message"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .SwitchProvider => {
+            if selected_thread_id(s) is .Some(tid) {
+                let idx = if s.selected_idx < s.sink.projections.len() { s.selected_idx } else { 0 }
+                let current = s.sink.projections[idx].provider_instance_id.clone()
+                let next = if current == "inst-claude-default" {
+                    "inst-codex-default"
+                } else {
+                    "inst-claude-default"
+                }
+                let cid = "tui-switch-${s.sink.next_seq}"
+                let res = try {
+                    let _ = s.sink.handle(move contracts.ThreadCommand.SwitchProvider {
+                        command_id: cid
+                        thread_id: tid.clone()
+                        provider_instance_id: next.clone()
+                    })?
+                    "Switched $tid -> $next"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to switch provider"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .StopSelected => {
+            if selected_thread_id(s) is .Some(tid) {
+                let cid = "tui-stop-${s.sink.next_seq}"
+                let res = try {
+                    let _ = s.sink.handle(move contracts.ThreadCommand.StopThread {
+                        command_id: cid
+                        thread_id: tid.clone()
+                    })?
+                    "Stop queued on Control lane for $tid"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to stop thread"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .ArchiveSelected => {
+            if selected_thread_id(s) is .Some(tid) {
+                let cid = "tui-archive-${s.sink.next_seq}"
+                let res = try {
+                    let _ = s.sink.handle(move contracts.ThreadCommand.ArchiveThread {
+                        command_id: cid
+                        thread_id: tid.clone()
+                    })?
+                    "Archived $tid"
+                } catch {
+                    orchestrator.OrchestratorError.ThreadAlreadyExists
+                    | orchestrator.OrchestratorError.ThreadNotFound
+                    | orchestrator.OrchestratorError.EmptyMessage
+                    | orchestrator.OrchestratorError.WorktreeShared
+                    | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => "Failed to archive thread"
+                }
+                s.notice = res
+            } else {
+                s.notice = "Create a thread first"
+            }
+            .Redraw
+        }
+        .DrainControl => {
+            let drained = s.sink.drain_lane(.Control)
+            s.notice = "Drained $drained Control effect(s)"
+            .Redraw
+        }
+        .CompactEvents => {
+            let dropped = s.sink.compact_event_log()
+            s.notice = "Compacted $dropped event(s)"
+            .Redraw
+        }
+        .PruneSteps => {
+            let pruned = s.sink.prune_old_steps(s.sink.env_settings.max_retained_steps_per_thread)
+            s.notice = "Pruned $pruned step(s)"
+            .Redraw
+        }
+        .Refresh => {
+            s.notice = "Refreshed"
+            .Redraw
+        }
+    }
+}
+
+fn on_key(ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let state_dir = if std.sys.Env.var("BLOOD_T3_STATE_DIR") is .Some(d) {
+            let t = d.trim()
+            if t.len() > 0 { t } else { ".blood-t3" }
+        } else {
+            ".blood-t3"
+        }
+        let reg = providers.ProviderRegistry.with_defaults()
+        reg.probe_local()
+        let _ = try {
+            orchestrator.with_state_tx<u64>(state_dir, { mut sink =>
+                .Ok(sink.retire_lost_provider_effects())
+            })?
+            true
+        } catch {
+            orchestrator.OrchestratorError.ThreadAlreadyExists
+            | orchestrator.OrchestratorError.ThreadNotFound
+            | orchestrator.OrchestratorError.EmptyMessage
+            | orchestrator.OrchestratorError.WorktreeShared
+            | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => false
+        }
+        let sink = try {
+            orchestrator.EventSink.load_from_dir(state_dir)?
+        } catch {
+            orchestrator.OrchestratorError.ThreadAlreadyExists
+            | orchestrator.OrchestratorError.ThreadNotFound
+            | orchestrator.OrchestratorError.EmptyMessage
+            | orchestrator.OrchestratorError.WorktreeShared
+            | orchestrator.OrchestratorError.PersistenceFailed
+            | orchestrator.OrchestratorError.InvalidThreadId => orchestrator.EventSink.new("local")
+        }
+
+        let config = tui.RunConfig { title: "Blood T3" }
+        let rt = tui.Runtime.new<Msg>(110, 32, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+
+        let state = AppState.new_persistent(state_dir, move sink, move reg)
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update_disk(mut s, msg) },
+            { _, ev, _ => on_key(ev) },
+        )
+        // Never overwrite shared state.json with a startup snapshot on exit.
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+test "tui supports multi-thread selection, messages, lanes, and archive" {
+    let sink = orchestrator.EventSink.new("local")
+    let reg = providers.ProviderRegistry.with_defaults()
+    let state = AppState.new(move sink, move reg)
+    let app = tui.TestApp.new<Msg>(110, 32)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("BLOOD T3")
+    let _ = update_pure(mut state, .NewThread)
+    let _ = update_pure(mut state, .NewThread)
+    let _ = update_pure(mut state, .NextThread)
+    assert state.selected_idx == 0
+    let _ = update_pure(mut state, .SendSample)
+    let _ = update_pure(mut state, .SwitchProvider)
+    let _ = update_pure(mut state, .StopSelected)
+    let _ = update_pure(mut state, .DrainControl)
+    let _ = update_pure(mut state, .ArchiveSelected)
+    let _ = update_pure(mut state, .PruneSteps)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("thr-1")
+    assert app.contains("thr-2")
+    assert app.contains("Messages (thr-1)")
+    assert app.contains("outbox=[prov=1 ctrl=0 ckpt=0]")
+    assert app.contains("inst-codex-default")
+}
+
+test "tui transactional updates preserve externally created threads" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-t3-tui-tx-test"
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = std.sys.Fs.remove(std.path.join(dir, "state.json"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let stale_sink = orchestrator.EventSink.new("local")
+        let reg = providers.ProviderRegistry.with_defaults()
+        let state = AppState.new_persistent(dir, move stale_sink, move reg)
+
+        // Simulate an external CLI/HTTP/desktop write arriving after TUI startup.
+        let _ = orchestrator.apply_and_persist(dir, move contracts.ThreadCommand.CreateThread {
+            command_id: "ext-1"
+            thread_id: "thr-external"
+            workspace_path: "."
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+        })?
+
+        // TUI creates a thread using with_state_tx and then quits.
+        let _ = update_disk(mut state, .NewThread)
+        let _ = update_disk(mut state, .Quit)
+
+        // Both threads must survive; stale TUI snapshot must never erase thr-external.
+        let final_sink = orchestrator.EventSink.load_from_dir(dir)?
+        assert final_sink.find_thread("thr-external") is .Some(_)
+        assert final_sink.projections.len() == 2
+    }
+}

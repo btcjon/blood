@@ -1,0 +1,223 @@
+namespace git_ops
+
+@derive(Copy, Eq, Show)
+pub enum GitError {
+    WorktreeSharedByAnotherThread
+    WorkspaceMissing
+    CommandFailed
+    CliUnavailable
+}
+
+fn run_argv(program: str, args: [str]) -> str needs { std.sys.Process } fails { GitError } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail .CliUnavailable
+        std.sys.Nonzero { .. } => fail .CommandFailed
+    }
+    out.stdout.clone()
+}
+
+/// Checks that no other active (non-archived) thread shares the same worktree path.
+/// Enforces T3 Code's rewind safety rule before restoring files.
+pub fn ensure_worktree_exclusive(
+    target_thread_id: str,
+    target_path: str,
+    projections: [contracts.ThreadProjection],
+) -> () fails { GitError } {
+    for p in projections {
+        if p.thread_id != target_thread_id && p.status != .Archived && p.workspace_path == target_path {
+            fail .WorktreeSharedByAnotherThread
+        }
+    }
+}
+
+/// Verifies a destination workspace directory exists on disk.
+pub fn verify_workspace_exists(path: str) -> () needs { std.sys.Fs } fails { GitError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .WorkspaceMissing
+    }
+    if !exists {
+        fail .WorkspaceMissing
+    }
+}
+
+/// Absolute form of an existing directory; `.None` when it does not exist.
+pub fn resolve_workspace(path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("CDPATH= cd -- \"$$1\" && pwd -P")
+    cmd.args.push("sh")
+    cmd.args.push(path.clone())
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    let full = out.stdout.trim_end()
+    if full.starts_with("/") { .Some(full.clone()) } else { .None }
+}
+
+/// Returns git status --short for a workspace path using direct argv (spaces-safe).
+pub fn status_short(workspace_path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", workspace_path.clone(), "status", "--short"])?
+}
+
+/// Returns unstaged git diff for a workspace path using direct argv (spaces-safe).
+pub fn diff(workspace_path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", workspace_path.clone(), "diff"])?
+}
+
+/// Added and deleted line counts per file, staged and unstaged.
+pub fn numstat(workspace_path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", workspace_path.clone(), "diff", "--numstat", "HEAD"])?
+}
+
+/// Diff of one file against HEAD. The path comes after "--", so it is never read as a flag.
+pub fn file_diff(workspace_path: str, path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", workspace_path.clone(), "diff", "HEAD", "--", path.clone()])?
+}
+
+/// The same diff with whitespace-only changes left out.
+pub fn file_diff_ignoring_space(workspace_path: str, path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", workspace_path.clone(), "diff", "-w", "HEAD", "--", path.clone()])?
+}
+
+/// Tracked and untracked files, without ignored ones.
+pub fn list_files(workspace_path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", workspace_path.clone(), "ls-files", "--cached", "--others", "--exclude-standard"])?
+}
+
+/// Returns the current branch name for a workspace path using direct argv.
+pub fn current_branch(workspace_path: str) -> str needs { std.sys.Process } fails { GitError } {
+    let out = run_argv("git", ["-C", workspace_path.clone(), "rev-parse", "--abbrev-ref", "HEAD"])?
+    out.trim()
+}
+
+/// Creates an isolated Git worktree for a thread on branch `blood-t3/<thread_id>`.
+pub fn worktree_add(repo_path: str, worktree_path: str, thread_id: str) -> str needs { std.sys.Process } fails { GitError } {
+    let branch = thread_branch_name(thread_id)
+    let _ = run_argv("git", ["-C", repo_path.clone(), "worktree", "add", "-b", branch.clone(), worktree_path.clone()])?
+    branch
+}
+
+/// Lists git worktrees registered for the repository using direct argv.
+pub fn worktree_list(repo_path: str) -> str needs { std.sys.Process } fails { GitError } {
+    run_argv("git", ["-C", repo_path.clone(), "worktree", "list"])?
+}
+
+/// Removes an isolated Git worktree for a thread.
+pub fn worktree_remove(repo_path: str, worktree_path: str) -> () needs { std.sys.Process } fails { GitError } {
+    let _ = run_argv("git", ["-C", repo_path.clone(), "worktree", "remove", worktree_path.clone()])?
+}
+
+fn resolve_gh_cli() -> str needs { std.sys.Fs } {
+    let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
+    for c in candidates {
+        let exists = try {
+            std.sys.Fs.exists(c)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return c.clone()
+        }
+    }
+    "gh"
+}
+
+/// Lists pull requests for the workspace repository via the host `gh` CLI (if installed and authenticated).
+pub fn pr_list(workspace_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let cmd = std.sys.command(resolve_gh_cli())
+    cmd.cwd = workspace_path.clone()
+    cmd.args.push("pr")
+    cmd.args.push("list")
+    cmd.args.push("--limit")
+    cmd.args.push("10")
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail .CliUnavailable
+        std.sys.Nonzero { .. } => fail .CommandFailed
+    }
+    out.stdout.clone()
+}
+
+/// Creates a GitHub pull request for the current branch via the host `gh` CLI.
+pub fn pr_create(workspace_path: str, title: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { GitError } {
+    let cmd = std.sys.command(resolve_gh_cli())
+    cmd.cwd = workspace_path.clone()
+    cmd.args.push("pr")
+    cmd.args.push("create")
+    cmd.args.push("--title")
+    cmd.args.push(title.clone())
+    cmd.args.push("--body")
+    cmd.args.push(body.clone())
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail .CliUnavailable
+        std.sys.Nonzero { .. } => fail .CommandFailed
+    }
+    out.stdout.clone()
+}
+
+/// Returns the deterministic branch name for a thread's isolated worktree.
+pub fn thread_branch_name(thread_id: str) -> str {
+    "blood-t3/$thread_id"
+}
+
+test "git_ops runs direct argv cleanly including paths with spaces and worktrees" {
+    provide { std.sys.Host } {
+        let base = "/tmp/blood t3 git ops test"
+        let _ = try {
+            let rm = std.sys.command("rm")
+            rm.args.push("-rf")
+            rm.args.push(base.clone())
+            let _ = std.sys.Process.run(rm)?
+            std.sys.Fs.make_dir_all(base.clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+        }
+        let repo = std.path.join(base.clone(), "repo")
+        let wt = std.path.join(base.clone(), "wt-thr1")
+        let _ = run_argv("git", ["init", "-b", "main", repo.clone()])?
+        let _ = run_argv("git", ["-C", repo.clone(), "config", "user.email", "test@example.com"])?
+        let _ = run_argv("git", ["-C", repo.clone(), "config", "user.name", "Blood T3 Test"])?
+        std.sys.Fs.write_atomic(std.path.join(repo.clone(), "README.md"), std.bytes.of_str("hello\n").view_of())?
+        let _ = run_argv("git", ["-C", repo.clone(), "add", "README.md"])?
+        let _ = run_argv("git", ["-C", repo.clone(), "commit", "-m", "init"])?
+
+        let branch = current_branch(repo.clone())?
+        assert branch == "main"
+        assert status_short(repo.clone())?.trim().len() == 0
+
+        std.sys.Fs.write_atomic(std.path.join(repo.clone(), "README.md"), std.bytes.of_str("hello world\n").view_of())?
+        assert status_short(repo.clone())?.contains("README.md")
+        assert diff(repo.clone())?.contains("+hello world")
+
+        let wt_branch = worktree_add(repo.clone(), wt.clone(), "thr-1")?
+        assert wt_branch == "blood-t3/thr-1"
+        assert current_branch(wt.clone())? == "blood-t3/thr-1"
+        let wt_list = worktree_list(repo.clone())?
+        assert wt_list.contains("blood-t3/thr-1")
+        worktree_remove(repo.clone(), wt)?
+
+        let _ = try {
+            let rm = std.sys.command("rm")
+            rm.args.push("-rf")
+            rm.args.push(base)
+            let _ = std.sys.Process.run(rm)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+        }
+    }
+}

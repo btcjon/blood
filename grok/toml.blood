@@ -1,0 +1,216 @@
+namespace blood_pi
+
+// The part of TOML that Grok's config files use. Each value is kept as JSON text.
+
+@derive(Eq, Show)
+pub struct TomlEntry {
+    pub table: str,
+    pub key: str,
+    pub value: str,
+}
+
+fn toml_skip_space(text: str, mut pos: u64) {
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == 35 {
+            while pos < text.len() && text.byte(pos) != 10 { pos += 1 }
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos += 1
+        } else {
+            return
+        }
+    }
+}
+
+// A basic or literal string, single or triple quoted, returned decoded.
+fn toml_string(text: str, mut pos: u64) -> str {
+    let quote = text.byte(pos)
+    let triple = pos + 2 < text.len() && text.byte(pos + 1) == quote && text.byte(pos + 2) == quote
+    pos += if triple { 3u64 } else { 1u64 }
+    if triple && pos < text.len() && text.byte(pos) == 10 { pos += 1 }
+    let out = std.bytes.Bytes.new()
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == quote {
+            if !triple { pos += 1; break }
+            if pos + 2 < text.len() && text.byte(pos + 1) == quote && text.byte(pos + 2) == quote { pos += 3; break }
+        }
+        if c == 92 && quote == 34 && pos + 1 < text.len() {
+            let n = text.byte(pos + 1)
+            pos += 2
+            if n == 110 { out.push_str("\n") }
+            else if n == 116 { out.push_str("\t") }
+            else if n == 114 { out.push_str("\r") }
+            else if n == 34 { out.push_str("\"") }
+            else if n == 92 { out.push_str("\\") }
+            else if n == 10 { toml_skip_space(text, mut pos) }
+            else { out.push_str("\\"); out.push_byte(n) }
+            continue
+        }
+        out.push_byte(c)
+        pos += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn toml_bare(text: str, mut pos: u64) -> str {
+    let start = pos
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 44 || c == 93 || c == 125 || c == 61 || c == 46 || c == 35 { break }
+        pos += 1
+    }
+    text[start..pos].clone()
+}
+
+fn toml_key_part(text: str, mut pos: u64) -> str {
+    toml_skip_space(text, mut pos)
+    if pos >= text.len() { return "" }
+    let c = text.byte(pos)
+    if c == 34 || c == 39 { return toml_string(text, mut pos) }
+    toml_bare(text, mut pos)
+}
+
+// A dotted key such as `mcp_servers."my server".env`.
+fn toml_key(text: str, mut pos: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    while pos < text.len() {
+        parts.push(toml_key_part(text, mut pos))
+        toml_skip_space(text, mut pos)
+        if pos < text.len() && text.byte(pos) == 46 { pos += 1 } else { break }
+    }
+    parts
+}
+
+fn toml_value(text: str, mut pos: u64, depth: u64) -> str {
+    toml_skip_space(text, mut pos)
+    if pos >= text.len() || depth > 32 { return "null" }
+    let c = text.byte(pos)
+    if c == 34 || c == 39 { return json_string(toml_string(text, mut pos)) }
+    if c == 91 {
+        pos += 1
+        let items: Vec<str> = []
+        while true {
+            toml_skip_space(text, mut pos)
+            if pos >= text.len() || text.byte(pos) == 93 { pos += 1; break }
+            if text.byte(pos) == 44 { pos += 1; continue }
+            let before = pos
+            items.push(toml_value(text, mut pos, depth + 1))
+            if pos == before { pos += 1 }
+        }
+        return "[${std.text.join(items, ",")}]"
+    }
+    if c == 123 {
+        pos += 1
+        let fields: Vec<str> = []
+        while true {
+            toml_skip_space(text, mut pos)
+            if pos >= text.len() || text.byte(pos) == 125 { pos += 1; break }
+            if text.byte(pos) == 44 { pos += 1; continue }
+            let before = pos
+            let key = toml_key(text, mut pos)
+            toml_skip_space(text, mut pos)
+            if pos < text.len() && text.byte(pos) == 61 { pos += 1 }
+            let value = toml_value(text, mut pos, depth + 1)
+            fields.push("${json_string(std.text.join(key, "."))}:$value")
+            if pos == before { pos += 1 }
+        }
+        return "{${std.text.join(fields, ",")}}"
+    }
+    let start = pos
+    while pos < text.len() {
+        let d = text.byte(pos)
+        if d == 44 || d == 93 || d == 125 || d == 10 || d == 13 || d == 35 { break }
+        pos += 1
+    }
+    let word = text[start..pos].trim()
+    if word == "true" || word == "false" { return word.clone() }
+    let digits = word.replace("_", "")
+    let _ = std.text.parse_u64(digits) catch { _ => return json_string(word) }
+    digits
+}
+
+pub fn parse_toml(text: str) -> Vec<TomlEntry> {
+    let out: Vec<TomlEntry> = []
+    let table = ""
+    let arrays: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        toml_skip_space(text, mut pos)
+        if pos >= text.len() { break }
+        if text.byte(pos) == 91 {
+            let is_array = pos + 1 < text.len() && text.byte(pos + 1) == 91
+            pos += if is_array { 2u64 } else { 1u64 }
+            let name = std.text.join(toml_key(text, mut pos), ".")
+            while pos < text.len() && text.byte(pos) == 93 { pos += 1 }
+            if is_array {
+                table = "$name#$arrays"
+                arrays += 1
+            } else {
+                table = name
+            }
+            continue
+        }
+        let before = pos
+        let key = toml_key(text, mut pos)
+        toml_skip_space(text, mut pos)
+        if pos < text.len() && text.byte(pos) == 61 {
+            pos += 1
+            let value = toml_value(text, mut pos, 0)
+            out.push(TomlEntry { table: table.clone(), key: std.text.join(key, "."), value: value })
+        }
+        if pos == before { pos += 1 }
+    }
+    out
+}
+
+// The entries of one table as a JSON object, or "" when the table is absent.
+pub fn toml_table_json(entries: [TomlEntry], table: str) -> str {
+    let fields: Vec<str> = []
+    let nested: Vec<str> = []
+    let prefix = "$table."
+    for e in entries {
+        if e.table == table {
+            fields.push("${json_string(e.key)}:${e.value}")
+        } else if e.table.starts_with(prefix) && !nested.contains(e.table) {
+            nested.push(e.table.clone())
+        }
+    }
+    for sub in nested {
+        let inner: Vec<str> = []
+        for e in entries {
+            if e.table == sub { inner.push("${json_string(e.key)}:${e.value}") }
+        }
+        fields.push("${json_string(sub[prefix.len()..sub.len()])}:{${std.text.join(inner, ",")}}")
+    }
+    if fields.is_empty() { return "" }
+    "{${std.text.join(fields, ",")}}"
+}
+
+// Names of the tables directly under `prefix`, such as the servers under `mcp_servers`.
+pub fn toml_subtables(entries: [TomlEntry], prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lead = "$prefix."
+    for e in entries {
+        if !e.table.starts_with(lead) { continue }
+        let rest = e.table[lead.len()..e.table.len()].clone()
+        let parts = rest.split(".")
+        let name = parts[0].clone()
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+pub fn toml_string_list(entries: [TomlEntry], table: str, key: str) -> Vec<str> {
+    for e in entries {
+        if e.table != table || e.key != key { continue }
+        let doc = std.json.Value.parse(e.value) catch { std.json.Bad { .. } => break }
+        let out: Vec<str> = []
+        for i in 0..doc.len() {
+            let .Some(item) = doc.at_view(i) else { continue }
+            out.push(item.as_str() ?? "")
+        }
+        return out
+    }
+    []
+}

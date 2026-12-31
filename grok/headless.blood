@@ -1,0 +1,112 @@
+namespace blood_pi
+
+// Grok Build's headless output formats.
+
+pub fn known_output_format(f: str) -> bool {
+    f == "plain" || f == "json" || f == "streaming-json" || f == "stream-json" || f == "streaming-messages-json"
+}
+
+fn is_message_stream(f: str) -> bool {
+    f == "stream-json" || f == "streaming-messages-json"
+}
+
+fn line(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("$text\n").view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+fn assistant_blocks(reply: ProviderReply) -> str {
+    let blocks: Vec<str> = []
+    if !reply.thinking.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${json_string(reply.thinking)}}") }
+    if !reply.text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${json_string(reply.text)}}") }
+    for tc in reply.tool_calls {
+        blocks.push("{\"type\":\"tool_use\",\"id\":${json_string(tc.id)},\"name\":${json_string(tc.name)},\"input\":${tool_args_json_str(tc)}}")
+    }
+    "[${std.text.join(blocks, ",")}]"
+}
+
+pub fn stream_start(s: AppState) needs { std.sys.Stdio } {
+    if !is_message_stream(s.output_format) { return }
+    let names: Vec<str> = []
+    for t in s.mcp_tools { names.push(json_string(t.full)) }
+    line("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":${json_string(s.session_id)},\"cwd\":${json_string(s.cwd)},\"model\":${json_string(s.model)},\"tools\":[${std.text.join(names, ",")}]}")
+}
+
+pub fn stream_reply(s: AppState, reply: ProviderReply) needs { std.sys.Stdio } {
+    if is_message_stream(s.output_format) {
+        line("{\"type\":\"assistant\",\"session_id\":${json_string(s.session_id)},\"message\":{\"role\":\"assistant\",\"model\":${json_string(s.model)},\"content\":${assistant_blocks(reply)}}}")
+        return
+    }
+    if s.output_format == "acp" {
+        if !reply.thinking.is_empty() { acp_update(s.session_id, "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":${json_string(reply.thinking)}}}") }
+        if !reply.text.is_empty() { acp_update(s.session_id, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${json_string(reply.text)}}}") }
+        for tc in reply.tool_calls {
+            acp_update(s.session_id, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${json_string(tc.id)},\"title\":${json_string(tc.name)},\"status\":\"in_progress\",\"rawInput\":${tool_args_json_str(tc)}}")
+        }
+        return
+    }
+    if s.output_format != "streaming-json" { return }
+    if !reply.thinking.is_empty() { line("{\"type\":\"thought\",\"data\":${json_string(reply.thinking)}}") }
+    if !reply.text.is_empty() { line("{\"type\":\"text\",\"data\":${json_string(reply.text)}}") }
+    for tc in reply.tool_calls {
+        line("{\"type\":\"tool_call\",\"toolCallId\":${json_string(tc.id)},\"toolName\":${json_string(tc.name)},\"status\":\"in_progress\",\"rawInput\":${tool_args_json_str(tc)}}")
+    }
+}
+
+pub fn stream_tool_result(s: AppState, result: ToolResult) needs { std.sys.Stdio } {
+    if s.output_format == "acp" {
+        let status = if result.is_error { "failed" } else { "completed" }
+        acp_update(s.session_id, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${json_string(result.tool_call_id)},\"status\":\"$status\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${json_string(result.output)}}}]}")
+        return
+    }
+    if is_message_stream(s.output_format) {
+        line("{\"type\":\"user\",\"session_id\":${json_string(s.session_id)},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":${json_string(result.tool_call_id)},\"is_error\":${result.is_error},\"content\":${json_string(result.output)}}]}}")
+    } else if s.output_format == "streaming-json" {
+        let status = if result.is_error { "failed" } else { "completed" }
+        line("{\"type\":\"tool_call_update\",\"toolCallId\":${json_string(result.tool_call_id)},\"status\":\"$status\",\"rawOutput\":${json_string(result.output)}}")
+    }
+}
+
+// The first JSON object or array in a reply, for --json-schema runs.
+fn embedded_json(text: str) -> str {
+    let t = text.trim()
+    let start: u64 = 0
+    while start < t.len() && t.byte(start) != 123 && t.byte(start) != 91 { start += 1 }
+    let end = t.len()
+    while end > start && t.byte(end - 1) != 125 && t.byte(end - 1) != 93 { end -= 1 }
+    if start >= end { return "" }
+    let body = t[start..end].clone()
+    if try_json(body) is .Some(_) { body } else { "" }
+}
+
+// The line that ends a headless run in the chosen format.
+pub fn print_result(s: AppState, out: str, turns: u64) needs { std.sys.Stdio } {
+    let id = json_string(s.session_id)
+    let reason = if s.run_failed { "error" } else { "end_turn" }
+    let usage = "{\"input_tokens\":${s.tokens_in},\"output_tokens\":${s.tokens_out}}"
+    let structured = ""
+    if !s.json_schema.is_empty() {
+        let found = embedded_json(out)
+        if !found.is_empty() { structured = ",\"structuredOutput\":$found" }
+    }
+    if s.output_format == "json" {
+        line("{\"text\":${json_string(out)},\"stopReason\":\"$reason\",\"sessionId\":$id,\"cwd\":${json_string(s.cwd)},\"num_turns\":$turns,\"usage\":$usage$structured}")
+    } else if s.output_format == "streaming-json" {
+        line("{\"type\":\"end\",\"stopReason\":\"$reason\",\"sessionId\":$id,\"num_turns\":$turns,\"usage\":$usage$structured}")
+    } else if is_message_stream(s.output_format) {
+        let subtype = if s.run_failed { "error_during_execution" } else { "success" }
+        line("{\"type\":\"result\",\"subtype\":\"$subtype\",\"is_error\":${s.run_failed},\"session_id\":$id,\"result\":${json_string(out)},\"num_turns\":$turns,\"usage\":$usage$structured}")
+    } else {
+        line(out)
+    }
+}
+
+// `--prompt-json` takes ACP content blocks: [{"type":"text","text":"..."}].
+pub fn prompt_from_blocks(raw: str) -> str {
+    let .Some(doc) = try_json(raw) else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..doc.len() {
+        let .Some(block) = doc.at_view(i) else { continue }
+        if json_str_field(block, "type") == "text" { parts.push(json_str_field(block, "text")) }
+    }
+    std.text.join(parts, "\n")
+}

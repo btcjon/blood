@@ -1,0 +1,3055 @@
+// Official Codex app-server stdio JSON-RPC protocol client (JSONL transport).
+// Per https://developers.openai.com/blog/codex-as-a-platform and codex-rs/app-server:
+// omits "jsonrpc":"2.0" on the wire and delegates auth, tools, sandboxing, and approvals
+// to the installed official `codex app-server` process.
+
+pub const DEFAULT_CODEX_BIN: str = "codex"
+pub const DEFAULT_MODEL: str = "gpt-5.4-codex"
+pub const DEFAULT_REASONING_EFFORT: str = "medium"
+
+pub const SIG_TERM: i32 = 15i32
+pub const SIG_KILL: i32 = 9i32
+
+pub fn app_server_argv(codex_bin: str) -> Vec<str> {
+    let bin = if std.text.len(codex_bin) > 0u64 { codex_bin.clone() } else { DEFAULT_CODEX_BIN.clone() }
+    [bin, "app-server", "--listen", "stdio://"]
+}
+
+pub fn approval_decision_str(approved: bool, for_session: bool) -> str {
+    if !approved {
+        return "decline"
+    }
+    if for_session {
+        return "acceptForSession"
+    }
+    "accept"
+}
+
+// --- JSON-RPC Request & Notification Encoders ---
+
+pub fn encode_initialize(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", "blood_codex")
+    w.field_str("title", "blood-codex")
+    w.field_str("version", "0.2.0")
+    w.end_object()
+    w.key("capabilities")
+    w.begin_object()
+    w.field_bool("experimentalApi", true)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_initialized() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("method", "initialized")
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_account_read(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "account/read")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_start(
+    id: u64,
+    cwd: str,
+    model: str,
+    sandbox: str,
+    approval_policy: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/start")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        w.field_str("sandbox", sandbox)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_resume(
+    id: u64,
+    thread_id: str,
+    cwd: str,
+    model: str,
+    sandbox: str,
+    approval_policy: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/resume")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        w.field_str("sandbox", sandbox)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_list(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/list")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// Newest session of this directory, matching `codex resume --last`.
+pub fn encode_thread_list_latest(id: u64, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/list")
+    w.key("params")
+    w.begin_object()
+    w.field_str("cwd", cwd)
+    w.field_str("sortKey", "updated_at")
+    w.field_u64("limit", 1u64)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// Auto-approval answers requests, so Codex has to be allowed to send them.
+pub fn policy_for_auto_approve(configured: str) -> str {
+    if configured == "never" || std.text.len(configured) == 0u64 {
+        return "on-request"
+    }
+    configured.clone()
+}
+
+pub fn encode_turn_start(
+    id: u64,
+    thread_id: str,
+    prompt: str,
+    model: str,
+    effort: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", prompt)
+    w.end_object()
+    w.end_array()
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(effort) > 0u64 {
+        w.field_str("effort", effort)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_turn_start_with_mode(
+    id: u64,
+    thread_id: str,
+    prompt: str,
+    model: str,
+    effort: str,
+    collab_mode: str
+) -> str {
+    encode_turn_start_with_policy(id, thread_id, prompt, model, effort, collab_mode, "", "")
+}
+
+pub fn encode_turn_start_with_policy(
+    id: u64,
+    thread_id: str,
+    prompt: str,
+    model: str,
+    effort: str,
+    collab_mode: str,
+    sandbox: str,
+    approval_policy: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", prompt)
+    w.end_object()
+    w.end_array()
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(effort) > 0u64 {
+        w.field_str("effort", effort)
+    }
+    if collab_mode == "plan" || collab_mode == "default" {
+        w.key("collaborationMode")
+        w.begin_object()
+        w.field_str("mode", collab_mode)
+        w.key("settings")
+        w.begin_object()
+        let eff_model = if std.text.len(model) > 0u64 { model.clone() } else { DEFAULT_MODEL.clone() }
+        w.field_str("model", eff_model)
+        if std.text.len(effort) > 0u64 {
+            w.field_str("reasoning_effort", effort)
+        } else {
+            w.field_null("reasoning_effort")
+        }
+        w.field_null("developer_instructions")
+        w.end_object()
+        w.end_object()
+    }
+    if sandbox == "read-only" || sandbox == "workspace-write" || sandbox == "danger-full-access" {
+        let sp_type = if sandbox == "read-only" {
+            "readOnly"
+        } else if sandbox == "danger-full-access" {
+            "dangerFullAccess"
+        } else {
+            "workspaceWrite"
+        }
+        w.key("sandboxPolicy")
+        w.begin_object()
+        w.field_str("type", sp_type)
+        w.end_object()
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_turn_interrupt(id: u64, thread_id: str, turn_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/interrupt")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("turnId", turn_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_turn_steer(
+    id: u64,
+    thread_id: str,
+    expected_turn_id: str,
+    prompt: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/steer")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("expectedTurnId", expected_turn_id)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", prompt)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_fork(
+    id: u64,
+    thread_id: str,
+    cwd: str,
+    model: str,
+    sandbox: str,
+    approval_policy: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/fork")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        w.field_str("sandbox", sandbox)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_compact_start(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/compact/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_archive(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/archive")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_unarchive(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/unarchive")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_set_name(id: u64, thread_id: str, name: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/name/set")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("name", name)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_delete(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/delete")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_account_login_start_chatgpt(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "account/login/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("type", "chatgpt")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_account_logout(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "account/logout")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_account_rate_limits_read(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "account/rateLimits/read")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_review_start_uncommitted(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "review/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.key("target")
+    w.begin_object()
+    w.field_str("type", "uncommittedChanges")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_review_start_branch(id: u64, thread_id: str, branch: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "review/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.key("target")
+    w.begin_object()
+    w.field_str("type", "baseBranch")
+    w.field_str("branch", branch)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_goal_set(id: u64, thread_id: str, objective: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/goal/set")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("objective", objective)
+    w.field_str("origin", "user")
+    w.field_str("status", "active")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_goal_get(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/goal/get")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_goal_clear(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/goal/clear")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("origin", "user")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_mcp_server_status_list(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "mcpServerStatus/list")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_model_list(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "model/list")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_config_read(id: u64, cwd: str, include_layers: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "config/read")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    w.field_bool("includeLayers", include_layers)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_config_value_write(id: u64, key_path: str, value_str: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "config/value/write")
+    w.key("params")
+    w.begin_object()
+    w.field_str("keyPath", key_path)
+    w.field_str("mergeStrategy", "replace")
+    if value_str == "true" {
+        w.field_bool("value", true)
+    } else if value_str == "false" {
+        w.field_bool("value", false)
+    } else {
+        w.field_str("value", value_str)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_config_requirements_read(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "configRequirements/read")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_skills_list(id: u64, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "skills/list")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(cwd) > 0u64 {
+        w.key("cwds")
+        w.begin_array()
+        w.str(cwd)
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_plugin_list(id: u64, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "plugin/list")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(cwd) > 0u64 {
+        w.key("cwds")
+        w.begin_array()
+        w.str(cwd)
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_plugin_install(id: u64, plugin_name: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "plugin/install")
+    w.key("params")
+    w.begin_object()
+    w.field_str("pluginName", plugin_name)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// `plugin/install` needs the marketplace: a manifest path, or the remote marketplace name.
+pub fn encode_plugin_install_from(id: u64, plugin_name: str, marketplace_path: str, marketplace_name: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "plugin/install")
+    w.key("params")
+    w.begin_object()
+    w.field_str("pluginName", plugin_name)
+    if std.text.len(marketplace_path) > 0u64 {
+        w.field_str("marketplacePath", marketplace_path)
+    } else {
+        w.field_str("remoteMarketplaceName", marketplace_name)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// Manifest path of a marketplace in a `plugin/list` response; "" for a remote one.
+pub fn extract_marketplace_path(line: str, name: str) -> Option<str> {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return .None
+    }
+    let arr = match res.opt_field("marketplaces") catch { _ => .None } {
+        .Some(a) => a
+        .None => return .None
+    }
+    while true {
+        match arr.next_elem() catch { _ => .None } {
+            .Some(m) => {
+                let found = m.str_or("name", "") catch { _ => "" }
+                if found == name {
+                    let path = m.str_or("path", "") catch { _ => "" }
+                    return .Some(path)
+                }
+            }
+            .None => break
+        }
+    }
+    .None
+}
+
+pub fn encode_plugin_uninstall(id: u64, plugin_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "plugin/uninstall")
+    w.key("params")
+    w.begin_object()
+    w.field_str("pluginId", plugin_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_hooks_list(id: u64, cwd: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "hooks/list")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(cwd) > 0u64 {
+        w.key("cwds")
+        w.begin_array()
+        w.str(cwd)
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_apps_list(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "app/list")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(thread_id) > 0u64 {
+        w.field_str("threadId", thread_id)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_experimental_feature_list(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "experimentalFeature/list")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_experimental_feature_set(id: u64, name: str, enabled: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "experimentalFeature/enablement/set")
+    w.key("params")
+    w.begin_object()
+    w.key("enablement")
+    w.begin_object()
+    w.field_bool(name, enabled)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_mcp_server_oauth_login(id: u64, server_name: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "mcpServer/oauth/login")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", server_name)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_read(id: u64, thread_id: str, include_turns: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/read")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_bool("includeTurns", include_turns)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_bg_terminals_list(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/backgroundTerminals/list")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_bg_terminals_clean(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/backgroundTerminals/clean")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_memory_status(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "memory/status")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_remote_control_status(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "remoteControl/status/read")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub struct ModelEntry {
+    id: str = ""
+    display_name: str = ""
+    description: str = ""
+    default_effort: str = ""
+    efforts_summary: str = ""
+    is_default: bool = false
+}
+
+pub fn extract_model_entries(line: str) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return out
+    }
+    match res.opt_field("data") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let hidden = elem.bool_or("hidden", false) catch { _ => false }
+                        if hidden {
+                            continue
+                        }
+                        let id = elem.str_or("id", elem.str_or("model", "") catch { _ => "" }) catch { _ => "" }
+                        if std.text.len(id) == 0u64 {
+                            continue
+                        }
+                        let disp = elem.str_or("displayName", "") catch { _ => "" }
+                        let desc = elem.str_or("description", "") catch { _ => "" }
+                        let def_eff = elem.str_or("defaultReasoningEffort", "") catch { _ => "" }
+                        let is_def = elem.bool_or("isDefault", false) catch { _ => false }
+                        let eb = std.text.Builder.new()
+                        let ecount: u64 = 0u64
+                        match elem.opt_field("supportedReasoningEfforts") catch { _ => .None } {
+                            .Some(earr) => {
+                                let ecur = earr
+                                while true {
+                                    match ecur.next_elem() catch { _ => .None } {
+                                        .Some(ee) => {
+                                            let eff = ee.str_or("reasoningEffort", ee.as_str() catch { _ => "" }) catch { _ => "" }
+                                            if std.text.len(eff) > 0u64 {
+                                                if ecount > 0u64 {
+                                                    eb.push_str("|")
+                                                }
+                                                eb.push_str(eff)
+                                                ecount += 1u64
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        out.push(ModelEntry {
+                            id: id
+                            display_name: disp
+                            description: desc
+                            default_effort: def_eff
+                            efforts_summary: eb.finish()
+                            is_default: is_def
+                        })
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn extract_model_list(line: str) -> str {
+    let entries = extract_model_entries(line)
+    if entries.len() == 0u64 {
+        return "No models returned."
+    }
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let lb = std.text.Builder.new()
+        lb.push_str("- ${e.id}")
+        if std.text.len(e.display_name) > 0u64 && e.display_name != e.id {
+            lb.push_str(" (${e.display_name})")
+        }
+        if e.is_default {
+            lb.push_str(" [default]")
+        }
+        if std.text.len(e.efforts_summary) > 0u64 {
+            lb.push_str(" efforts:${e.efforts_summary}")
+        }
+        if std.text.len(e.default_effort) > 0u64 {
+            lb.push_str(" def:${e.default_effort}")
+        }
+        out.push_line(lb.finish())
+        i += 1u64
+    }
+    std.text.trim(out.finish())
+}
+
+pub fn extract_named_list(line: str, fallback: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return fallback.clone()
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    match res.opt_field("data") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let name = elem.str_or("name", elem.str_or("id", "") catch { _ => "" }) catch { _ => "" }
+                        let desc = elem.str_or("description", elem.str_or("status", "") catch { _ => "" }) catch { _ => "" }
+                        if std.text.len(name) > 0u64 {
+                            if std.text.len(desc) > 0u64 {
+                                out.push_line("- $name: $desc")
+                            } else {
+                                out.push_line("- $name")
+                            }
+                            count += 1u64
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    if count == 0u64 {
+        return fallback.clone()
+    }
+    std.text.trim(out.finish())
+}
+
+pub fn extract_rollout_path(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    match res.opt_field("thread") catch { _ => .None } {
+        .Some(t) => {
+            let p = t.str_or("path", "") catch { _ => "" }
+            if std.text.len(p) > 0u64 {
+                return p
+            }
+            t.str_or("rolloutPath", "") catch { _ => "" }
+        }
+        .None => res.str_or("path", "") catch { _ => "" }
+    }
+}
+
+pub fn extract_is_logged_in(line: str) -> bool {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return false
+    }
+    match res.opt_field("account") catch { _ => .None } {
+        .Some(acc) => {
+            let kind = acc.str_or("type", "") catch { _ => "" }
+            std.text.len(kind) > 0u64
+        }
+        .None => false
+    }
+}
+
+pub fn extract_login_auth_url(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let url = res.str_or("authUrl", "") catch { _ => "" }
+    if std.text.len(url) > 0u64 {
+        return url
+    }
+    res.str_or("verificationUrl", "") catch { _ => "" }
+}
+
+pub fn extract_goal_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return "No active goal."
+    }
+    match res.opt_field("goal") catch { _ => .None } {
+        .Some(g) => {
+            let obj = g.str_or("objective", "") catch { _ => "" }
+            let st = g.str_or("status", "") catch { _ => "" }
+            if std.text.len(obj) > 0u64 {
+                if std.text.len(st) > 0u64 {
+                    return "$obj [$st]"
+                }
+                return obj
+            }
+            "No active goal."
+        }
+        .None => {
+            let obj = res.str_or("objective", "") catch { _ => "" }
+            if std.text.len(obj) > 0u64 {
+                return obj
+            }
+            "No active goal."
+        }
+    }
+}
+
+priv fn write_rpc_id(mut w: std.json.Writer, req_id: str) {
+    if is_ascii_uint(req_id) {
+        let parsed = std.text.parse_u64(req_id) catch { _ => 0u64 }
+        w.field_u64("id", parsed)
+    } else {
+        w.field_str("id", req_id)
+    }
+}
+
+pub fn encode_user_input_response(req_id: str, question_id: str, answer_text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.key("answers")
+    w.begin_object()
+    if std.text.len(question_id) > 0u64 {
+        w.key(question_id)
+        w.begin_object()
+        w.key("answers")
+        w.begin_array()
+        if std.text.len(answer_text) > 0u64 {
+            w.str(answer_text)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_approval_response(req_id: str, decision: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("decision", decision)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_approval_execpolicy_amendment(req_id: str, amendment: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.key("decision")
+    w.begin_object()
+    w.key("acceptWithExecpolicyAmendment")
+    w.begin_object()
+    w.key("execpolicy_amendment")
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < amendment.len() {
+        w.str(amendment[i])
+        i += 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_approval_network_amendment(req_id: str, action: str, host: str) -> str {
+    let eff_action = if action == "deny" { "deny" } else { "allow" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.key("decision")
+    w.begin_object()
+    w.key("applyNetworkPolicyAmendment")
+    w.begin_object()
+    w.key("network_policy_amendment")
+    w.begin_object()
+    w.field_str("action", eff_action)
+    w.field_str("host", host)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_permissions_response(req_id: str, granted_permissions_json: str, scope: str) -> str {
+    let id_part = if is_ascii_uint(req_id) {
+        let parsed = std.text.parse_u64(req_id) catch { _ => 0u64 }
+        "$parsed"
+    } else {
+        let qw = std.json.Writer.new()
+        qw.str(req_id)
+        qw.finish()
+    }
+    let perms = if std.text.len(granted_permissions_json) > 0u64 {
+        granted_permissions_json.clone()
+    } else {
+        "{}"
+    }
+    let eff_scope = if scope == "session" { "session" } else { "turn" }
+    "{\"id\":$id_part,\"result\":{\"permissions\":$perms,\"scope\":\"$eff_scope\"}}"
+}
+
+pub fn encode_mcp_elicitation_decline(req_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("action", "decline")
+    w.field_null("content")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_method_not_found(req_id: str, method: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_rpc_id(mut w, req_id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", -32601i64)
+    w.field_str("message", "Unsupported server request: $method")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn is_ascii_uint(s: str) -> bool {
+    let n = std.text.len(s)
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ch = std.text.byte(s, i)
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// --- JSON-RPC Frame & Event Parsing ---
+
+pub enum RpcFrame {
+    Response { id: str, ok: bool, line: str, error_msg: str }
+    ServerRequest { id: str, method: str, line: str }
+    Notification { method: str, line: str }
+    Invalid { detail: str }
+}
+
+pub enum ServerEvent {
+    AgentDelta { text: str }
+    ReasoningDelta { text: str }
+    CommandOutputDelta { text: str }
+    ItemStarted { item_type: str, summary: str }
+    ItemCompleted { item_type: str, text: str, summary: str, status: str }
+    ApprovalRequired { id: str, kind: str, summary: str, preview: str, execpolicy_amendment: Vec<str>, net_context: str, net_allow_host: str, net_deny_host: str }
+    PermissionsRequired { id: str, summary: str, preview: str, granted_json: str }
+    McpElicitationRequired { id: str, server_name: str, message: str }
+    UserInputRequired { id: str, question_id: str, header: str, question: str, options_preview: str }
+    UnknownServerRequest { id: str, method: str }
+    TurnCompleted { turn_id: str, status: str, input_tokens: u64, output_tokens: u64 }
+    TurnFailed { message: str }
+    TurnCancelled
+    TokenTotals { input_tokens: u64, output_tokens: u64 }
+    ReviewDenied { event_json: str, summary: str }
+    ImportProgress { import_id: str, ok_count: u64, fail_count: u64, summary: str }
+    ImportCompleted { import_id: str, ok_count: u64, fail_count: u64, summary: str }
+    ServerError { message: str }
+}
+
+priv fn read_id_string(root: std.json.Cursor) -> Option<str> {
+    let id_opt = root.opt_field("id") catch { _ => return .None }
+    match id_opt {
+        .None => .None
+        .Some(c) => {
+            let s = c.as_str() catch { _ => "" }
+            if std.text.len(s) > 0u64 {
+                return .Some(s)
+            }
+            let n = c.as_u64() catch { _ => return .None }
+            .Some("$n")
+        }
+    }
+}
+
+pub fn parse_rpc_frame(line: str) -> RpcFrame {
+    let trimmed = std.text.trim(line)
+    if std.text.len(trimmed) == 0u64 {
+        return RpcFrame.Invalid { detail: "empty line" }
+    }
+    let b = std.text.Builder.from_str(trimmed)
+    let root = std.json.Cursor.new(b.view_of())
+    let id_opt = read_id_string(root)
+    let method = root.str_or("method", "") catch { _ => "" }
+
+    if std.text.len(method) > 0u64 {
+        match id_opt {
+            .Some(id) => return RpcFrame.ServerRequest { id: id, method: method, line: trimmed }
+            .None => return RpcFrame.Notification { method: method, line: trimmed }
+        }
+    }
+
+    match id_opt {
+        .Some(id) => {
+            let err_opt = root.opt_field("error") catch { _ => .None }
+            match err_opt {
+                .Some(ec) => {
+                    let msg = ec.str_or("message", "RPC error") catch { _ => "RPC error" }
+                    return RpcFrame.Response { id: id, ok: false, line: trimmed, error_msg: msg }
+                }
+                .None => {
+                    return RpcFrame.Response { id: id, ok: true, line: trimmed, error_msg: "" }
+                }
+            }
+        }
+        .None => RpcFrame.Invalid { detail: "missing both method and id" }
+    }
+}
+
+pub fn extract_thread_id(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    match res.opt_field("thread") catch { _ => .None } {
+        .Some(t) => t.str_or("id", "") catch { _ => "" }
+        .None => res.str_or("threadId", "") catch { _ => "" }
+    }
+}
+
+pub fn extract_thread_model(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let top = res.str_or("model", "") catch { _ => "" }
+    if std.text.len(top) > 0u64 {
+        return top
+    }
+    match res.opt_field("thread") catch { _ => .None } {
+        .Some(t) => t.str_or("model", "") catch { _ => "" }
+        .None => ""
+    }
+}
+
+pub fn extract_thread_reasoning_effort(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let top = res.str_or("reasoningEffort", "") catch { _ => "" }
+    if std.text.len(top) > 0u64 {
+        return top
+    }
+    match res.opt_field("thread") catch { _ => .None } {
+        .Some(t) => t.str_or("reasoningEffort", "") catch { _ => "" }
+        .None => ""
+    }
+}
+
+priv fn notification_field(line: str, object: str, key: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let params = match root.opt_field("params") catch { _ => .None } {
+        .Some(p) => p
+        .None => return ""
+    }
+    if std.text.len(object) == 0u64 {
+        return params.str_or(key, "") catch { _ => "" }
+    }
+    match params.opt_field(object) catch { _ => .None } {
+        .Some(o) => o.str_or(key, "") catch { _ => "" }
+        .None => ""
+    }
+}
+
+pub fn extract_notification_thread_id(line: str) -> str {
+    notification_field(line, "", "threadId")
+}
+
+pub fn extract_started_turn_id(line: str) -> str {
+    notification_field(line, "turn", "id")
+}
+
+pub fn extract_turn_status(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    match res.opt_field("turn") catch { _ => .None } {
+        .Some(t) => t.str_or("status", "") catch { _ => "" }
+        .None => ""
+    }
+}
+
+pub fn extract_turn_id(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    match res.opt_field("turn") catch { _ => .None } {
+        .Some(t) => t.str_or("id", "") catch { _ => "" }
+        .None => res.str_or("turnId", "") catch { _ => "" }
+    }
+}
+
+pub fn extract_account_badge(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return "Codex app-server"
+    }
+    match res.opt_field("account") catch { _ => .None } {
+        .Some(acc) => {
+            let kind = acc.str_or("type", "") catch { _ => "" }
+            let plan = acc.str_or("planType", "") catch { _ => "" }
+            if kind == "chatgpt" && std.text.len(plan) > 0u64 {
+                return "ChatGPT ($plan)"
+            }
+            if kind == "chatgpt" {
+                return "ChatGPT Sub"
+            }
+            if kind == "apiKey" {
+                return "API Key"
+            }
+            if std.text.len(kind) > 0u64 {
+                return kind
+            }
+            "Codex app-server"
+        }
+        .None => "Codex app-server"
+    }
+}
+
+pub fn extract_thread_list(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return out
+    }
+    let arr_opt = res.opt_field("data") catch { _ => .None }
+    match arr_opt {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let id = elem.str_or("id", "") catch { _ => "" }
+                        if std.text.len(id) > 0u64 {
+                            out.push(id)
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn clip_preview(raw: str, max_bytes: u64) -> str {
+    let cleaned = std.text.trim(raw)
+    if std.text.len(cleaned) <= max_bytes {
+        return cleaned
+    }
+    let b = std.text.Builder.from_str(cleaned)
+    let cut = b.floor_char_boundary(max_bytes)
+    b.truncate(cut)
+    b.push_str("...")
+    b.finish()
+}
+
+pub fn extract_first_thread_id(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    match res.opt_field("data") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            match cur.next_elem() catch { _ => .None } {
+                .Some(elem) => elem.str_or("id", "") catch { _ => "" }
+                .None => ""
+            }
+        }
+        .None => ""
+    }
+}
+
+pub fn extract_thread_list_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    match res.opt_field("data") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let id = elem.str_or("id", "") catch { _ => "" }
+                        if std.text.len(id) == 0u64 {
+                            continue
+                        }
+                        let name = elem.str_or("name", "") catch { _ => "" }
+                        let preview = elem.str_or("preview", "") catch { _ => "" }
+                        let model = elem.str_or("model", "") catch { _ => "" }
+                        let cwd = elem.str_or("cwd", "") catch { _ => "" }
+                        let st_type = match elem.opt_field("status") catch { _ => .None } {
+                            .Some(st) => st.str_or("type", "") catch { _ => "" }
+                            .None => ""
+                        }
+                        let label = if std.text.len(name) > 0u64 {
+                            clip_preview(name, 48u64)
+                        } else if std.text.len(preview) > 0u64 {
+                            clip_preview(preview, 48u64)
+                        } else {
+                            ""
+                        }
+                        let lb = std.text.Builder.new()
+                        lb.push_str("- $id")
+                        if std.text.len(st_type) > 0u64 {
+                            lb.push_str(" [$st_type]")
+                        }
+                        if std.text.len(model) > 0u64 {
+                            lb.push_str(" ($model)")
+                        }
+                        if std.text.len(label) > 0u64 {
+                            lb.push_str(" — $label")
+                        }
+                        if std.text.len(cwd) > 0u64 {
+                            lb.push_str(" [$cwd]")
+                        }
+                        out.push_line(lb.finish())
+                        count += 1u64
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    if count == 0u64 {
+        return ""
+    }
+    std.text.trim(out.finish())
+}
+
+priv fn summarize_item(item: std.json.Cursor, item_type: str) -> str {
+    if item_type == "commandExecution" {
+        let cmd = item.str_or("command", "") catch { _ => "" }
+        if std.text.len(cmd) > 0u64 {
+            return "command: $cmd"
+        }
+        return "command execution"
+    }
+    if item_type == "fileChange" {
+        let changes_opt = item.opt_field("changes") catch { _ => .None }
+        match changes_opt {
+            .Some(arr) => {
+                let cur = arr
+                let out = std.text.Builder.new()
+                let count: u64 = 0u64
+                while true {
+                    match cur.next_elem() catch { _ => .None } {
+                        .Some(c) => {
+                            let path = c.str_or("path", "") catch { _ => "" }
+                            let kind = c.str_or("kind", "update") catch { _ => "update" }
+                            if count > 0u64 {
+                                out.push_str(", ")
+                            }
+                            out.push_str("$kind $path")
+                            count += 1u64
+                        }
+                        .None => break
+                    }
+                }
+                if count > 0u64 {
+                    return "fileChange: ${out.finish()}"
+                }
+            }
+            .None => {}
+        }
+        return "file change"
+    }
+    if item_type == "mcpToolCall" {
+        let tool = item.str_or("tool", "") catch { _ => "" }
+        let server = item.str_or("server", "") catch { _ => "" }
+        if std.text.len(server) > 0u64 {
+            return "mcp $server.$tool"
+        }
+        if std.text.len(tool) > 0u64 {
+            return "mcp $tool"
+        }
+        return "mcp tool call"
+    }
+    if item_type == "webSearch" {
+        let q = item.str_or("query", "") catch { _ => "" }
+        return "webSearch: $q"
+    }
+    item_type.clone()
+}
+
+// The v2 notification is camelCase; `thread/approveGuardianDeniedAction` takes the
+// core GuardianAssessmentEvent, which spells the same names in snake_case.
+priv fn guardian_name(name: str) -> str {
+    if name == "unifiedExec" { return "unified_exec" }
+    if name == "writeStdin" { return "write_stdin" }
+    if name == "applyPatch" { return "apply_patch" }
+    if name == "networkAccess" { return "network_access" }
+    if name == "mcpToolCall" { return "mcp_tool_call" }
+    if name == "requestPermissions" { return "request_permissions" }
+    if name == "socks5Tcp" { return "socks5_tcp" }
+    if name == "socks5Udp" { return "socks5_udp" }
+    if name == "approvalId" { return "approval_id" }
+    if name == "processId" { return "process_id" }
+    if name == "connectorId" { return "connector_id" }
+    if name == "connectorName" { return "connector_name" }
+    if name == "toolName" { return "tool_name" }
+    if name == "toolTitle" { return "tool_title" }
+    name.clone()
+}
+
+priv fn write_guardian_action(mut w: std.json.Writer, action: std.json.Cursor) {
+    w.begin_object()
+    let fields = action
+    while true {
+        match fields.next_field() catch { _ => .None } {
+            .Some(f) => {
+                let key = std.text.from_utf8_lossy(f.key_raw)
+                w.key(guardian_name(key))
+                if key == "type" || key == "source" || key == "protocol" {
+                    w.str(guardian_name(f.value.as_str() catch { _ => "" }))
+                } else {
+                    let raw = f.value.raw() catch { _ => break }
+                    w.raw(std.text.from_utf8_lossy(raw)) catch { _ => w.null() }
+                }
+            }
+            .None => break
+        }
+    }
+    w.end_object()
+}
+
+priv fn parse_review_denial(params: std.json.Cursor) -> Option<ServerEvent> {
+    let review = match params.opt_field("review") catch { _ => .None } {
+        .Some(r) => r
+        .None => return .None
+    }
+    let status = review.str_or("status", "") catch { _ => "" }
+    if status != "denied" {
+        return .None
+    }
+    let action = match params.opt_field("action") catch { _ => .None } {
+        .Some(a) => a
+        .None => return .None
+    }
+    let rationale = review.str_or("rationale", "") catch { _ => "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", params.str_or("reviewId", "") catch { _ => "" })
+    let item = params.str_or("targetItemId", "") catch { _ => "" }
+    if std.text.len(item) > 0u64 {
+        w.field_str("target_item_id", item)
+    }
+    w.field_str("turn_id", params.str_or("turnId", "") catch { _ => "" })
+    w.field_u64("started_at_ms", params.u64_or("startedAtMs", 0u64) catch { _ => 0u64 })
+    w.field_u64("completed_at_ms", params.u64_or("completedAtMs", 0u64) catch { _ => 0u64 })
+    w.field_str("status", "denied")
+    let risk = review.str_or("riskLevel", "") catch { _ => "" }
+    if std.text.len(risk) > 0u64 {
+        w.field_str("risk_level", risk)
+    }
+    let authz = review.str_or("userAuthorization", "") catch { _ => "" }
+    if std.text.len(authz) > 0u64 {
+        w.field_str("user_authorization", authz)
+    }
+    if std.text.len(rationale) > 0u64 {
+        w.field_str("rationale", rationale)
+    }
+    w.field_str("decision_source", params.str_or("decisionSource", "agent") catch { _ => "agent" })
+    w.key("action")
+    write_guardian_action(mut w, action)
+    w.end_object()
+
+    let kind = action.str_or("type", "action") catch { _ => "action" }
+    let what = action.str_or("command", "") catch { _ => "" }
+    let label = if std.text.len(what) > 0u64 { what } else { kind }
+    let why = if std.text.len(rationale) > 0u64 { " ($rationale)" } else { "" }
+    .Some(ServerEvent.ReviewDenied { event_json: w.finish(), summary: "$label$why" })
+}
+
+pub fn encode_approve_denied_action(id: u64, thread_id: str, event_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/approveGuardianDeniedAction")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.key("event")
+    w.raw(event_json) catch { _ => w.null() }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn parse_notification_event(method: str, line: str) -> Option<ServerEvent> {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let params_opt = root.opt_field("params") catch { _ => .None }
+    let params = match params_opt {
+        .Some(p) => p
+        .None => return .None
+    }
+
+    if method == "item/agentMessage/delta" || method == "item/plan/delta" {
+        let d = params.str_or("delta", "") catch { _ => "" }
+        if std.text.len(d) > 0u64 {
+            return .Some(ServerEvent.AgentDelta { text: d })
+        }
+        return .None
+    }
+    if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+        let d = params.str_or("delta", "") catch { _ => "" }
+        if std.text.len(d) > 0u64 {
+            return .Some(ServerEvent.ReasoningDelta { text: d })
+        }
+        return .None
+    }
+    if method == "item/commandExecution/outputDelta" {
+        let d = params.str_or("delta", "") catch { _ => "" }
+        if std.text.len(d) > 0u64 {
+            return .Some(ServerEvent.CommandOutputDelta { text: d })
+        }
+        return .None
+    }
+    if method == "item/started" {
+        match params.opt_field("item") catch { _ => .None } {
+            .Some(item) => {
+                let itype = item.str_or("type", "") catch { _ => "" }
+                // Messages and reasoning are rendered from their own streams, not as actions.
+                if itype == "userMessage" || itype == "agentMessage" || itype == "reasoning" || itype == "plan" {
+                    return .None
+                }
+                return .Some(ServerEvent.ItemStarted {
+                    item_type: itype.clone()
+                    summary: summarize_item(item, itype)
+                })
+            }
+            .None => return .None
+        }
+    }
+    if method == "item/completed" {
+        match params.opt_field("item") catch { _ => .None } {
+            .Some(item) => {
+                let itype = item.str_or("type", "") catch { _ => "" }
+                let text = item.str_or("text", "") catch { _ => "" }
+                let status = item.str_or("status", "completed") catch { _ => "completed" }
+                return .Some(ServerEvent.ItemCompleted {
+                    item_type: itype.clone()
+                    text: text
+                    summary: summarize_item(item, itype)
+                    status: status
+                })
+            }
+            .None => return .None
+        }
+    }
+    if method == "turn/completed" {
+        let turn_id = ""
+        let status = "completed"
+        let in_tok: u64 = 0u64
+        let out_tok: u64 = 0u64
+        match params.opt_field("turn") catch { _ => .None } {
+            .Some(t) => {
+                turn_id = t.str_or("id", "") catch { _ => "" }
+                status = t.str_or("status", "completed") catch { _ => "completed" }
+                match t.opt_field("usage") catch { _ => .None } {
+                    .Some(u) => {
+                        in_tok = u.u64_or("inputTokens", u.u64_or("input_tokens", 0u64) catch { _ => 0u64 }) catch { _ => 0u64 }
+                        out_tok = u.u64_or("outputTokens", u.u64_or("output_tokens", 0u64) catch { _ => 0u64 }) catch { _ => 0u64 }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if status == "interrupted" || status == "cancelled" {
+            return .Some(ServerEvent.TurnCancelled)
+        }
+        if status == "failed" {
+            let err_msg = match params.opt_field("turn") catch { _ => .None } {
+                .Some(t) => match t.opt_field("error") catch { _ => .None } {
+                    .Some(e) => e.str_or("message", "turn failed") catch { _ => "turn failed" }
+                    .None => "turn failed"
+                }
+                .None => "turn failed"
+            }
+            return .Some(ServerEvent.TurnFailed { message: err_msg })
+        }
+        return .Some(ServerEvent.TurnCompleted {
+            turn_id: turn_id
+            status: status
+            input_tokens: in_tok
+            output_tokens: out_tok
+        })
+    }
+    if method == "turn/failed" {
+        let msg = match params.opt_field("error") catch { _ => .None } {
+            .Some(e) => e.str_or("message", "turn failed") catch { _ => "turn failed" }
+            .None => params.str_or("message", "turn failed") catch { _ => "turn failed" }
+        }
+        return .Some(ServerEvent.TurnFailed { message: msg })
+    }
+    if method == "externalAgentConfig/import/progress" {
+        let parsed = parse_import_notification_summary(line)
+        return .Some(ServerEvent.ImportProgress {
+            import_id: parsed.import_id
+            ok_count: parsed.ok_count
+            fail_count: parsed.fail_count
+            summary: parsed.summary
+        })
+    }
+    if method == "externalAgentConfig/import/completed" {
+        let parsed = parse_import_notification_summary(line)
+        return .Some(ServerEvent.ImportCompleted {
+            import_id: parsed.import_id
+            ok_count: parsed.ok_count
+            fail_count: parsed.fail_count
+            summary: parsed.summary
+        })
+    }
+    if method == "thread/tokenUsage/updated" {
+        match params.opt_field("tokenUsage") catch { _ => .None } {
+            .Some(tu) => match tu.opt_field("total") catch { _ => .None } {
+                .Some(total) => {
+                    let in_total = total.u64_or("inputTokens", 0u64) catch { _ => 0u64 }
+                    let out_total = total.u64_or("outputTokens", 0u64) catch { _ => 0u64 }
+                    return .Some(ServerEvent.TokenTotals { input_tokens: in_total, output_tokens: out_total })
+                }
+                .None => return .None
+            }
+            .None => return .None
+        }
+    }
+    if method == "item/autoApprovalReview/completed" {
+        return parse_review_denial(params)
+    }
+    if method == "turn/cancelled" {
+        return .Some(ServerEvent.TurnCancelled)
+    }
+    if method == "error" {
+        let msg = match params.opt_field("error") catch { _ => .None } {
+            .Some(e) => e.str_or("message", "server error") catch { _ => "server error" }
+            .None => params.str_or("message", "server error") catch { _ => "server error" }
+        }
+        return .Some(ServerEvent.ServerError { message: msg })
+    }
+    .None
+}
+
+pub fn parse_server_request_event(id: str, method: str, line: str) -> Option<ServerEvent> {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let params = match root.opt_field("params") catch { _ => .None } {
+        .Some(p) => p
+        .None => return .None
+    }
+
+    if method == "item/commandExecution/requestApproval" {
+        let cmd = params.str_or("command", "") catch { _ => "" }
+        let cwd = params.str_or("cwd", "") catch { _ => "" }
+        let reason = params.str_or("reason", "") catch { _ => "" }
+        let amend: Vec<str> = []
+        match params.opt_field("proposedExecpolicyAmendment") catch { _ => .None } {
+            .Some(arr) => {
+                let cur = arr
+                while true {
+                    match cur.next_elem() catch { _ => .None } {
+                        .Some(elem) => {
+                            let tok = elem.as_str() catch { _ => "" }
+                            if std.text.len(tok) > 0u64 {
+                                amend.push(tok)
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+        let net_context = ""
+        let net_allow_host = ""
+        let net_deny_host = ""
+        match params.opt_field("networkApprovalContext") catch { _ => .None } {
+            .Some(nc) => {
+                let nh = nc.str_or("host", "") catch { _ => "" }
+                let np = nc.str_or("protocol", "") catch { _ => "" }
+                if std.text.len(nh) > 0u64 {
+                    net_context = if std.text.len(np) > 0u64 { "$np $nh" } else { nh.clone() }
+                }
+            }
+            .None => {}
+        }
+        match params.opt_field("proposedNetworkPolicyAmendments") catch { _ => .None } {
+            .Some(arr) => {
+                let cur = arr
+                while true {
+                    match cur.next_elem() catch { _ => .None } {
+                        .Some(elem) => {
+                            let act = elem.str_or("action", "") catch { _ => "" }
+                            let h = elem.str_or("host", "") catch { _ => "" }
+                            if act == "allow" && std.text.len(h) > 0u64 && std.text.len(net_allow_host) == 0u64 {
+                                net_allow_host = h
+                            } else if act == "deny" && std.text.len(h) > 0u64 && std.text.len(net_deny_host) == 0u64 {
+                                net_deny_host = h
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+        let summary = if std.text.len(cmd) > 0u64 { "command: $cmd" } else { "command execution" }
+        let pb = std.text.Builder.new()
+        if std.text.len(cmd) > 0u64 {
+            pb.push_line("$ $cmd")
+        }
+        if std.text.len(cwd) > 0u64 {
+            pb.push_line("cwd: $cwd")
+        }
+        if std.text.len(reason) > 0u64 {
+            pb.push_line("reason: $reason")
+        }
+        if std.text.len(net_context) > 0u64 {
+            pb.push_line("network: $net_context")
+        }
+        if std.text.len(net_allow_host) > 0u64 {
+            pb.push_line("proposed net allow: $net_allow_host")
+        }
+        if std.text.len(net_deny_host) > 0u64 {
+            pb.push_line("proposed net deny: $net_deny_host")
+        }
+        if amend.len() > 0u64 {
+            let ab = std.text.Builder.new()
+            let ai: u64 = 0u64
+            while ai < amend.len() {
+                if ai > 0u64 {
+                    ab.push_str(" ")
+                }
+                ab.push_str(amend[ai])
+                ai += 1u64
+            }
+            pb.push_str("proposed rule: ${ab.finish()}")
+        }
+        return .Some(ServerEvent.ApprovalRequired {
+            id: id.clone()
+            kind: "commandExecution"
+            summary: summary
+            preview: std.text.trim(pb.finish())
+            execpolicy_amendment: amend
+            net_context: net_context
+            net_allow_host: net_allow_host
+            net_deny_host: net_deny_host
+        })
+    }
+
+    if method == "item/fileChange/requestApproval" {
+        let reason = params.str_or("reason", "") catch { _ => "" }
+        let pb = std.text.Builder.new()
+        match params.opt_field("changes") catch { _ => .None } {
+            .Some(arr) => {
+                let cur = arr
+                while true {
+                    match cur.next_elem() catch { _ => .None } {
+                        .Some(c) => {
+                            let path = c.str_or("path", "") catch { _ => "" }
+                            let kind = c.str_or("kind", "update") catch { _ => "update" }
+                            pb.push_line("$kind: $path")
+                        }
+                        .None => break
+                    }
+                }
+            }
+            .None => {}
+        }
+        if std.text.len(reason) > 0u64 {
+            pb.push_str("reason: $reason")
+        }
+        let empty_amend: Vec<str> = []
+        return .Some(ServerEvent.ApprovalRequired {
+            id: id.clone()
+            kind: "fileChange"
+            summary: "file change approval"
+            preview: std.text.trim(pb.finish())
+            execpolicy_amendment: empty_amend
+            net_context: ""
+            net_allow_host: ""
+            net_deny_host: ""
+        })
+    }
+
+    if method == "item/permissions/requestApproval" {
+        let reason = params.str_or("reason", "") catch { _ => "" }
+        let cwd = params.str_or("cwd", "") catch { _ => "" }
+        let pb = std.text.Builder.new()
+        let fs_reads: Vec<str> = []
+        let fs_writes: Vec<str> = []
+        let net_enabled = false
+        let has_net = false
+        match params.opt_field("permissions") catch { _ => .None } {
+            .Some(perms) => {
+                match perms.opt_field("fileSystem") catch { _ => .None } {
+                    .Some(fs) => {
+                        match fs.opt_field("read") catch { _ => .None } {
+                            .Some(arr) => {
+                                let cur = arr
+                                while true {
+                                    match cur.next_elem() catch { _ => .None } {
+                                        .Some(e) => {
+                                            let p = e.as_str() catch { _ => "" }
+                                            if std.text.len(p) > 0u64 {
+                                                fs_reads.push(p)
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        match fs.opt_field("write") catch { _ => .None } {
+                            .Some(arr) => {
+                                let cur = arr
+                                while true {
+                                    match cur.next_elem() catch { _ => .None } {
+                                        .Some(e) => {
+                                            let p = e.as_str() catch { _ => "" }
+                                            if std.text.len(p) > 0u64 {
+                                                fs_writes.push(p)
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match perms.opt_field("network") catch { _ => .None } {
+                    .Some(net) => {
+                        has_net = true
+                        net_enabled = net.bool_or("enabled", false) catch { _ => false }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if fs_reads.len() > 0u64 {
+            let rb = std.text.Builder.new()
+            let i: u64 = 0u64
+            while i < fs_reads.len() {
+                if i > 0u64 { rb.push_str(", ") }
+                rb.push_str(fs_reads[i])
+                i += 1u64
+            }
+            pb.push_line("fs read: ${rb.finish()}")
+        }
+        if fs_writes.len() > 0u64 {
+            let wb = std.text.Builder.new()
+            let i: u64 = 0u64
+            while i < fs_writes.len() {
+                if i > 0u64 { wb.push_str(", ") }
+                wb.push_str(fs_writes[i])
+                i += 1u64
+            }
+            pb.push_line("fs write: ${wb.finish()}")
+        }
+        if has_net {
+            let nstr = if net_enabled { "enabled" } else { "disabled" }
+            pb.push_line("network: $nstr")
+        }
+        if std.text.len(cwd) > 0u64 {
+            pb.push_line("cwd: $cwd")
+        }
+        if std.text.len(reason) > 0u64 {
+            pb.push_str("reason: $reason")
+        }
+        let gw = std.json.Writer.new()
+        gw.begin_object()
+        if fs_reads.len() > 0u64 || fs_writes.len() > 0u64 {
+            gw.key("fileSystem")
+            gw.begin_object()
+            if fs_reads.len() > 0u64 {
+                gw.key("read")
+                gw.begin_array()
+                let i: u64 = 0u64
+                while i < fs_reads.len() {
+                    gw.str(fs_reads[i])
+                    i += 1u64
+                }
+                gw.end_array()
+            }
+            if fs_writes.len() > 0u64 {
+                gw.key("write")
+                gw.begin_array()
+                let i: u64 = 0u64
+                while i < fs_writes.len() {
+                    gw.str(fs_writes[i])
+                    i += 1u64
+                }
+                gw.end_array()
+            }
+            gw.end_object()
+        }
+        if has_net && net_enabled {
+            gw.key("network")
+            gw.begin_object()
+            gw.field_bool("enabled", true)
+            gw.end_object()
+        }
+        gw.end_object()
+        let granted_json = gw.finish()
+        return .Some(ServerEvent.PermissionsRequired {
+            id: id.clone()
+            summary: "additional permissions"
+            preview: std.text.trim(pb.finish())
+            granted_json: granted_json
+        })
+    }
+
+    if method == "mcpServer/elicitation/request" {
+        let sname = params.str_or("serverName", "mcp") catch { _ => "mcp" }
+        let msg = params.str_or("message", "") catch { _ => "" }
+        return .Some(ServerEvent.McpElicitationRequired {
+            id: id.clone()
+            server_name: sname
+            message: msg
+        })
+    }
+
+    if method == "item/tool/requestUserInput" {
+        let q_id = "q1"
+        let header = "Input requested"
+        let question = ""
+        let opts_b = std.text.Builder.new()
+        match params.opt_field("questions") catch { _ => .None } {
+            .Some(arr) => {
+                let cur = arr
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(q) => {
+                        q_id = q.str_or("id", "q1") catch { _ => "q1" }
+                        header = q.str_or("header", "Input requested") catch { _ => "Input requested" }
+                        question = q.str_or("question", "") catch { _ => "" }
+                        match q.opt_field("options") catch { _ => .None } {
+                            .Some(oarr) => {
+                                let ocur = oarr
+                                let oi: u64 = 0u64
+                                while true {
+                                    match ocur.next_elem() catch { _ => .None } {
+                                        .Some(opt) => {
+                                            let lbl = opt.str_or("label", "") catch { _ => "" }
+                                            if std.text.len(lbl) > 0u64 {
+                                                if oi > 0u64 {
+                                                    opts_b.push_str(" | ")
+                                                }
+                                                opts_b.push_str(lbl)
+                                                oi += 1u64
+                                            }
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return .Some(ServerEvent.UserInputRequired {
+            id: id.clone()
+            question_id: q_id
+            header: header
+            question: question
+            options_preview: opts_b.finish()
+        })
+    }
+
+    .Some(ServerEvent.UnknownServerRequest {
+        id: id.clone()
+        method: method.clone()
+    })
+}
+
+// --- External Agent Config Detect & Import (codex 0.180.0 experimental schemas) ---
+
+pub struct ExternalAgentDetectedItem {
+    item_type: str = ""
+    description: str = ""
+    cwd: str = ""
+    detail_summary: str = ""
+    raw_json: str = ""
+}
+
+pub struct ImportNotificationSummary {
+    import_id: str = ""
+    ok_count: u64 = 0u64
+    fail_count: u64 = 0u64
+    summary: str = ""
+}
+
+pub fn encode_external_agent_config_detect(
+    id: u64,
+    include_home: bool,
+    cwd: str,
+    migration_source: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "externalAgentConfig/detect")
+    w.key("params")
+    w.begin_object()
+    w.field_bool("includeHome", include_home)
+    if std.text.len(cwd) > 0u64 {
+        w.key("cwds")
+        w.begin_array()
+        w.str(cwd)
+        w.end_array()
+    }
+    if std.text.len(migration_source) > 0u64 {
+        w.field_str("migrationSource", migration_source)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_external_agent_config_import(
+    id: u64,
+    raw_items_json: Vec<str>,
+    migration_source: str
+) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":$id,\"method\":\"externalAgentConfig/import\",\"params\":{\"migrationItems\":[")
+    let i: u64 = 0u64
+    while i < raw_items_json.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str(raw_items_json[i])
+        i += 1u64
+    }
+    b.push_str("]")
+    if std.text.len(migration_source) > 0u64 {
+        let sw = std.json.Writer.new()
+        sw.str(migration_source)
+        b.push_str(",\"migrationSource\":")
+        b.push_str(sw.finish())
+    }
+    b.push_str(",\"providerId\":\"blood-codex\",\"source\":\"blood-codex\"}}")
+    b.finish()
+}
+
+pub fn extract_import_id(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    res.str_or("importId", "") catch { _ => "" }
+}
+
+priv fn count_json_array_field(obj: std.json.Cursor, field: str) -> u64 {
+    let count: u64 = 0u64
+    match obj.opt_field(field) catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(_) => count += 1u64
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    count
+}
+
+priv fn summarize_migration_details(item: std.json.Cursor) -> str {
+    let details = match item.opt_field("details") catch { _ => .None } {
+        .Some(d) => d
+        .None => return ""
+    }
+    let out = std.text.Builder.new()
+    let keys: Vec<str> = ["skills", "plugins", "mcpServers", "subagents", "hooks", "commands", "memory", "sessions"]
+    let added: u64 = 0u64
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        let c = count_json_array_field(details, k)
+        if c > 0u64 {
+            if added > 0u64 {
+                out.push_str(", ")
+            }
+            out.push_str("$k=$c")
+            added += 1u64
+        }
+        ki += 1u64
+    }
+    out.finish()
+}
+
+priv fn skip_json_ws(s: str, start: u64) -> u64 {
+    let n = std.text.len(s)
+    let i = start
+    while i < n {
+        let ch = std.text.byte(s, i)
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn scan_json_string_end(s: str, quote_pos: u64) -> u64 {
+    let n = std.text.len(s)
+    let i = quote_pos + 1u64
+    let esc = false
+    while i < n {
+        let ch = std.text.byte(s, i)
+        if esc {
+            esc = false
+        } else if ch == 92u8 {
+            esc = true
+        } else if ch == 34u8 {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn scan_json_value_end(s: str, start: u64) -> u64 {
+    let n = std.text.len(s)
+    let i = skip_json_ws(s, start)
+    if i >= n {
+        return n
+    }
+    let ch = std.text.byte(s, i)
+    if ch == 34u8 {
+        return scan_json_string_end(s, i)
+    }
+    if ch == 123u8 || ch == 91u8 {
+        let depth: i64 = 0i64
+        let in_str = false
+        let esc = false
+        while i < n {
+            let c = std.text.byte(s, i)
+            if in_str {
+                if esc {
+                    esc = false
+                } else if c == 92u8 {
+                    esc = true
+                } else if c == 34u8 {
+                    in_str = false
+                }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 || c == 91u8 {
+                    depth += 1i64
+                } else if c == 125u8 || c == 93u8 {
+                    depth -= 1i64
+                    if depth == 0i64 {
+                        return i + 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        return n
+    }
+    while i < n {
+        let c = std.text.byte(s, i)
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+// Losslessly extracts raw JSON strings for each element of a top-level array field inside "result".
+pub fn extract_result_array_raw(line: str, array_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = std.text.len(line)
+    let needle = "\"$array_key\""
+    let nlen = std.text.len(needle)
+    if n < nlen {
+        return out
+    }
+    // Find "result" object start first, then locate array_key at depth 1 inside result
+    let res_pos = find_key_value_start(line, 0u64, n, "result")
+    if res_pos >= n {
+        return out
+    }
+    let r_start = skip_json_ws(line, res_pos)
+    if r_start >= n || std.text.byte(line, r_start) != 123u8 {
+        return out
+    }
+    let r_end = scan_json_value_end(line, r_start)
+    let arr_val_pos = find_key_value_start(line, r_start, r_end, array_key)
+    if arr_val_pos >= r_end {
+        return out
+    }
+    let i = skip_json_ws(line, arr_val_pos)
+    if i >= r_end || std.text.byte(line, i) != 91u8 {
+        return out
+    }
+    i += 1u64
+    while i < r_end {
+        i = skip_json_ws(line, i)
+        if i >= r_end {
+            break
+        }
+        if std.text.byte(line, i) == 93u8 {
+            break
+        }
+        let elem_end = scan_json_value_end(line, i)
+        if elem_end > i {
+            let eb = std.text.Builder.new()
+            eb.push_str_range(line, i, elem_end - i)
+            out.push(std.text.trim(eb.finish()))
+        }
+        i = skip_json_ws(line, elem_end)
+        if i < r_end && std.text.byte(line, i) == 44u8 {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn find_key_value_start(s: str, obj_start: u64, obj_end: u64, key: str) -> u64 {
+    let i = skip_json_ws(s, obj_start)
+    if i >= obj_end || std.text.byte(s, i) != 123u8 {
+        return obj_end
+    }
+    i += 1u64
+    while i < obj_end {
+        i = skip_json_ws(s, i)
+        if i >= obj_end || std.text.byte(s, i) == 125u8 {
+            break
+        }
+        if std.text.byte(s, i) != 34u8 {
+            break
+        }
+        let k_end = scan_json_string_end(s, i)
+        let kb = std.text.Builder.new()
+        if k_end > i + 2u64 {
+            kb.push_str_range(s, i + 1u64, k_end - i - 2u64)
+        }
+        let found_key = kb.finish()
+        i = skip_json_ws(s, k_end)
+        if i >= obj_end || std.text.byte(s, i) != 58u8 {
+            break
+        }
+        i = skip_json_ws(s, i + 1u64)
+        if found_key == key {
+            return i
+        }
+        i = scan_json_value_end(s, i)
+        i = skip_json_ws(s, i)
+        if i < obj_end && std.text.byte(s, i) == 44u8 {
+            i += 1u64
+        }
+    }
+    obj_end
+}
+
+pub fn extract_external_agent_detect_items(line: str) -> Vec<ExternalAgentDetectedItem> {
+    let raw_elems = extract_result_array_raw(line, "items")
+    let out: Vec<ExternalAgentDetectedItem> = []
+    let i: u64 = 0u64
+    while i < raw_elems.len() {
+        let raw = raw_elems[i].clone()
+        let b = std.text.Builder.from_str(raw)
+        let c = std.json.Cursor.new(b.view_of())
+        let itype = c.str_or("itemType", "UNKNOWN") catch { _ => "UNKNOWN" }
+        let desc = c.str_or("description", "") catch { _ => "" }
+        let cwd = c.str_or("cwd", "") catch { _ => "" }
+        let detail_summary = summarize_migration_details(c)
+        out.push(ExternalAgentDetectedItem {
+            item_type: itype
+            description: desc
+            cwd: cwd
+            detail_summary: detail_summary
+            raw_json: raw
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn extract_external_agent_connectors_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    match res.opt_field("connectors") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let name = elem.str_or("name", "") catch { _ => "" }
+                        let sc = elem.u64_or("sessionCount", 0u64) catch { _ => 0u64 }
+                        if std.text.len(name) > 0u64 {
+                            if count > 0u64 {
+                                out.push_str(", ")
+                            }
+                            out.push_str("$name ($sc)")
+                            count += 1u64
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    out.finish()
+}
+
+pub fn parse_import_notification_summary(line: str) -> ImportNotificationSummary {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let params = match root.opt_field("params") catch { _ => .None } {
+        .Some(p) => p
+        .None => return ImportNotificationSummary { import_id: "", ok_count: 0u64, fail_count: 0u64, summary: "" }
+    }
+    let import_id = params.str_or("importId", "") catch { _ => "" }
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    let sb = std.text.Builder.new()
+    match params.opt_field("itemTypeResults") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(tr) => {
+                        let itype = tr.str_or("itemType", "ITEM") catch { _ => "ITEM" }
+                        let ok_here: u64 = 0u64
+                        let fail_here: u64 = 0u64
+                        let fail_notes = std.text.Builder.new()
+                        match tr.opt_field("successes") catch { _ => .None } {
+                            .Some(sarr) => {
+                                let scur = sarr
+                                while true {
+                                    match scur.next_elem() catch { _ => .None } {
+                                        .Some(_) => ok_here += 1u64
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        match tr.opt_field("failures") catch { _ => .None } {
+                            .Some(farr) => {
+                                let fcur = farr
+                                while true {
+                                    match fcur.next_elem() catch { _ => .None } {
+                                        .Some(f) => {
+                                            fail_here += 1u64
+                                            let stage = f.str_or("failureStage", "error") catch { _ => "error" }
+                                            let msg = f.str_or("message", "failed") catch { _ => "failed" }
+                                            fail_notes.push_line("  - $itype [$stage]: $msg")
+                                        }
+                                        .None => break
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                        ok_count += ok_here
+                        fail_count += fail_here
+                        sb.push_line("- $itype: $ok_here ok, $fail_here failed")
+                        let ftext = fail_notes.finish()
+                        if std.text.len(ftext) > 0u64 {
+                            sb.push_str(ftext)
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    ImportNotificationSummary {
+        import_id: import_id
+        ok_count: ok_count
+        fail_count: fail_count
+        summary: std.text.trim(sb.finish())
+    }
+}
+
+
+// ============================================================
+// Phase 2 official Codex 0.180.0 app-server RPCs
+// ============================================================
+
+pub fn encode_thread_settings_update(
+    id: u64
+    thread_id: str
+    cwd: str
+    model: str
+    effort: str
+    sandbox: str
+    approval_policy: str
+    collab_mode: str
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/settings/update")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(effort) > 0u64 {
+        w.field_str("effort", effort)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        let sp_type = if sandbox == "read-only" {
+            "readOnly"
+        } else if sandbox == "danger-full-access" {
+            "dangerFullAccess"
+        } else {
+            "workspaceWrite"
+        }
+        w.key("sandboxPolicy")
+        w.begin_object()
+        w.field_str("type", sp_type)
+        w.end_object()
+    }
+    if std.text.len(collab_mode) > 0u64 {
+        w.key("collaborationMode")
+        w.begin_object()
+        w.field_str("mode", collab_mode)
+        w.key("settings")
+        w.begin_object()
+        if std.text.len(model) > 0u64 {
+            w.field_str("model", model)
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_search(id: u64, search_term: str, limit: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/search")
+    w.key("params")
+    w.begin_object()
+    w.field_str("searchTerm", search_term)
+    if limit > 0u64 {
+        w.field_u64("limit", limit)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn extract_thread_search_summary(line: str) -> str {
+    extract_thread_list_summary(line)
+}
+
+pub fn encode_fuzzy_file_search(id: u64, query: str, root: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "fuzzyFileSearch")
+    w.key("params")
+    w.begin_object()
+    w.field_str("query", query)
+    w.key("roots")
+    w.begin_array()
+    w.str(root)
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn extract_fuzzy_file_search_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    match res.opt_field("files") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let p = elem.str_or("path", "") catch { _ => "" }
+                        let fname = elem.str_or("file_name", "") catch { _ => "" }
+                        let display = if std.text.len(p) > 0u64 { p } else { fname }
+                        if std.text.len(display) == 0u64 {
+                            continue
+                        }
+                        out.push_line("- $display")
+                        count += 1u64
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    if count == 0u64 {
+        return ""
+    }
+    std.text.trim(out.finish())
+}
+
+pub fn encode_thread_shell_command(id: u64, thread_id: str, command: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/shellCommand")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("command", command)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_queue_list(id: u64, thread_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/queue/list")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_queue_add(id: u64, thread_id: str, client_msg_id: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/queue/add")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("clientUserMessageId", client_msg_id)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_thread_queue_delete(id: u64, thread_id: str, queued_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/queue/delete")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("queuedSubmissionId", queued_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn extract_thread_queue_list_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    match res.opt_field("data") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let qid = elem.str_or("id", "") catch { _ => "" }
+                        if std.text.len(qid) == 0u64 {
+                            continue
+                        }
+                        let snippet = ""
+                        match elem.opt_field("input") catch { _ => .None } {
+                            .Some(iarr) => {
+                                let icur = iarr
+                                match icur.next_elem() catch { _ => .None } {
+                                    .Some(ielem) => {
+                                        snippet = ielem.str_or("text", "") catch { _ => "" }
+                                    }
+                                    .None => {}
+                                }
+                            }
+                            .None => {}
+                        }
+                        if std.text.len(snippet) > 0u64 {
+                            out.push_line("- $qid | ${clip_preview(snippet, 64u64)}")
+                        } else {
+                            out.push_line("- $qid")
+                        }
+                        count += 1u64
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    if count == 0u64 {
+        return ""
+    }
+    std.text.trim(out.finish())
+}
+
+pub fn encode_feedback_save(
+    id: u64
+    save_path: str
+    classification: str
+    thread_id: str
+    include_logs: bool
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "feedback/save")
+    w.key("params")
+    w.begin_object()
+    w.field_str("classification", classification)
+    w.field_str("savePath", save_path)
+    w.field_bool("includeLogs", include_logs)
+    if std.text.len(thread_id) > 0u64 {
+        w.field_str("threadId", thread_id)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn extract_feedback_saved_path(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    res.str_or("savedPath", "") catch { _ => "" }
+}
+
+pub fn encode_account_voice_settings_read(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "account/voiceSettings/read")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn extract_voice_settings_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let selected = res.str_or("selected", "") catch { _ => "" }
+    let out = std.text.Builder.new()
+    if std.text.len(selected) > 0u64 {
+        out.push_line("selected: $selected")
+    }
+    let count: u64 = 0u64
+    match res.opt_field("voices") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let vid = elem.str_or("id", "") catch { _ => "" }
+                        let vname = elem.str_or("name", "") catch { _ => "" }
+                        let label = if std.text.len(vname) > 0u64 && std.text.len(vid) > 0u64 {
+                            "$vid ($vname)"
+                        } else if std.text.len(vid) > 0u64 {
+                            vid
+                        } else {
+                            vname
+                        }
+                        if std.text.len(label) > 0u64 {
+                            out.push_line("- $label")
+                            count += 1u64
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    if std.text.len(selected) == 0u64 && count == 0u64 {
+        return ""
+    }
+    std.text.trim(out.finish())
+}
+
+pub fn encode_thread_realtime_list_voices(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/realtime/listVoices")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn extract_realtime_voices_summary(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return ""
+    }
+    let out = std.text.Builder.new()
+    let count: u64 = 0u64
+    match res.opt_field("voices") catch { _ => .None } {
+        .Some(vfield) => {
+            // 0.180.0 may wrap { voices: [...] } or return a flat array.
+            let inner_opt = vfield.opt_field("voices") catch { _ => .None }
+            let list_cur = match inner_opt {
+                .Some(inner) => inner
+                .None => vfield
+            }
+            let cur = list_cur
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let vid = elem.str_or("id", "") catch { _ => "" }
+                        let vname = elem.str_or("name", "") catch { _ => "" }
+                        let label = if std.text.len(vname) > 0u64 && std.text.len(vid) > 0u64 {
+                            "$vid ($vname)"
+                        } else if std.text.len(vid) > 0u64 {
+                            vid
+                        } else {
+                            vname
+                        }
+                        if std.text.len(label) > 0u64 {
+                            out.push_line("- $label")
+                            count += 1u64
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    if count == 0u64 {
+        return ""
+    }
+    std.text.trim(out.finish())
+}
+
+/// The paths in a `fuzzyFileSearch` result, best match first.
+pub fn extract_fuzzy_file_paths(line: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r
+        .None => return paths
+    }
+    match res.opt_field("files") catch { _ => .None } {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let p = elem.str_or("path", "") catch { _ => "" }
+                        if !p.is_empty() { paths.push(p) }
+                    }
+                    .None => break
+                }
+            }
+        }
+        .None => {}
+    }
+    paths
+}

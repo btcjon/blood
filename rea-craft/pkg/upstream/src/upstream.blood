@@ -1,0 +1,462 @@
+namespace upstream
+
+pub const SEVEN_DAYS_SECS: u64 = 604800u64
+pub const REPO_REA: str = "morluto/rea"
+pub const REPO_CRAFT: str = "storytold/craft-anything"
+pub const URL_REA: str = "https://github.com/morluto/rea"
+pub const URL_CRAFT: str = "https://github.com/storytold/craft-anything"
+pub const SCHEMA_VERSION: u64 = 1u64
+
+@derive(std.Json)
+pub struct RepoState {
+    repo: str,
+    web_url: str,
+    head_sha: str,
+    checked_at: str,
+    checked_epoch: u64,
+    last_status: str,
+    last_error: str,
+}
+
+@derive(std.Json)
+pub struct UpstreamCandidate {
+    id: str,
+    repo: str,
+    sha: str,
+    title: str,
+    category: str,
+    committed_at: str,
+    url: str,
+}
+
+@derive(std.Json)
+pub struct UpstreamState {
+    schema_version: u64,
+    interval_secs: u64,
+    last_check_at: str,
+    last_check_epoch: u64,
+    next_check_at: str,
+    next_check_epoch: u64,
+    last_run_summary: str,
+    repos: Vec<RepoState>,
+    candidates: Vec<UpstreamCandidate>,
+}
+
+pub struct RepoFetchResult {
+    ok: bool,
+    head_sha: str,
+    error_message: str,
+    candidates: Vec<UpstreamCandidate>,
+}
+
+pub fn app_support_dir(home: str) -> str {
+    "${home}/Library/Application Support/blood-rea-craft"
+}
+
+pub fn state_file_path(home: str) -> str {
+    "${app_support_dir(home)}/upstream-state.json"
+}
+
+pub fn report_file_path(home: str) -> str {
+    "${app_support_dir(home)}/upstream-report.md"
+}
+
+pub fn running_flag_path(home: str) -> str {
+    "${app_support_dir(home)}/upstream-check.running"
+}
+
+pub fn is_due(last_checked_epoch: u64, now_epoch: u64) -> bool {
+    if last_checked_epoch == 0u64 {
+        return true
+    }
+    if now_epoch < last_checked_epoch {
+        return false
+    }
+    (now_epoch - last_checked_epoch) >= SEVEN_DAYS_SECS
+}
+
+pub fn next_check_epoch(last_checked_epoch: u64, now_epoch: u64) -> u64 {
+    if last_checked_epoch == 0u64 {
+        return now_epoch
+    }
+    last_checked_epoch + SEVEN_DAYS_SECS
+}
+
+pub fn default_state() -> UpstreamState {
+    UpstreamState {
+        schema_version: SCHEMA_VERSION,
+        interval_secs: SEVEN_DAYS_SECS,
+        last_check_at: "",
+        last_check_epoch: 0u64,
+        next_check_at: "",
+        next_check_epoch: 0u64,
+        last_run_summary: "Not checked yet.",
+        repos: [
+            RepoState {
+                repo: REPO_REA,
+                web_url: URL_REA,
+                head_sha: "",
+                checked_at: "",
+                checked_epoch: 0u64,
+                last_status: "pending",
+                last_error: "",
+            },
+            RepoState {
+                repo: REPO_CRAFT,
+                web_url: URL_CRAFT,
+                head_sha: "",
+                checked_at: "",
+                checked_epoch: 0u64,
+                last_status: "pending",
+                last_error: "",
+            },
+        ],
+        candidates: [],
+    }
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+}
+
+fn has_whole_term(lower: str, term: str) -> bool {
+    if lower.is_empty() || term.is_empty() {
+        return false
+    }
+    let ll = lower.len()
+    let tl = term.len()
+    if tl > ll {
+        return false
+    }
+    let limit = ll - tl
+    for i in 0..=limit {
+        let matched = true
+        for j in 0..tl {
+            if lower.byte(i + j) != term.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let left_ok = (i == 0) || !is_word_byte(lower.byte(i - 1))
+            let end = i + tl
+            let right_ok = (end == ll) || !is_word_byte(lower.byte(end))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn has_maintenance_prefix(lower: str) -> bool {
+    lower.starts_with("test:") || lower.starts_with("test(")
+        || lower.starts_with("tests:") || lower.starts_with("tests(")
+        || lower.starts_with("chore:") || lower.starts_with("chore(")
+        || lower.starts_with("ci:") || lower.starts_with("ci(")
+        || lower.starts_with("build:") || lower.starts_with("build(")
+        || lower.starts_with("docs:") || lower.starts_with("docs(")
+        || lower.starts_with("doc:") || lower.starts_with("doc(")
+        || lower.starts_with("style:") || lower.starts_with("style(")
+        || lower.starts_with("lint:") || lower.starts_with("lint(")
+        || lower.starts_with("deps:") || lower.starts_with("deps(")
+        || lower.starts_with("bump:") || lower.starts_with("bump(")
+        || lower.starts_with("release:") || lower.starts_with("release(")
+        || lower.starts_with("merge ") || lower.starts_with("revert ")
+}
+
+fn has_maintenance_phrase(lower: str) -> bool {
+    has_whole_term(lower, "unit test") || has_whole_term(lower, "unit tests")
+        || has_whole_term(lower, "integration test") || has_whole_term(lower, "integration tests")
+        || has_whole_term(lower, "regression test") || has_whole_term(lower, "regression tests")
+        || has_whole_term(lower, "smoke test") || has_whole_term(lower, "smoke tests")
+        || has_whole_term(lower, "fixture") || has_whole_term(lower, "fixtures")
+        || has_whole_term(lower, "lockfile") || has_whole_term(lower, "dependabot")
+        || has_whole_term(lower, "github actions") || has_whole_term(lower, "ci pipeline")
+        || has_whole_term(lower, "typo") || has_whole_term(lower, "typos")
+        || has_whole_term(lower, "whitespace") || has_whole_term(lower, "clippy")
+        || has_whole_term(lower, "formatter") || has_whole_term(lower, "formatting")
+        || has_whole_term(lower, "bump version") || has_whole_term(lower, "update readme")
+        || has_whole_term(lower, "update docs") || has_whole_term(lower, "cargo.toml")
+        || has_whole_term(lower, "cargo.lock") || has_whole_term(lower, "package.lock")
+        || has_whole_term(lower, "makefile") || has_whole_term(lower, "unused import")
+}
+
+pub fn is_out_of_scope(message_lower: str) -> bool {
+    has_whole_term(message_lower, "exploit")
+        || has_whole_term(message_lower, "bypass")
+        || has_whole_term(message_lower, "crack")
+        || has_whole_term(message_lower, "keygen")
+        || has_whole_term(message_lower, "payload")
+        || has_whole_term(message_lower, "intrusion")
+        || has_whole_term(message_lower, "malware")
+        || has_whole_term(message_lower, "ransomware")
+        || has_whole_term(message_lower, "anti-debug")
+        || has_whole_term(message_lower, "cryptanalysis")
+        || has_whole_term(message_lower, "drm")
+        || has_whole_term(message_lower, "piracy")
+        || has_whole_term(message_lower, "offensive")
+}
+
+pub fn classify_candidate(message: str) -> Option<str> {
+    let lower = message.trim().lower()
+    if lower.is_empty() || is_out_of_scope(lower) {
+        return .None
+    }
+    let is_feat = lower.starts_with("feat:") || lower.starts_with("feat(")
+    if !is_feat && (has_maintenance_prefix(lower) || has_maintenance_phrase(lower)) {
+        return .None
+    }
+    if has_whole_term(lower, "visual") || has_whole_term(lower, "screenshot") || has_whole_term(lower, "screenshots") || has_whole_term(lower, "pixel") || has_whole_term(lower, "pixels") || has_whole_term(lower, "pixel-diff") || has_whole_term(lower, "visual-diff") || has_whole_term(lower, "layout") || has_whole_term(lower, "ui") || has_whole_term(lower, "gui") || has_whole_term(lower, "render") || has_whole_term(lower, "rendering") {
+        return .Some("visual")
+    }
+    if has_whole_term(lower, "evidence") || has_whole_term(lower, "unknown") || has_whole_term(lower, "unknowns") || has_whole_term(lower, "snapshot") || has_whole_term(lower, "snapshots") || has_whole_term(lower, "parity") || has_whole_term(lower, "provenance") || has_whole_term(lower, "sqlite") || has_whole_term(lower, "export") || has_whole_term(lower, "import") {
+        return .Some("evidence")
+    }
+    if has_whole_term(lower, "workbench") || has_whole_term(lower, "desktop") || has_whole_term(lower, "panel") || has_whole_term(lower, "panels") || has_whole_term(lower, "cli") || has_whole_term(lower, "mcp") || has_whole_term(lower, "workflow") {
+        return .Some("workbench")
+    }
+    if has_whole_term(lower, "inspect") || has_whole_term(lower, "inspection") || has_whole_term(lower, "metadata") || has_whole_term(lower, "header") || has_whole_term(lower, "headers") || has_whole_term(lower, "manifest") || has_whole_term(lower, "archive") || has_whole_term(lower, "schema") || has_whole_term(lower, "parser") || has_whole_term(lower, "mach-o") || has_whole_term(lower, "elf") || has_whole_term(lower, "wasm") || has_whole_term(lower, "png") {
+        return .Some("inspection")
+    }
+    .None
+}
+
+pub fn dedupe_candidates(existing: Vec<UpstreamCandidate>, incoming: Vec<UpstreamCandidate>) -> Vec<UpstreamCandidate> {
+    let out: Vec<UpstreamCandidate> = []
+    for i in 0..existing.len() {
+        let item = existing[i]
+        let seen = false
+        for j in 0..out.len() {
+            if out[j].id == item.id || (!item.url.is_empty() && out[j].url == item.url) {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(item.clone())
+        }
+    }
+    for i in 0..incoming.len() {
+        let item = incoming[i]
+        let seen = false
+        for j in 0..out.len() {
+            if out[j].id == item.id || (!item.url.is_empty() && out[j].url == item.url) {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn apply_repo_fetch_result(
+    mut state: UpstreamState,
+    repo: str,
+    result: RepoFetchResult,
+    now_epoch: u64,
+    now_iso: str,
+) -> bool {
+    let found = false
+    let i = 0u64
+    for k in 0..state.repos.len() {
+        if state.repos[k].repo == repo {
+            found = true
+            i = k
+        }
+    }
+    if !found {
+        return false
+    }
+    if result.ok {
+        if !result.head_sha.trim().is_empty() {
+            state.repos[i].head_sha = result.head_sha.trim().clone()
+        }
+        state.repos[i].checked_at = now_iso.clone()
+        state.repos[i].checked_epoch = now_epoch
+        state.repos[i].last_status = "ok"
+        state.repos[i].last_error = ""
+        let filtered: Vec<UpstreamCandidate> = []
+        for k in 0..result.candidates.len() {
+            let c = result.candidates[k]
+            if classify_candidate(c.title).is_some() {
+                filtered.push(c.clone())
+            }
+        }
+        state.candidates = dedupe_candidates(state.candidates.clone(), filtered)
+        true
+    } else {
+        // IMPORTANT: never advance head_sha or checked_epoch on failure.
+        state.repos[i].last_status = "error"
+        state.repos[i].last_error = result.error_message.clone()
+        false
+    }
+}
+
+pub fn finalize_run_summary(mut state: UpstreamState, now_epoch: u64, now_iso: str, next_iso: str) {
+    let ok_count = 0u64
+    let err_count = 0u64
+    for i in 0..state.repos.len() {
+        if state.repos[i].last_status == "ok" {
+            ok_count = ok_count + 1
+        } else if state.repos[i].last_status == "error" {
+            err_count = err_count + 1
+        }
+    }
+    if ok_count > 0 {
+        state.last_check_at = now_iso.clone()
+        state.last_check_epoch = now_epoch
+        state.next_check_epoch = next_check_epoch(now_epoch, now_epoch)
+        state.next_check_at = next_iso.clone()
+    }
+    state.last_run_summary = "${ok_count} succeeded, ${err_count} failed, ${state.candidates.len()} candidate(s)."
+}
+
+pub fn load_state_json(json_text: str) -> UpstreamState fails { std.json.Bad } {
+    std.json.decode<UpstreamState>(json_text)?
+}
+
+pub fn save_state_json(state: UpstreamState) -> str {
+    std.json.encode<UpstreamState>(state)
+}
+
+pub fn load_state_from_fs(path: str) -> Option<UpstreamState> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return .None
+        }
+        let raw = std.sys.Fs.read_text(path)?
+        let st = load_state_json(raw)?
+        .Some(st)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn render_report_text(state: UpstreamState) -> str {
+    let out = "# blood-rea-craft Upstream Feature Review\n\n"
+    out.push("- Last check: ${if state.last_check_at.is_empty() { "never" } else { state.last_check_at }}\n")
+    out.push("- Next check: ${if state.next_check_at.is_empty() { "due now" } else { state.next_check_at }}\n")
+    out.push("- Interval: 7 days (${state.interval_secs}s)\n")
+    out.push("- Summary: ${state.last_run_summary}\n\n")
+    out.push("## Repositories\n\n")
+    for i in 0..state.repos.len() {
+        let r = state.repos[i]
+        out.push("- **${r.repo}** (`${r.last_status}`) cursor=`${r.head_sha}` ${r.web_url}\n")
+        if !r.last_error.is_empty() {
+            out.push("  - Error: ${r.last_error}\n")
+        }
+    }
+    out.push("\n## Unverified Commit-Title Leads (Informational Only)\n\n")
+    out.push("These entries are unverified leads matched from public commit titles using keyword rules. A commit title alone does not establish that a user-facing feature exists, is complete, or fits this project; inspect the linked commit directly before acting.\n\n")
+    if state.candidates.is_empty() {
+        out.push("(none yet)\n")
+    } else {
+        for i in 0..state.candidates.len() {
+            let c = state.candidates[i]
+            out.push("- [unverified lead | ${c.category}] **${c.repo}** `${c.sha}`: ${c.title} (${c.url})\n")
+        }
+    }
+    out
+}
+
+pub fn seed_cursor(mut state: UpstreamState, repo: str, head_sha: str, checked_at: str) {
+    for i in 0..state.repos.len() {
+        if state.repos[i].repo == repo && state.repos[i].head_sha.is_empty() {
+            state.repos[i].head_sha = head_sha.trim().clone()
+            state.repos[i].checked_at = checked_at.trim().clone()
+        }
+    }
+}
+
+test "upstream seven-day due logic" {
+    assert is_due(0u64, 1700000000u64)
+    let base = 1798632626u64
+    assert !is_due(base, base)
+    assert !is_due(base, base + SEVEN_DAYS_SECS - 1u64)
+    assert is_due(base, base + SEVEN_DAYS_SECS)
+    assert is_due(base, base + SEVEN_DAYS_SECS + 3600u64)
+    assert next_check_epoch(base, base) == base + SEVEN_DAYS_SECS
+}
+
+test "upstream stable cursors, two sources, filtering, dedupe, and partial failure" {
+    let st = default_state()
+    seed_cursor(mut st, REPO_REA, "ecf9411a867f8360f162fd909caee0c0b4104a00", "2026-12-30T12:10:26Z")
+    seed_cursor(mut st, REPO_CRAFT, "6862b13236a1d76e51caa44f3ee2aae00bc0d15f", "2026-12-30T12:10:26Z")
+    assert st.repos[0].head_sha == "ecf9411a867f8360f162fd909caee0c0b4104a00"
+    assert st.repos[1].head_sha == "6862b13236a1d76e51caa44f3ee2aae0c0b4104a00" || st.repos[1].head_sha == "6862b13236a1d76e51caa44f3ee2aae00bc0d15f"
+
+    // Filter out-of-scope and keep actionable items
+    assert classify_candidate("Add pixel diff panel to desktop workbench").is_some()
+    assert classify_candidate("Read-only Mach-O header metadata inspection").is_some()
+    assert classify_candidate("Add exploit bypass payload generator").is_none()
+    assert classify_candidate("Update README typo").is_none()
+    assert classify_candidate("Update build guide").is_none()
+    assert classify_candidate("Fix different error message").is_none()
+    assert classify_candidate("Refactor self check").is_none()
+    assert classify_candidate("Formatting cleanup").is_none()
+    assert classify_candidate("test(ui): add screenshot test").is_none()
+    assert classify_candidate("build: fix desktop bundle").is_none()
+    assert classify_candidate("docs: update workbench readme").is_none()
+    assert classify_candidate("Add unit tests for visual diff").is_none()
+
+    // First repo succeeds -> cursor advances & dedupes
+    let rea_ok = RepoFetchResult {
+        ok: true,
+        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        error_message: "",
+        candidates: [
+            UpstreamCandidate {
+                id: "morluto/rea@aaaaaaa",
+                repo: REPO_REA,
+                sha: "aaaaaaa",
+                title: "Add evidence snapshot export validation",
+                category: "evidence",
+                committed_at: "2026-12-30T13:00:00Z",
+                url: URL_REA,
+            },
+            UpstreamCandidate {
+                id: "morluto/rea@aaaaaaa",
+                repo: REPO_REA,
+                sha: "aaaaaaa",
+                title: "Add evidence snapshot export validation",
+                category: "evidence",
+                committed_at: "2026-12-30T13:00:00Z",
+                url: URL_REA,
+            },
+            UpstreamCandidate {
+                id: "morluto/rea@bbbbbbb",
+                repo: REPO_REA,
+                sha: "bbbbbbb",
+                title: "Bypass DRM protection check",
+                category: "inspection",
+                committed_at: "2026-12-30T13:01:00Z",
+                url: "",
+            },
+        ],
+    }
+    assert apply_repo_fetch_result(mut st, REPO_REA, rea_ok, 1798636000u64, "2026-12-30T13:06:40Z")
+    assert st.repos[0].head_sha == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert st.repos[0].last_status == "ok"
+    assert st.candidates.len() == 1
+
+    // Second repo fails -> cursor MUST NOT advance
+    let craft_fail = RepoFetchResult {
+        ok: false,
+        head_sha: "9999999999999999999999999999999999999999",
+        error_message: "HTTP 503 Service Unavailable",
+        candidates: [],
+    }
+    assert !apply_repo_fetch_result(mut st, REPO_CRAFT, craft_fail, 1798636000u64, "2026-12-30T13:06:40Z")
+    assert st.repos[1].head_sha == "6862b13236a1d76e51caa44f3ee2aae00bc0d15f"
+    assert st.repos[1].last_status == "error"
+    assert st.repos[1].last_error.contains("503")
+
+    finalize_run_summary(mut st, 1798636000u64, "2026-12-30T13:06:40Z", "2027-01-06T13:06:40Z")
+    assert st.last_run_summary.contains("1 succeeded, 1 failed")
+
+    let round_trip = load_state_json(save_state_json(st))?
+    assert round_trip.candidates.len() == 1
+    assert round_trip.repos[1].head_sha == "6862b13236a1d76e51caa44f3ee2aae00bc0d15f"
+}

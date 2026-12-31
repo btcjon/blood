@@ -1,0 +1,7 @@
+.blood/
+__pycache__/
+.DS_Store
+*.log
+/blood-codex
+*.o
+/engine/blood-engine

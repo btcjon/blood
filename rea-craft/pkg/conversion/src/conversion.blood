@@ -1,0 +1,465 @@
+namespace conversion
+
+// This is an explicitly scoped source inventory, not an automated semantic rewrite.
+// Each row preserves a source path and labels the suggested Blood destination as inferred.
+@derive(std.Json)
+pub struct DependencyRef {
+    specifier: str,
+    line: u64,
+    status: str,
+    resolved_path: str = "",
+}
+
+@derive(std.Json)
+pub struct SourceItem {
+    id: str,
+    source_path: str,
+    group_path: str,
+    read_status: str,
+    source_bytes: u64,
+    category: str,
+    evidence: str,
+    mapping_status: str,
+    suggested_blood_area: str,
+    implementation_status: str,
+    test_status: str,
+    priority: u64,
+    dependencies: Vec<DependencyRef>,
+    dependency_hints_truncated_or_redacted: bool,
+    acceptance: str,
+    scaffold_note: str,
+}
+
+@derive(std.Json)
+pub struct QueueItem {
+    source_id: str,
+    priority: u64,
+    status: str,
+    next_action: str,
+}
+
+@derive(std.Json)
+pub struct ConversionPacket {
+    schema_version: u64,
+    target: str,
+    source_revision: str,
+    source_root: str = "",
+    source_repository: str = "",
+    scope: str,
+    limitations: Vec<str>,
+    items: Vec<SourceItem>,
+    queue: Vec<QueueItem>,
+}
+
+@derive(std.Json)
+pub struct WorkBatch {
+    id: str,
+    priority: u64,
+    status: str,
+    source_path: str,
+    evidence_status: str,
+    evidence_refs: Vec<str>,
+    dependency_hints: Vec<DependencyRef>,
+    inferred_blood_area: str,
+    implementation_steps: Vec<str>,
+    test_steps: Vec<str>,
+    unknowns: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ConversionHandoff {
+    schema_version: u64,
+    target: str,
+    source_revision: str,
+    source_root: str = "",
+    source_repository: str = "",
+    limitations: Vec<str>,
+    batches: Vec<WorkBatch>,
+}
+
+@derive(std.Json)
+pub struct DiscoveredPath {
+    path: str,
+    group_path: str,
+    category: str,
+    observation: str,
+}
+
+@derive(std.Json)
+pub struct DiscoveryReport {
+    schema_version: u64,
+    root: str,
+    directories_scanned: u64,
+    truncated: bool,
+    limitations: Vec<str>,
+    warnings: Vec<str>,
+    entries: Vec<DiscoveredPath>,
+}
+
+priv struct PendingDir {
+    path: str,
+    depth: u64,
+}
+
+pub fn discoverable_name(name: str) -> bool {
+    let n = std.text.lower(name)
+    if n.starts_with(".") || n.contains("secret") || n.contains("credential") || n.contains("password") || n.contains("token") {
+        return false
+    }
+    n.ends_with(".ts") || n.ends_with(".tsx") || n.ends_with(".js") || n.ends_with(".jsx") || n.ends_with(".swift") || n.ends_with(".blood") || n.ends_with(".rs") || n.ends_with(".go") || n.ends_with(".md")
+}
+
+pub fn skip_directory(name: str) -> bool {
+    let n = std.text.lower(name)
+    n.starts_with(".") || n == "node_modules" || n == "vendor" || n == "dist" || n == "build" || n == "target" || n == "coverage" || n.contains("secret") || n.contains("credential")
+}
+
+// Discover names only. Never follow symlinks or read file contents in this pass.
+// Limits are deliberately fixed to keep a large project scan bounded.
+pub fn discover_source_paths(root: str) -> DiscoveryReport needs { std.sys.Fs } {
+    let pending: Vec<PendingDir> = []
+    let entries: Vec<DiscoveredPath> = []
+    let warnings: Vec<str> = []
+    let scanned = 0u64
+    let truncated = false
+    pending.push(PendingDir { path: root.clone(), depth: 0 })
+    while !pending.is_empty() && scanned < 250 && entries.len() < 1000 {
+        let dir = try { pending.pop()? } catch { std.NotFound { .. } => break }
+        let children = try { std.sys.Fs.list(dir.path.clone())? } catch {
+            std.sys.IoError { .. } => {
+                warnings.push("Could not list ${dir.path}; coverage is incomplete.")
+                truncated = true
+                continue
+            },
+        }
+        scanned = scanned + 1
+        for child in children {
+            if entries.len() >= 1000 { truncated = true; break }
+            let path = std.path.join(dir.path.clone(), child.name.clone())
+            if child.kind == std.sys.FileKind.Dir {
+                if !skip_directory(child.name) {
+                    if dir.depth < 4 {
+                        pending.push(PendingDir { path: path, depth: dir.depth + 1 })
+                    } else {
+                        truncated = true
+                    }
+                }
+            } else if child.kind == std.sys.FileKind.File && discoverable_name(child.name) {
+                entries.push(DiscoveredPath {
+                    path: path.clone(), group_path: dir.path.clone(),
+                    category: category_for_path(path),
+                    observation: "Path discovered only; content and behavior not analyzed.",
+                })
+            }
+        }
+    }
+    if !pending.is_empty() { truncated = true }
+    DiscoveryReport {
+        schema_version: 1, root: root.clone(), directories_scanned: scanned,
+        truncated: truncated,
+        limitations: ["Paths only; no file contents read and no semantic or parity claims.", "Maximum depth 4, 250 directories and 1000 files; ordering is filesystem-dependent.", "Hidden, generated, secret-like and unsupported files are excluded; child symlinks are skipped, while the explicitly supplied root may resolve through a symlink."],
+        warnings: warnings, entries: entries,
+    }
+}
+
+pub fn category_for_path(path: str) -> str {
+    let p = std.text.lower(path)
+    if p.contains("sidebar") || p.contains("navigation") { "navigation" }
+    else if p.contains("composer") || p.contains("chat") { "chat" }
+    else if p.contains("terminal") { "terminal" }
+    else if p.contains("provider") { "provider" }
+    else if p.contains("attachment") { "attachment" }
+    else if p.contains("server") || p.contains("transport") { "host" }
+    else if p.contains("contract") || p.contains("schema") { "contract" }
+    else { "unclassified" }
+}
+
+pub fn suggested_area(category: str) -> str {
+    if category == "navigation" || category == "chat" || category == "terminal" { "apps/desktop" }
+    else if category == "provider" || category == "attachment" { "packages/providers" }
+    else if category == "host" { "apps/server and packages/orchestrator" }
+    else if category == "contract" { "packages/contracts" }
+    else { "unmapped: review required" }
+}
+
+pub fn suggested_priority(category: str, status: str) -> u64 {
+    if status != "read" { 5 }
+    else if category == "contract" || category == "navigation" || category == "chat" { 1 }
+    else if category == "host" || category == "provider" || category == "attachment" { 2 }
+    else if category == "terminal" { 3 }
+    else { 4 }
+}
+
+// A deliberately narrow lexical hint: single-line JS/TS static imports only.
+// This is not a parser, does not resolve modules, and omits secret-like strings.
+pub fn lexical_imports(text: str) -> (Vec<DependencyRef>, bool) {
+    let refs: Vec<DependencyRef> = []
+    let number = 0u64
+    let incomplete = false
+    for raw in text.lines() {
+        number = number + 1
+        let line = raw.trim()
+        if !line.starts_with("import ") && !line.starts_with("export ") { continue }
+        let tail = if line.contains(" from ") {
+            try { std.text.split_once(line.clone(), " from ")?.after.trim() } catch { std.NotFound { .. } => "" }
+        } else if line.starts_with("import ") {
+            try { std.text.split_once(line.clone(), "import ")?.after.trim() } catch { std.NotFound { .. } => "" }
+        } else { "" }
+        let quote = if tail.starts_with("\"") { "\"" } else if tail.starts_with("'") { "'" } else { "" }
+        if quote.is_empty() { continue }
+        let rest = try { std.text.strip_prefix(tail, quote.clone())? } catch { std.NotFound { .. } => continue }
+        let spec = try { std.text.split_once(rest, quote)?.before } catch { std.NotFound { .. } => continue }
+        let lower = std.text.lower(spec.clone())
+        if spec.is_empty() || spec.len() > 200 || lower.contains("secret") || lower.contains("token") || lower.contains("password") || lower.contains("credential") || lower.contains("://") || spec.contains("?") || spec.contains("#") {
+            incomplete = true
+            continue
+        }
+        if refs.len() >= 50 { incomplete = true; break }
+        refs.push(DependencyRef { specifier: spec.clone(), line: number, status: "observed lexical import; unresolved", resolved_path: "" })
+    }
+    (refs, incomplete)
+}
+
+pub fn source_item(path: str, text: str, status: str, bytes: u64) -> SourceItem {
+    let category = category_for_path(path.clone())
+    let parent = try { std.path.parent(path.clone())? } catch { std.NotFound { .. } => "." }
+    let evidence = if status != "read" {
+        "Source was not analyzed; inspect the read status."
+    } else if text.contains("export ") || text.contains("pub fn ") {
+        "File was read; an export or public-function marker was observed."
+    } else {
+        "File was read; no export or public-function marker was detected."
+    }
+    let empty_dependencies: Vec<DependencyRef> = []
+    let (dependencies, capped_or_redacted) = if status == "read" { lexical_imports(text) } else { (empty_dependencies, false) }
+    SourceItem {
+        id: path.clone(), source_path: path.clone(), group_path: parent, read_status: status.clone(), source_bytes: bytes,
+        category: category.clone(), evidence: evidence,
+        mapping_status: "inferred: confirm against source and behavior",
+        suggested_blood_area: suggested_area(category),
+        implementation_status: "not assessed", test_status: "not assessed",
+        priority: suggested_priority(category.clone(), status), dependencies: dependencies,
+        dependency_hints_truncated_or_redacted: capped_or_redacted,
+        acceptance: "Review source behavior, implement the corresponding Blood interface, and verify a representative success and error case.",
+        scaffold_note: "Create a module only after confirming interface and dependency mappings; generated code is not yet provided.",
+    }
+}
+
+pub fn valid_repository_url(url: str) -> bool {
+    url.is_empty() || (url.len() > 8 && url.starts_with("https://") && !url.contains("@") && !url.contains("?") && !url.contains("#") && !url.contains(" ") && !url.contains("\n") && !url.contains("\r") && !url.contains("\t"))
+}
+
+pub fn packet(target: str, revision: str, root: str, repository: str, items: Vec<SourceItem>) -> ConversionPacket {
+    let queue: Vec<QueueItem> = []
+    for priority in 1u64..6u64 {
+        for item in items {
+            if item.priority == priority {
+                queue.push(QueueItem {
+                    source_id: item.id.clone(), priority: priority,
+                    status: "pending review", next_action: item.acceptance.clone(),
+                })
+            }
+        }
+    }
+    ConversionPacket {
+        schema_version: 1, target: target.clone(), source_revision: revision.clone(), source_root: root.clone(), source_repository: repository.clone(),
+        scope: "Explicitly supplied source files only; no directory traversal.",
+        limitations: [
+            "Path classification, suggested priority and Blood destinations are heuristics, not verified semantic equivalence.",
+            "Full source contents are not included; import specifiers and file paths may contain sensitive project information.",
+            "Coverage is limited to explicitly supplied files. Dependency hints cover only some single-line JS/TS imports; resolution is lexical and requires review."
+        ],
+        items: items.clone(), queue: queue,
+    }
+}
+
+pub fn within_root(root: str, path: str) -> bool {
+    if root == "/" { path.starts_with("/") }
+    else { path == root || path.starts_with("${root}/") }
+}
+
+// Resolve only relative import literals and only to existing files within the
+// caller's canonical source root. External packages and aliases remain unknown.
+pub fn resolve_relative_imports(item: SourceItem, root: str) -> SourceItem needs { std.sys.Fs } {
+    let result = item.clone()
+    if root.is_empty() || item.read_status != "read" { return result }
+    let source = try { std.sys.Fs.resolve(item.source_path.clone())? } catch {
+        std.sys.IoError { .. } => return result,
+    }
+    if !within_root(root.clone(), source.clone()) {
+        let outside: Vec<DependencyRef> = []
+        for dep in item.dependencies {
+            let next = dep.clone()
+            next.status = "source outside source root; unresolved"
+            outside.push(next)
+        }
+        result.dependencies = outside
+        return result
+    }
+    let parent = try { std.path.parent(source)? } catch { std.NotFound { .. } => return result }
+    let refs: Vec<DependencyRef> = []
+    for dep in item.dependencies {
+        let next = dep.clone()
+        if !dep.specifier.starts_with("./") && !dep.specifier.starts_with("../") {
+            next.status = "external or alias; unresolved"
+            refs.push(next)
+            continue
+        }
+        let stem = std.path.normalize(std.path.join(parent.clone(), dep.specifier.clone()))
+        if !within_root(root.clone(), stem.clone()) {
+            next.status = "relative import escapes source root; unresolved"
+            refs.push(next)
+            continue
+        }
+        let candidates: Vec<str> = [stem.clone(), "${stem}.ts", "${stem}.tsx", "${stem}.js", "${stem}.jsx", "${stem}/index.ts", "${stem}/index.tsx", "${stem}/index.js", "${stem}/index.jsx"]
+        for candidate in candidates {
+            let real = try { std.sys.Fs.resolve(candidate)? } catch { std.sys.IoError { .. } => continue }
+            if !within_root(root.clone(), real.clone()) { continue }
+            let meta = try { std.sys.Fs.stat(real.clone())? } catch { std.sys.IoError { .. } => continue }
+            if meta.kind == std.sys.FileKind.File {
+                next.status = "resolved relative file; behavior not verified"
+                next.resolved_path = real
+                break
+            }
+        }
+        if next.resolved_path.is_empty() { next.status = "relative import unresolved within source root" }
+        refs.push(next)
+    }
+    result.dependencies = refs
+    result
+}
+
+// Preserve untouched rows, replace explicitly refreshed rows, and avoid duplicate IDs.
+// Refreshed rows deliberately reset implementation/test status; a file read alone
+// cannot establish that a previous implementation remains valid.
+pub fn merge_items(existing: Vec<SourceItem>, incoming: Vec<SourceItem>) -> Vec<SourceItem> {
+    let out: Vec<SourceItem> = []
+    for old in existing {
+        let replaced = false
+        for new_item in incoming {
+            if old.id == new_item.id { replaced = true }
+        }
+        let duplicate = false
+        for saved in out {
+            if saved.id == old.id { duplicate = true }
+        }
+        if !replaced && !duplicate { out.push(old.clone()) }
+    }
+    for new_item in incoming {
+        let duplicate = false
+        for saved in out {
+            if saved.id == new_item.id { duplicate = true }
+        }
+        if !duplicate { out.push(new_item.clone()) }
+    }
+    out
+}
+
+// This is a deliberately incomplete, compilable starting point and test template.
+// It never embeds source contents, file paths, secrets, or inferred code behavior.
+pub fn scaffold_template(p: ConversionPacket) -> str {
+    let text = "namespace rewrite_scaffold\n\n// GENERATED STARTING POINT: behavior and dependencies are NOT implemented.\n// Review the conversion packet and replace the placeholder before shipping.\n"
+    for item in p.items {
+        let category = if item.category == "navigation" || item.category == "chat" || item.category == "terminal" || item.category == "provider" || item.category == "attachment" || item.category == "host" || item.category == "contract" { item.category.clone() } else { "unclassified" }
+        text = "${text}// TODO ${category}: map the source interface and add success/error parity tests.\n"
+    }
+    "${text}\npub fn implementation_pending() -> bool { true }\n\ntest \"scaffold is explicitly incomplete\" {\n    assert implementation_pending()\n}\n"
+}
+
+pub fn matches_query(item: SourceItem, query: str) -> bool {
+    let q = std.text.lower(query)
+    q.is_empty() || std.text.lower(item.source_path).contains(q.clone()) || item.category.contains(q)
+}
+
+// A bounded review batch per source row keeps the handoff small and incremental.
+// It describes next steps; it does not assert that a feature or implementation exists.
+pub fn handoff(p: ConversionPacket) -> ConversionHandoff {
+    let batches: Vec<WorkBatch> = []
+    for queue_item in p.queue {
+        for item in p.items {
+            if queue_item.source_id == item.id {
+                let refs: Vec<str> = []
+                refs.push(item.source_path.clone())
+                for dep in item.dependencies {
+                    refs.push("${item.source_path}:L${dep.line}")
+                    if !dep.resolved_path.is_empty() { refs.push(dep.resolved_path.clone()) }
+                }
+                let implementation_steps: Vec<str> = []
+                implementation_steps.push("Inspect the referenced source and confirm the user-facing behavior and interface.")
+                implementation_steps.push("Review the inferred Blood destination ${item.suggested_blood_area}; map verified inputs, outputs and dependencies before implementing.")
+                let test_steps: Vec<str> = []
+                test_steps.push("Create a representative success case and compare observable behavior with the source implementation.")
+                test_steps.push("Add a relevant error or boundary case; record actual execution evidence.")
+                let unknowns: Vec<str> = []
+                unknowns.push("The Blood destination and priority are inferred from the path, not verified mappings.")
+                unknowns.push("Import hints and any relative-file resolutions are lexical; the full dependency graph and behavior are unknown.")
+                batches.push(WorkBatch {
+                    id: "source:${item.id}", priority: item.priority, status: "pending review",
+                    source_path: item.source_path.clone(), evidence_status: item.read_status.clone(),
+                    evidence_refs: refs, dependency_hints: item.dependencies.clone(),
+                    inferred_blood_area: item.suggested_blood_area.clone(),
+                    implementation_steps: implementation_steps, test_steps: test_steps, unknowns: unknowns,
+                })
+                break
+            }
+        }
+    }
+    ConversionHandoff {
+        schema_version: 1, target: p.target.clone(), source_revision: p.source_revision.clone(), source_root: p.source_root.clone(), source_repository: p.source_repository.clone(),
+        limitations: ["One source file per batch; feature and screen coverage is not complete.", "No generated behavior is assumed correct; review every mapping and run actual tests.", "Source paths and import hints may contain sensitive project information."],
+        batches: batches,
+    }
+}
+
+test "conversion packet classifies selected paths without claiming behavior" {
+    let x = source_item("apps/web/Sidebar.tsx", "export function Sidebar() {}", "read", 28)
+    assert x.category == "navigation"
+    assert x.group_path == "apps/web"
+    assert x.mapping_status.contains("inferred")
+    assert x.implementation_status == "not assessed"
+    assert matches_query(x, "SIDEBAR")
+    let y = source_item("unknown.txt", "", "unreadable", 0)
+    assert y.category == "unclassified"
+    assert y.suggested_blood_area == "unmapped: review required"
+    let merged = merge_items([x.clone()], [y])
+    assert merged.len() == 2
+    let p = packet("T3", "v0.1.17", "", "https://github.com/pingdotgg/t3code", merged)
+    assert p.queue.len() == 2
+    assert p.queue[0].priority == 1
+    assert p.queue[1].priority == 5
+    let h = handoff(p.clone())
+    assert h.batches.len() == 2
+    assert h.batches[0].evidence_refs.len() >= 1
+    assert h.batches[0].status == "pending review"
+    assert scaffold_template(p).contains("explicitly incomplete")
+    let refreshed = source_item("apps/web/Sidebar.tsx", "new", "read", 3)
+    let deduped = merge_items([x], [refreshed.clone(), refreshed])
+    assert deduped.len() == 1
+    assert deduped[0].source_bytes == 3
+    assert discoverable_name("Sidebar.tsx")
+    assert !discoverable_name(".env")
+    assert !discoverable_name("api-secret.ts")
+    assert skip_directory("node_modules")
+    assert skip_directory(".git")
+    assert valid_repository_url("https://github.com/pingdotgg/t3code")
+    assert !valid_repository_url("https://user:secret@example.invalid/repo")
+    assert !valid_repository_url("https://example.invalid/repo?token=secret")
+    let (refs, incomplete) = lexical_imports("import { a } from './alpha'\nimport './secret-token'\nimport type { B } from \"./beta\"\n")
+    assert refs.len() == 2
+    assert refs[0].specifier == "./alpha"
+    assert refs[0].line == 1
+    assert refs[1].specifier == "./beta"
+    assert incomplete
+}
+
+@derive(std.Json)
+priv struct JsonDefaultProbe {
+    name: str,
+    extra: str = "",
+}
+
+test "older JSON can omit a defaulted field" {
+    let value = std.json.decode<JsonDefaultProbe>("{\"name\":\"old\"}")?
+    assert value.name == "old"
+    assert value.extra == ""
+}

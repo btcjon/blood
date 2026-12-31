@@ -1,0 +1,628 @@
+namespace blood_pi
+
+// Model facts: the catalog shipped with official pi, changed by models.json.
+// Everything here is pure so it also works on the stream worker.
+
+// Prices are micro-dollars per million tokens (= pico-dollars per token).
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub provider: str = "",
+    pub id: str = "",
+    pub api: str = "openai-completions",
+    pub base_url: str = "",
+    pub context_window: u64 = 128000,
+    pub max_tokens: u64 = 16384,
+    pub reasoning: bool = false,
+    pub image: bool = false,
+    pub cost_in: u64 = 0,
+    pub cost_out: u64 = 0,
+    pub cost_cache_read: u64 = 0,
+    pub cost_cache_write: u64 = 0,
+    pub thinking_map: str = "",
+    pub compat: str = "",
+    pub tiers: str = "",
+    // "Name\tvalue" with the value still unresolved (may be $VAR or !command).
+    pub headers: Vec<str> = [],
+    pub api_key_config: str = "",
+    pub auth_header: bool = false,
+    pub sampling: str = "",
+    pub sampling_by_level: str = "",
+    pub known: bool = false,
+}
+
+// ---- small JSON helpers ----
+
+pub fn json_member(raw: str, key: str) -> str {
+    if raw.is_empty() { return "" }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    let .Some(v) = doc.get_view(key) else { return "" }
+    std.json.encode<std.json.Value>(v.to_owned())
+}
+
+pub fn json_member_str(raw: str, key: str) -> str {
+    if raw.is_empty() { return "" }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    json_str_field(doc, key)
+}
+
+pub fn compat_bool(info: ModelInfo, key: str, fallback: bool) -> bool {
+    if info.compat.is_empty() { return fallback }
+    let doc = std.json.Value.parse(info.compat) catch { std.json.Bad { .. } => return fallback }
+    json_bool_field(doc, key) ?? fallback
+}
+
+pub fn compat_str(info: ModelInfo, key: str, fallback: str) -> str {
+    let v = json_member_str(info.compat, key)
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+// Object `a` with the members of object `b` added or replaced.
+pub fn merge_json_objects(a: str, b: str) -> str {
+    if b.is_empty() { return a.clone() }
+    if a.is_empty() { return b.clone() }
+    let da = std.json.Value.parse(a) catch { std.json.Bad { .. } => return b.clone() }
+    let db = std.json.Value.parse(b) catch { std.json.Bad { .. } => return a.clone() }
+    let out = "{"
+    let first = true
+    for name in object_keys(da.clone()) {
+        if db.get_view(name).is_some() { continue }
+        let .Some(v) = da.get_view(name) else { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("${json_string(name.clone())}:${std.json.encode<std.json.Value>(v.to_owned())}")
+    }
+    for name in object_keys(db.clone()) {
+        let .Some(v) = db.get_view(name) else { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("${json_string(name.clone())}:${std.json.encode<std.json.Value>(v.to_owned())}")
+    }
+    out.push("}")
+    out
+}
+
+// models.json may hold // and /* */ comments and trailing commas, as pi accepts.
+pub fn strip_json_comments(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    let n = raw.len()
+    let in_string = false
+    while i < n {
+        let c = raw.byte(i)
+        if in_string {
+            out.push_byte(c)
+            if c == 92 && i + 1 < n {
+                out.push_byte(raw.byte(i + 1))
+                i += 2
+                continue
+            }
+            if c == 34 { in_string = false }
+            i += 1
+            continue
+        }
+        if c == 34 {
+            in_string = true
+        } else if c == 47 && i + 1 < n && raw.byte(i + 1) == 47 {
+            while i < n && raw.byte(i) != 10 { i += 1 }
+            continue
+        } else if c == 47 && i + 1 < n && raw.byte(i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(raw.byte(i) == 42 && raw.byte(i + 1) == 47) { i += 1 }
+            i += 2
+            continue
+        } else if c == 44 {
+            let j = i + 1
+            while j < n && (raw.byte(j) == 32 || raw.byte(j) == 10 || raw.byte(j) == 13 || raw.byte(j) == 9) { j += 1 }
+            if j < n && (raw.byte(j) == 125 || raw.byte(j) == 93) {
+                i += 1
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+// The cleaned text of models.json, or "" when missing or not JSON.
+pub fn load_models_json(agent_dir: str) -> str needs { std.sys.Fs } {
+    if agent_dir.is_empty() { return "" }
+    let raw = std.sys.Fs.read_text(std.path.join(agent_dir, "models.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return ""
+    }
+    let clean = strip_json_comments(raw)
+    let _ = std.json.Value.parse(clean) catch { std.json.Bad { .. } => return "" }
+    clean
+}
+
+// ---- providers ----
+
+pub fn catalog_provider_name(provider: str) -> str {
+    if provider == "azure-openai-responses" { "azure" } else { provider.clone() }
+}
+
+pub fn is_catalog_provider(provider: str) -> bool {
+    !catalog_rows(catalog_provider_name(provider)).is_empty()
+}
+
+pub fn custom_provider_ids(models_json: str) -> Vec<str> {
+    let raw = json_member(models_json, "providers")
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return [] }
+    object_keys(doc.clone())
+}
+
+pub fn provider_config(models_json: str, provider: str) -> str {
+    let all = json_member(models_json, "providers")
+    let own = json_member(all, provider)
+    if own.is_empty() && provider == "azure-openai-responses" { return json_member(all, "azure") }
+    own
+}
+
+// pi's preferred model for each provider.
+pub fn provider_default_model(provider: str) -> str {
+    match provider {
+        "amazon-bedrock" => "us.anthropic.claude-opus-5-5",
+        "ant-ling" => "Ling-3.1-flash",
+        "anthropic" => "claude-opus-5-5",
+        "openai" | "azure" | "azure-openai-responses" => "gpt-6.2-sol",
+        "nvidia" => "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "deepseek" => "deepseek-v4-pro",
+        "google" | "google-vertex" => "gemini-4-argon",
+        "github-copilot" => "gpt-6.1-sol",
+        "openrouter" => "moonshotai/kimi-k2.7-code",
+        "vercel-ai-gateway" => "zai/glm-5.3",
+        "xai" => "grok-4.7",
+        "groq" => "openai/gpt-oss-120b",
+        "cerebras" => "gpt-oss-120b",
+        "zai" | "zai-coding-cn" => "glm-5.3",
+        "mistral" => "mistral-medium-latest",
+        "minimax" | "minimax-cn" => "MiniMax-M3",
+        "moonshotai" | "moonshotai-cn" => "kimi-k2.7-code",
+        "huggingface" => "moonshotai/Kimi-K2.7-Code",
+        "fireworks" => "accounts/fireworks/models/kimi-k3",
+        "together" => "moonshotai/Kimi-K3",
+        "baseten" => "zai-org/GLM-5.3",
+        "opencode" | "opencode-go" => "kimi-k3.1-pro",
+        "kimi-coding" => "kimi-for-coding",
+        "meta" => "muse-spark-1.3",
+        "cloudflare-workers-ai" => "@cf/zai-org/glm-5.3",
+        "cloudflare-ai-gateway" => "workers-ai/@cf/zai-org/glm-5.3",
+        "qwen-token-plan" | "qwen-token-plan-cn" | "qwen-token-plan-individual" | "qwen-token-plan-individual-cn" => "qwen3.8-max",
+        "xiaomi" | "xiaomi-token-plan-cn" | "xiaomi-token-plan-ams" | "xiaomi-token-plan-sgp" => "mimo-v2.6-pro",
+        "ollama" => "qwen2.5-coder",
+        _ => "",
+    }
+}
+
+// Environment variables that hold a provider's key, in pi's order.
+pub fn provider_env_names(provider: str) -> str {
+    match provider {
+        "anthropic" => "ANTHROPIC_AUTH_TOKEN,ANTHROPIC_OAUTH_TOKEN,ANTHROPIC_API_KEY",
+        "github-copilot" => "COPILOT_GITHUB_TOKEN",
+        "openai" => "OPENAI_API_KEY",
+        "azure" | "azure-openai-responses" => "AZURE_OPENAI_API_KEY",
+        "google" => "GEMINI_API_KEY",
+        "google-vertex" => "GOOGLE_CLOUD_API_KEY",
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => "CLOUDFLARE_API_KEY",
+        "amazon-bedrock" => "AWS_BEARER_TOKEN_BEDROCK",
+        "qwen-token-plan" => "QWEN_TOKEN_PLAN_TEAM_API_KEY,QWEN_TOKEN_PLAN_API_KEY",
+        "qwen-token-plan-cn" => "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY,QWEN_TOKEN_PLAN_CN_API_KEY",
+        "qwen-token-plan-individual" => "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY,QWEN_TOKEN_PLAN_API_KEY",
+        "qwen-token-plan-individual-cn" => "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY,QWEN_TOKEN_PLAN_CN_API_KEY",
+        "ant-ling" => "ANT_LING_API_KEY",
+        "nvidia" => "NVIDIA_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "cerebras" => "CEREBRAS_API_KEY",
+        "xai" => "XAI_API_KEY",
+        "typesafe" => "TYPESAFE_API_KEY",
+        "radius" => "RADIUS_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "vercel-ai-gateway" => "AI_GATEWAY_API_KEY",
+        "zai" => "ZAI_API_KEY",
+        "zai-coding-cn" => "ZAI_CODING_CN_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        "minimax" => "MINIMAX_API_KEY",
+        "minimax-cn" => "MINIMAX_CN_API_KEY",
+        "moonshotai" | "moonshotai-cn" => "MOONSHOT_API_KEY",
+        "huggingface" => "HF_TOKEN",
+        "fireworks" => "FIREWORKS_API_KEY",
+        "together" => "TOGETHER_API_KEY",
+        "baseten" => "BASETEN_API_KEY",
+        "opencode" | "opencode-go" => "OPENCODE_API_KEY",
+        "kimi-coding" => "KIMI_API_KEY",
+        "meta" => "META_API_KEY",
+        "xiaomi" => "XIAOMI_API_KEY",
+        "xiaomi-token-plan-cn" => "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+        "xiaomi-token-plan-ams" => "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+        "xiaomi-token-plan-sgp" => "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+        "llama.cpp" => "LLAMA_API_KEY",
+        _ => "",
+    }
+}
+
+// Order in which a bare invocation looks for a usable provider.
+pub fn provider_preference() -> [str; 40] {
+    [
+        "anthropic", "openai", "google", "xai", "openrouter", "deepseek", "groq", "mistral", "together", "fireworks",
+        "cerebras", "zai", "zai-coding-cn", "azure-openai-responses", "cloudflare-workers-ai", "amazon-bedrock",
+        "ant-ling", "nvidia", "google-vertex", "github-copilot", "vercel-ai-gateway", "minimax", "minimax-cn",
+        "moonshotai", "moonshotai-cn", "huggingface", "baseten", "opencode", "opencode-go", "kimi-coding", "meta",
+        "qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn",
+        "xiaomi", "xiaomi-token-plan-cn", "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp", "cloudflare-ai-gateway",
+    ]
+}
+
+// ---- lookup ----
+
+fn field_u64(s: str) -> u64 {
+    std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+fn row_info(provider: str, row: str) -> ModelInfo {
+    let f = row.split("\t")
+    if f.len() < 14 { return ModelInfo { provider: provider.clone() } }
+    let headers: Vec<str> = []
+    if !f[12].is_empty() {
+        let doc = std.json.Value.parse(f[12]) catch { std.json.Bad { .. } => std.json.Value.Null }
+        for name in object_keys(doc.clone()) { headers.push("$name\t${json_str_field(doc, name)}") }
+    }
+    ModelInfo {
+        provider: provider.clone(),
+        id: f[0].clone(),
+        api: f[1].clone(),
+        context_window: field_u64(f[2]),
+        max_tokens: field_u64(f[3]),
+        reasoning: f[4].contains("r"),
+        image: f[4].contains("i"),
+        cost_in: field_u64(f[5]),
+        cost_out: field_u64(f[6]),
+        cost_cache_read: field_u64(f[7]),
+        cost_cache_write: field_u64(f[8]),
+        thinking_map: f[9].clone(),
+        compat: f[10].clone(),
+        base_url: f[11].clone(),
+        headers: headers,
+        tiers: f[13].clone(),
+        known: true,
+    }
+}
+
+fn catalog_lookup(provider: str, id: str) -> Option<ModelInfo> {
+    let rows = catalog_rows(catalog_provider_name(provider))
+    if rows.is_empty() || id.is_empty() { return .None }
+    let needle = "\n$id\t"
+    let all = "\n$rows"
+    let at = all.find(needle) catch { NotFound { .. } => return .None }
+    let rest = all[(at + 1)..all.len()].clone()
+    let end = rest.find("\n") catch { NotFound { .. } => rest.len() }
+    .Some(row_info(provider, rest[0..end].clone()))
+}
+
+fn usd_rate(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let text = std.json.encode<std.json.Value>(v.to_owned())
+    let dollars = std.num.parse_f64(text) catch { std.Malformed { .. } => return fallback }
+    if dollars < 0.0 { return fallback }
+    (dollars * 1000000.0 + 0.5).to_u64()
+}
+
+fn header_list(obj: std.json.Value, base: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let added: Vec<str> = []
+    let names: Vec<str> = []
+    if obj.get_view("headers") is .Some(h) {
+        let owned = h.to_owned()
+        for name in object_keys(owned.clone()) {
+            added.push("$name\t${json_str_field(owned, name)}")
+            names.push("$name\t")
+        }
+    }
+    for line in base {
+        let replaced = false
+        for n in names {
+            if ascii_lower(line).starts_with(ascii_lower(n)) { replaced = true }
+        }
+        if !replaced { out.push(line.clone()) }
+    }
+    for line in added { out.push(line.clone()) }
+    out
+}
+
+fn member_text(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    std.json.encode<std.json.Value>(v.to_owned())
+}
+
+// Fields a model entry or override may set. `compat` and maps merge per key.
+fn apply_model_fields(mut m: ModelInfo, o: std.json.Value) {
+    let api = json_str_field(o, "api")
+    if !api.is_empty() { m.api = api }
+    let base = json_str_field(o, "baseUrl")
+    if !base.is_empty() { m.base_url = base }
+    if json_bool_field(o, "reasoning") is .Some(r) { m.reasoning = r }
+    if o.get_view("input") is .Some(input) {
+        m.image = std.json.encode<std.json.Value>(input.to_owned()).contains("\"image\"")
+    }
+    let ctx = json_u64_field(o, "contextWindow")
+    if ctx > 0 { m.context_window = ctx }
+    let max = json_u64_field(o, "maxTokens")
+    if max > 0 { m.max_tokens = max }
+    if o.get_view("cost") is .Some(c) {
+        let owned = c.to_owned()
+        m.cost_in = usd_rate(owned, "input", m.cost_in)
+        m.cost_out = usd_rate(owned, "output", m.cost_out)
+        m.cost_cache_read = usd_rate(owned, "cacheRead", m.cost_cache_read)
+        m.cost_cache_write = usd_rate(owned, "cacheWrite", m.cost_cache_write)
+        m.tiers = ""
+    }
+    m.thinking_map = merge_json_objects(m.thinking_map, member_text(o, "thinkingLevelMap"))
+    m.compat = merge_json_objects(m.compat, member_text(o, "compat"))
+    m.sampling = merge_json_objects(m.sampling, member_text(o, "samplingParams"))
+    m.sampling_by_level = merge_json_objects(m.sampling_by_level, member_text(o, "samplingParamsByThinkingLevel"))
+    m.headers = header_list(o, m.headers.view_of())
+}
+
+fn custom_entry(config: str, id: str) -> str {
+    let models = json_member(config, "models")
+    let doc = std.json.Value.parse(models) catch { std.json.Bad { .. } => return "" }
+    let found = ""
+    for i in 0..doc.len() {
+        let .Some(e) = doc.at_view(i) else { continue }
+        let owned = e.to_owned()
+        let kind = json_str_field(owned, "type")
+        if json_str_field(owned, "id") == id && (kind.is_empty() || kind == "chat") {
+            found = std.json.encode<std.json.Value>(owned.clone())
+        }
+    }
+    found
+}
+
+fn custom_ids(config: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let models = json_member(config, "models")
+    let doc = std.json.Value.parse(models) catch { std.json.Bad { .. } => return out }
+    for i in 0..doc.len() {
+        let .Some(e) = doc.at_view(i) else { continue }
+        let owned = e.to_owned()
+        let kind = json_str_field(owned, "type")
+        let id = json_str_field(owned, "id")
+        if !id.is_empty() && (kind.is_empty() || kind == "chat") { out.push(id) }
+    }
+    out
+}
+
+pub fn provider_model_ids(models_json: str, provider: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = catalog_rows(catalog_provider_name(provider))
+    if !rows.is_empty() {
+        for row in rows.split("\n") {
+            let tab = row.find("\t") catch { NotFound { .. } => continue }
+            out.push(row[0..tab].clone())
+        }
+    }
+    for id in custom_ids(provider_config(models_json, provider)) {
+        if !out.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+// Provider-wide settings from models.json.
+fn apply_provider(mut m: ModelInfo, config: str) {
+    if config.is_empty() { return }
+    let doc = std.json.Value.parse(config) catch { std.json.Bad { .. } => return }
+    let base = json_str_field(doc, "baseUrl")
+    if !base.is_empty() { m.base_url = base }
+    let api = json_str_field(doc, "api")
+    if !api.is_empty() { m.api = api }
+    m.api_key_config = json_str_field(doc, "apiKey")
+    m.auth_header = json_bool_field(doc, "authHeader") ?? false
+    m.compat = merge_json_objects(m.compat, member_text(doc, "compat"))
+    m.headers = header_list(doc, m.headers.view_of())
+}
+
+// The facts for one model. Unknown ids of a known provider copy its default
+// model, as pi does for a custom model id.
+pub fn model_info(models_json: str, provider: str, id: str) -> ModelInfo {
+    let config = provider_config(models_json, provider)
+    let entry = custom_entry(config, id)
+    let found = catalog_lookup(provider, id)
+    let m = ModelInfo { provider: provider.clone(), id: id.clone() }
+    if found is .Some(row) {
+        m = row.clone()
+    } else if entry.is_empty() && is_catalog_provider(provider) {
+        if catalog_lookup(provider, provider_default_model(provider)) is .Some(row) {
+            m = row.clone()
+            m.id = id.clone()
+            m.known = false
+        }
+    } else if is_catalog_provider(provider) {
+        // A model added to a built-in provider inherits its endpoint.
+        if catalog_lookup(provider, provider_default_model(provider)) is .Some(row) {
+            m.api = row.api.clone()
+            m.base_url = row.base_url.clone()
+            m.headers = row.headers.clone()
+        }
+    }
+    apply_provider(mut m, config)
+    if !entry.is_empty() {
+        let doc = std.json.Value.parse(entry) catch { std.json.Bad { .. } => return m }
+        apply_model_fields(mut m, doc)
+        m.known = true
+    }
+    let overrides = json_member(json_member(config, "modelOverrides"), id)
+    if !overrides.is_empty() {
+        let doc = std.json.Value.parse(overrides) catch { std.json.Bad { .. } => return m }
+        apply_model_fields(mut m, doc)
+    }
+    if provider == "ollama" && m.base_url.is_empty() { m.base_url = "http://localhost:11434/v1" }
+    if provider == "llama.cpp" { m.api = "openai-completions" }
+    m
+}
+
+// ---- choosing a model by name ----
+
+fn is_alias_id(id: str) -> bool {
+    if id.ends_with("-latest") { return true }
+    if id.len() < 9 || id.byte(id.len() - 9) != 45 { return true }
+    for i in (id.len() - 8)..id.len() {
+        let c = id.byte(i)
+        if c < 48 || c > 57 { return true }
+    }
+    false
+}
+
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+// pi's partial match: ids containing the text, aliases first, highest id wins.
+pub fn best_model_match(ids: [str], text: str) -> str {
+    let want = ascii_lower(text)
+    let best = ""
+    let best_alias = false
+    for id in ids {
+        let low = ascii_lower(id)
+        if low == want { return id.clone() }
+        if !low.contains(want) { continue }
+        let alias = is_alias_id(id)
+        if best.is_empty() || (alias && !best_alias) || (alias == best_alias && str_less(best, id)) {
+            best = id.clone()
+            best_alias = alias
+        }
+    }
+    best
+}
+
+// Resolve `id` within a provider: exact, else partial, else the text itself.
+pub fn resolve_model_id(models_json: str, provider: str, text: str) -> str {
+    if text.is_empty() || provider == "codex" || provider == "ollama" || provider == "local" || provider == "llama.cpp" { return text.clone() }
+    let ids = provider_model_ids(models_json, provider)
+    let best = best_model_match(ids.view_of(), text)
+    if best.is_empty() { text.clone() } else { best }
+}
+
+// ---- thinking levels ----
+
+pub fn thinking_level_names() -> [str; 7] {
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+}
+
+// The value a level maps to: .None hides the level, "" keeps pi's default.
+pub fn thinking_map_value(info: ModelInfo, level: str) -> Option<str> {
+    if info.thinking_map.is_empty() { return .Some("") }
+    let doc = std.json.Value.parse(info.thinking_map) catch { std.json.Bad { .. } => return .Some("") }
+    let .Some(v) = doc.get_view(level) else { return .Some("") }
+    if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    .None
+}
+
+pub fn supported_thinking_levels(info: ModelInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    if !info.reasoning {
+        out.push("off")
+        return out
+    }
+    for level in thinking_level_names() {
+        let mapped = thinking_map_value(info, level)
+        if mapped.is_none() { continue }
+        if (level == "xhigh" || level == "max") && (mapped ?? "").is_empty() { continue }
+        out.push(level.clone())
+    }
+    out
+}
+
+// The nearest level this model has, looking upwards first.
+pub fn clamp_thinking_level(info: ModelInfo, level: str) -> str {
+    let levels = supported_thinking_levels(info)
+    if levels.contains(level.clone()) { return level.clone() }
+    let names = thinking_level_names()
+    let at: u64 = names.len()
+    for i in 0..names.len() {
+        if names[i] == level { at = i }
+    }
+    if at < names.len() {
+        for i in at..names.len() {
+            if levels.contains(names[i].clone()) { return names[i].clone() }
+        }
+        let i = at
+        while i > 0 {
+            i -= 1
+            if levels.contains(names[i].clone()) { return names[i].clone() }
+        }
+    }
+    if levels.is_empty() { "off" } else { levels[0].clone() }
+}
+
+// What the provider receives for a (clamped) level.
+pub fn thinking_effort_value(info: ModelInfo, level: str) -> str {
+    let mapped = thinking_map_value(info, level) ?? ""
+    if mapped.is_empty() { level.clone() } else { mapped }
+}
+
+// ---- cost ----
+
+// Pico-dollars for one reply. Request-wide tiers apply to all input.
+pub fn usage_cost(info: ModelInfo, input: u64, output: u64, cache_read: u64, cache_write: u64) -> u64 {
+    let rin = info.cost_in
+    let rout = info.cost_out
+    let rcr = info.cost_cache_read
+    let rcw = info.cost_cache_write
+    if !info.tiers.is_empty() {
+        let doc = std.json.Value.parse(info.tiers) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let matched: u64 = 0
+        for i in 0..doc.len() {
+            let .Some(t) = doc.at_view(i) else { continue }
+            let above = if t.at_view(0) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+            if input + cache_read + cache_write > above && above >= matched {
+                matched = above
+                rin = if t.at_view(1) is .Some(v) { v.as_u64() ?? rin } else { rin }
+                rout = if t.at_view(2) is .Some(v) { v.as_u64() ?? rout } else { rout }
+                rcr = if t.at_view(3) is .Some(v) { v.as_u64() ?? rcr } else { rcr }
+                rcw = if t.at_view(4) is .Some(v) { v.as_u64() ?? rcw } else { rcw }
+            }
+        }
+    }
+    input * rin + output * rout + cache_read * rcr + cache_write * rcw
+}
+
+// Pico-dollars as a JSON number of dollars.
+pub fn dollars_text(pico: u64) -> str {
+    let whole = pico / 1_000_000_000_000
+    let frac = pico % 1_000_000_000_000
+    if frac == 0 { return "$whole" }
+    let digits = "$frac"
+    while digits.len() < 12 {
+        let padded = "0"
+        padded.push(digits)
+        digits = padded
+    }
+    while digits.ends_with("0") { digits = digits[0..(digits.len() - 1)].clone() }
+    "$whole.$digits"
+}
+
+pub fn dollars_to_pico(text: str) -> u64 {
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => return 0 }
+    if value <= 0.0 { return 0 }
+    (value * 1000000000000.0 + 0.5).to_u64()
+}
+
+// pi's footer form: 950, 9.5k, 12k, 1.2M.
+pub fn short_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 10000 { return "${n / 1000}.${(n % 1000) / 100}k" }
+    if n < 1000000 { return "${(n + 500) / 1000}k" }
+    if n < 10000000 { return "${n / 1000000}.${(n % 1000000) / 100000}M" }
+    "${(n + 500000) / 1000000}M"
+}
+
+pub fn cost_label(pico: u64) -> str {
+    let mills = (pico + 500_000_000) / 1_000_000_000
+    let frac = mills % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "$$${mills / 1000}.$pad$frac"
+}

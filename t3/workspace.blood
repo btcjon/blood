@@ -1,0 +1,20 @@
+Workspace {
+    members: [
+        "packages/contracts",
+        "packages/auth",
+        "packages/providers",
+        "packages/git_ops",
+        "packages/orchestrator",
+        "packages/client_runtime",
+        "apps/server",
+        "apps/tui",
+        "apps/http_server",
+        "apps/desktop",
+    ]
+    toolchain: "0.0.26"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

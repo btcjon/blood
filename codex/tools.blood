@@ -1,0 +1,327 @@
+// Shared workspace & sandbox mode helpers for blood-codex.
+// Tool execution, sandboxing enforcement, and approval policy enforcement are owned
+// by the official Codex process (`codex app-server` / `codex exec`).
+
+pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16000u64
+
+pub enum SandboxMode {
+    ReadOnly
+    WorkspaceWrite
+    DangerFullAccess
+}
+
+pub fn sandbox_label(mode: SandboxMode) -> str {
+    match mode {
+        SandboxMode.ReadOnly => "read-only"
+        SandboxMode.WorkspaceWrite => "workspace-write"
+        SandboxMode.DangerFullAccess => "danger-full-access"
+    }
+}
+
+pub fn parse_sandbox_mode(raw: str) -> SandboxMode {
+    let s = std.text.trim(raw)
+    if s == "read-only" {
+        return SandboxMode.ReadOnly
+    }
+    if s == "danger-full-access" {
+        return SandboxMode.DangerFullAccess
+    }
+    SandboxMode.WorkspaceWrite
+}
+
+pub fn normalize_path(path: str) -> str {
+    let is_abs = std.text.starts_with(path, "/")
+    let n = std.text.len(path)
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && std.text.byte(path, i) == 47u8 {
+            i += 1u64
+        }
+        let start = i
+        while i < n && std.text.byte(path, i) != 47u8 {
+            i += 1u64
+        }
+        if i > start {
+            let b = std.text.Builder.new()
+            b.push_str_range(path, start, i - start)
+            let seg = b.finish()
+            if seg == "." {
+                continue
+            }
+            if seg == ".." {
+                if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                    let _ = parts.pop() ?? ""
+                } else if !is_abs {
+                    parts.push("..")
+                }
+            } else {
+                parts.push(seg)
+            }
+        }
+    }
+    if is_abs {
+        if parts.len() == 0u64 {
+            return "/"
+        }
+        let out = std.text.Builder.new()
+        let j: u64 = 0u64
+        while j < parts.len() {
+            out.push_str("/")
+            out.push_str(parts[j])
+            j += 1u64
+        }
+        return out.finish()
+    }
+    if parts.len() == 0u64 {
+        return "."
+    }
+    let out = std.text.Builder.new()
+    let j: u64 = 0u64
+    while j < parts.len() {
+        if j > 0u64 {
+            out.push_str("/")
+        }
+        out.push_str(parts[j])
+        j += 1u64
+    }
+    out.finish()
+}
+
+pub fn resolve_path(cwd: str, path: str) -> str {
+    if std.text.len(path) == 0u64 {
+        return normalize_path(cwd)
+    }
+    if std.text.starts_with(path, "/") {
+        return normalize_path(path)
+    }
+    if std.text.len(cwd) == 0u64 || cwd == "." {
+        return normalize_path(path)
+    }
+    if std.text.ends_with(cwd, "/") {
+        return normalize_path("$cwd$path")
+    }
+    normalize_path("$cwd/$path")
+}
+
+pub fn truncate_output(s: str, max_bytes: u64) -> str {
+    let n = std.text.len(s)
+    if n <= max_bytes {
+        return s.clone()
+    }
+    let b = std.text.Builder.from_str(s)
+    let cut = b.floor_char_boundary(max_bytes)
+    b.truncate(cut)
+    b.push_str("\n... [truncated]")
+    b.finish()
+}
+
+pub fn git_diff_summary(cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { printf 'Not a git repository.\\n'; exit 1; }; git diff --cached --no-ext-diff --no-color --; git diff --no-ext-diff --no-color --; git ls-files --others --exclude-standard -z | while IFS= read -r -d '' file; do git diff --no-index --no-ext-diff --no-color -- /dev/null \"$$file\" || :; done")
+    if std.text.len(cwd) > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return "Unable to run git diff in `$cwd`."
+    }
+    let combined = std.text.Builder.new()
+    if std.text.len(out.stdout) > 0u64 {
+        combined.push_str(out.stdout)
+    }
+    if std.text.len(out.stderr) > 0u64 {
+        combined.push_str(out.stderr)
+    }
+    let res = std.text.trim(combined.finish())
+    if std.text.len(res) == 0u64 {
+        return "Working tree clean."
+    }
+    truncate_output(res, MAX_TOOL_OUTPUT_BYTES)
+}
+
+pub fn git_worktree_list(cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "worktree")
+    std.sys.arg(mut cmd, "list")
+    if std.text.len(cwd) > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return "Unable to run `git worktree list` in `$cwd`."
+    }
+    let combined = std.text.Builder.new()
+    if std.text.len(out.stdout) > 0u64 {
+        combined.push_str(out.stdout)
+    }
+    if std.text.len(out.stderr) > 0u64 {
+        combined.push_str(out.stderr)
+    }
+    let res = std.text.trim(combined.finish())
+    if std.text.len(res) == 0u64 {
+        return "No worktrees reported."
+    }
+    truncate_output(res, MAX_TOOL_OUTPUT_BYTES)
+}
+
+pub fn git_worktree_add(cwd: str, path: str, branch: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "worktree")
+    std.sys.arg(mut cmd, "add")
+    if std.text.len(branch) > 0u64 {
+        std.sys.arg(mut cmd, "-b")
+        std.sys.arg(mut cmd, branch)
+    }
+    std.sys.arg(mut cmd, path)
+    if std.text.len(cwd) > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return "error: Unable to execute `git worktree add`."
+    }
+    let combined = std.text.Builder.new()
+    if std.text.len(out.stdout) > 0u64 {
+        combined.push_str(out.stdout)
+    }
+    if std.text.len(out.stderr) > 0u64 {
+        if std.text.len(out.stdout) > 0u64 {
+            combined.push_str("\n")
+        }
+        combined.push_str(out.stderr)
+    }
+    let detail = std.text.trim(combined.finish())
+    let ok_exit = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+    if ok_exit {
+        return if std.text.len(detail) > 0u64 { "ok: $detail" } else { "ok: created worktree $path" }
+    }
+    if std.text.len(detail) > 0u64 {
+        return "error: $detail"
+    }
+    "error: git worktree add failed"
+}
+
+pub fn git_worktree_remove(cwd: str, path: str, force: bool) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "worktree")
+    std.sys.arg(mut cmd, "remove")
+    if force {
+        std.sys.arg(mut cmd, "--force")
+    }
+    std.sys.arg(mut cmd, path)
+    if std.text.len(cwd) > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return "error: Unable to execute `git worktree remove`."
+    }
+    let combined = std.text.Builder.new()
+    if std.text.len(out.stdout) > 0u64 {
+        combined.push_str(out.stdout)
+    }
+    if std.text.len(out.stderr) > 0u64 {
+        if std.text.len(out.stdout) > 0u64 {
+            combined.push_str("\n")
+        }
+        combined.push_str(out.stderr)
+    }
+    let detail = std.text.trim(combined.finish())
+    let ok_exit = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+    if ok_exit {
+        return if std.text.len(detail) > 0u64 { "ok: $detail" } else { "ok: removed worktree $path" }
+    }
+    if std.text.len(detail) > 0u64 {
+        return "error: $detail"
+    }
+    "error: git worktree remove failed"
+}
+
+pub fn detect_project_docs(cwd: str) -> bool needs { std.sys.Fs } {
+    if std.text.len(cwd) == 0u64 {
+        return false
+    }
+    let a = resolve_path(cwd, "AGENTS.md")
+    let c = resolve_path(cwd, "CODEX.md")
+    let ao = resolve_path(cwd, "AGENTS.override.md")
+    let ha = std.sys.Fs.exists(a) catch { _ => false }
+    let hc = std.sys.Fs.exists(c) catch { _ => false }
+    let hao = std.sys.Fs.exists(ao) catch { _ => false }
+    ha || hc || hao
+}
+
+pub fn format_transcript_markdown(
+    model: str,
+    thread_id: str,
+    titles: Vec<str>,
+    bodies: Vec<str>
+) -> str {
+    let b = std.text.Builder.new()
+    b.push_line("# blood-codex transcript")
+    b.push_line("")
+    b.push_line("- model: $model")
+    if std.text.len(thread_id) > 0u64 {
+        b.push_line("- thread: $thread_id")
+    }
+    b.push_line("")
+    let i: u64 = 0u64
+    while i < titles.len() && i < bodies.len() {
+        b.push_line("## ${titles[i]}")
+        b.push_line("")
+        b.push_line(bodies[i])
+        b.push_line("")
+        i += 1u64
+    }
+    b.finish()
+}
+
+pub fn run_codex_handoff(codex_bin: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } {
+    let bin = if std.text.len(codex_bin) > 0u64 { codex_bin.clone() } else { "codex" }
+    let cmd = std.sys.command(bin)
+    let i: u64 = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1u64
+    }
+    if std.text.len(cwd) > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return "error: Unable to execute `$bin`."
+    }
+    let combined = std.text.Builder.new()
+    if std.text.len(out.stdout) > 0u64 {
+        combined.push_str(out.stdout)
+    }
+    if std.text.len(out.stderr) > 0u64 {
+        if std.text.len(out.stdout) > 0u64 {
+            combined.push_str("\n")
+        }
+        combined.push_str(out.stderr)
+    }
+    let detail = std.text.trim(combined.finish())
+    let ok_exit = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+    if ok_exit {
+        return if std.text.len(detail) > 0u64 {
+            "ok: ${truncate_output(detail, MAX_TOOL_OUTPUT_BYTES)}"
+        } else {
+            "ok: completed"
+        }
+    }
+    if std.text.len(detail) > 0u64 {
+        return "error: ${truncate_output(detail, MAX_TOOL_OUTPUT_BYTES)}"
+    }
+    "error: command exited non-zero"
+}

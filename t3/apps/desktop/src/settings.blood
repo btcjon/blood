@@ -1,0 +1,543 @@
+namespace t3_desktop
+
+// The settings screen, laid out like T3 Code's: a side list of pages and a column of cards.
+
+/// What this Mac says about one installed provider.
+@derive(Eq)
+pub struct ProviderInfo {
+    pub id: str
+    pub version: str = ""
+    pub account: str = ""
+    pub signed_in: bool = false
+    pub models: Vec<str>
+}
+
+/// The three providers this app talks to natively, in the order they are listed.
+pub fn main_providers() -> Vec<str> {
+    ["inst-claude-default", "inst-codex-default", "inst-grok-default"]
+}
+
+pub fn provider_vendor(id: str) -> str {
+    if id.contains("claude") { "Anthropic" }
+    else if id.contains("codex") { "OpenAI" }
+    else if id.contains("grok") { "xAI" }
+    else { "" }
+}
+
+fn sign_in_command(id: str) -> str {
+    if id.contains("claude") { "claude auth login" }
+    else if id.contains("codex") { "codex login" }
+    else if id.contains("grok") { "grok login" }
+    else { "" }
+}
+
+/// Runs a provider CLI and returns what it printed; "" when it cannot be run.
+fn cli_output(exe: str, args: str) -> str needs { std.sys.Process } {
+    if exe.len() == 0 || exe.contains("'") { return "" }
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push("PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$PATH\" '$exe' $args 2>&1 </dev/null; true")
+    try {
+        std.sys.Process.run(cmd)?.stdout.clone()
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => ""
+    }
+}
+
+fn first_line(text: str) -> str {
+    for line in text.lines() {
+        if line.trim().len() > 0 { return line.trim().clone() }
+    }
+    ""
+}
+
+/// The first word that starts with a digit, e.g. "2.1.0" in "codex-cli 2.1.0".
+pub fn version_of(text: str) -> str {
+    for word in first_line(text).split(" ") {
+        if word.len() > 0 && word.byte(0) >= 48u8 && word.byte(0) <= 57u8 { return "v${word}" }
+    }
+    ""
+}
+
+fn claude_models() -> Vec<str> {
+    ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]
+}
+
+/// Asks each installed CLI for its version, sign-in state and models.
+pub fn probe_provider(id: str, exe: str) -> ProviderInfo needs { std.sys.Process } {
+    let info = ProviderInfo { id: id.clone(), models: Vec.new() }
+    info.version = version_of(cli_output(exe.clone(), "--version"))
+    if id.contains("claude") {
+        let out = cli_output(exe, "auth status")
+        info.signed_in = out.contains("\"loggedIn\": true") || out.contains("\"loggedIn\":true")
+        info.account = if info.signed_in { "Signed in" } else { "Not signed in" }
+        info.models = claude_models()
+    } else if id.contains("codex") {
+        let out = cli_output(exe.clone(), "login status")
+        info.signed_in = out.contains("Logged in")
+        info.account = if out.contains("ChatGPT") { "Signed in with ChatGPT" } else if info.signed_in { "Signed in" } else { "Not signed in" }
+        info.models = providers.parse_codex_models(cli_output(exe, "debug models 2>/dev/null"))
+    } else if id.contains("grok") {
+        let out = cli_output(exe, "models")
+        info.signed_in = out.len() > 0 && !out.contains("not authenticated")
+        info.account = if info.signed_in { "Signed in" } else { "Sign-in not confirmed" }
+        info.models = providers.parse_grok_models(out)
+    }
+    info
+}
+
+pub fn info_for(infos: Vec<ProviderInfo>, id: str) -> ProviderInfo {
+    for i in infos {
+        if i.id == id { return i.clone() }
+    }
+    ProviderInfo { id: id.clone(), models: Vec.new() }
+}
+
+fn settings_nav(key: str, symbol: str, page: str, current: str, mut v: ui.View<Msg>) {
+    let c_side = ui.Color.from_rgb(0x111111, 1.0)
+    let c_sel = ui.Color.from_rgb(0x1C1C1C, 1.0)
+    let on = page == current
+    let st_box = v.style(ui.Style { bg: .Some(if on { c_sel } else { c_side }), hover_bg: .Some(c_sel), radius: 8.0 })
+    let st_text = v.style(ui.Style { color: .Some(ui.Color.from_rgb(if on { 0xF5F5F5u32 } else { 0x9A9A9Au32 }, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(31.0), pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 }, gap: 9.0, align: .Center, style: st_box }) { mut v =>
+        glyph("ic", symbol, 14.0, if on { 0xF5F5F5u32 } else { 0x9A9A9Au32 }, mut v)
+        v.text("label", page.clone(), st_text)
+        v.on_click(Msg.SettingsPage(page.clone()))
+    }
+}
+
+fn nav_group(key: str, label: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x6E6E6E, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(30.0), pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 4.0 }, align: .End }) { mut v =>
+        v.text("label", label, st)
+    }
+}
+
+fn section_title(key: str, label: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(30.0), pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
+        v.text("label", label, st)
+    }
+}
+
+fn rule(key: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161616, 1.0)) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: st }) { mut v => v.spacer("fill", .Fill, .Hug) }
+}
+
+/// A rounded group of rows.
+fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090909, 1.0)), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x1A1A1A, 1.0)) })
+}
+
+/// Title and explanation on the left of a settings row.
+fn row_text(title: str, detail: str, mut v: ui.View<Msg>) {
+    let st_title = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let st_detail = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8A8A8A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.col("words", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+        v.text("title", title, st_title)
+        let lines = wrap_line(detail, 72u64)
+        for i in 0..lines.len() {
+            if lines[i].len() > 0 { v.text("d_$i", lines[i].clone(), st_detail) }
+        }
+    }
+    v.spacer("row_gap", .Fill, .Hug)
+}
+
+fn row_box() -> ui.Box {
+    ui.Box { w: .Fill, pad: ui.Insets { left: 16.0, top: 13.0, right: 16.0, bottom: 13.0 }, gap: 12.0, align: .Center }
+}
+
+fn toggle(key: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if on { 0x3D63D9u32 } else { 0x2A2A2Au32 }, 1.0)), radius: 9.0 })
+    let knob = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), radius: 7.0 })
+    let side: ui.Justify = if on { .End } else { .Start }
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(18.0), pad: ui.Insets.all(2.0), justify: side, align: .Center, style: track }) { mut v =>
+        v.col("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) { mut v => v.spacer("fill", .Fill, .Hug) }
+        v.on_click(msg.clone())
+    }
+}
+
+/// A bordered button; `on` marks the current choice.
+fn choice(key: str, label: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let c = ui.Color.from_rgb(if on { 0x222222u32 } else { 0x0D0D0Du32 }, 1.0)
+    let st = v.style(ui.Style { bg: .Some(c), hover_bg: .Some(ui.Color.from_rgb(0x1C1C1C, 1.0)), radius: 8.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(if on { 0x4A4A4Au32 } else { 0x242424u32 }, 1.0)) })
+    let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xEDEDED, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), pad: ui.Insets { left: 11.0, top: 0.0, right: 11.0, bottom: 0.0 }, align: .Center, style: st }) { mut v =>
+        v.text("label", label, ink)
+        v.on_click(msg.clone())
+    }
+}
+
+fn value_text(key: str, text: str, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x9A9A9A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.text(key, text, st)
+}
+
+fn draw_providers_page(s: DesktopState, mut v: ui.View<Msg>) {
+    let st_card = card_style(mut v)
+    let st_name = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let st_small = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8A8A8A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let st_mono = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8A8A8A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MONO) })
+    let st_list_on = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x171717, 1.0)), radius: 8.0 })
+    let st_list = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090909, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x121212, 1.0)), radius: 8.0 })
+    let st_side_rule = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x161616, 1.0)) })
+    let selected = if s.settings_provider.len() > 0 { s.settings_provider.clone() } else { "inst-claude-default" }
+
+    v.row("prov_head", ui.Box { w: .Fill, h: .Fixed(30.0), pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 0.0 }, align: .Center }) { mut v =>
+        v.text("prov_h", "Providers", st_name)
+        v.spacer("prov_gap", .Fill, .Hug)
+        choice("prov_refresh", "Refresh status", false, Msg.ReprobeProviders, mut v)
+    }
+    v.row("prov_card", ui.Box { w: .Fill, style: st_card }) { mut v =>
+        v.col("prov_list", ui.Box { w: .Fixed(250.0), pad: ui.Insets.all(6.0), gap: 4.0 }) { mut v =>
+            for i in 0..s.registry.instances.len() {
+                let inst = s.registry.instances[i]
+                let id = inst.instance_id.clone()
+                let main = id.contains("claude") || id.contains("codex") || id.contains("grok")
+                if !main && !inst.available { continue }
+                let info = info_for(s.infos.clone(), id.clone())
+                let off = has_item(s.providers_off.clone(), id.clone())
+                v.row_ix(i, ui.Box { w: .Fill, pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0 }, gap: 9.0, align: .Center, style: if id == selected { st_list_on } else { st_list } }) { mut v =>
+                    provider_glyph("pl_ic", id.clone(), 15.0, mut v)
+                    v.col("pl_words", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+                        v.row("pl_top", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                            v.text("pl_name", provider_label(id.clone()), st_name)
+                            if info.version.len() > 0 { v.text("pl_ver", info.version.clone(), st_mono) }
+                        }
+                        let state = if !inst.available { "Not installed" }
+                            else if info.account.len() > 0 { info.account.clone() }
+                            else { "Installed" }
+                        v.text("pl_state", state, st_small)
+                    }
+                    v.spacer("pl_gap", .Fill, .Hug)
+                    if inst.available { toggle("pl_on", !off, Msg.ToggleProvider(id.clone()), mut v) }
+                    v.on_click(Msg.SettingsProvider(id.clone()))
+                }
+            }
+        }
+        v.col("prov_split", ui.Box { w: .Fixed(1.0), h: .Fill, style: st_side_rule }) { mut v => v.spacer("fill", .Fill, .Hug) }
+        v.col("prov_detail", ui.Box { w: .Fill }) { mut v =>
+            let info = info_for(s.infos.clone(), selected.clone())
+            let installed = false
+            let path = ""
+            for i in 0..s.registry.instances.len() {
+                if s.registry.instances[i].instance_id == selected {
+                    installed = s.registry.instances[i].available
+                    path = s.registry.instances[i].resolved_path.clone()
+                }
+            }
+            v.row("pd_head", row_box()) { mut v =>
+                provider_glyph("pd_ic", selected.clone(), 16.0, mut v)
+                v.text("pd_name", provider_label(selected.clone()), st_name)
+                if provider_vendor(selected.clone()).len() > 0 { v.text("pd_vendor", "by ${provider_vendor(selected.clone())}", st_small) }
+                v.spacer("pd_gap", .Fill, .Hug)
+                v.text("pd_ver", info.version.clone(), st_mono)
+            }
+            rule("pd_r1", mut v)
+            v.row("pd_status", row_box()) { mut v =>
+                let status = if !installed { "Not installed on this Mac." }
+                    else if info.account.len() > 0 { "${info.account}." }
+                    else { "Installed." }
+                row_text("Status", status, mut v)
+            }
+            rule("pd_r2", mut v)
+            v.row("pd_runtime", row_box()) { mut v =>
+                let where_at = if path.len() > 46 { "…${path[path.len() - 44..path.len()]}" } else { path.clone() }
+                row_text("Binary path", if installed { where_at } else { "Install the CLI, then press Refresh status." }, mut v)
+            }
+            rule("pd_r5", mut v)
+            v.col("pd_custom", ui.Box { w: .Fill, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 }, gap: 6.0 }) { mut v =>
+                v.text("own_h", "Your overrides", st_name)
+                v.field("own_path", "Binary path (blank uses the one above)", cfg_get(s.provider_cfg.clone(), selected.clone(), "path"), ui.FieldSpec {}, { move change => Msg.ProviderField("path", change) })
+                v.field("own_args", "Extra launch arguments", cfg_get(s.provider_cfg.clone(), selected.clone(), "args"), ui.FieldSpec {}, { move change => Msg.ProviderField("args", change) })
+                v.field("own_home", "Config folder (blank uses the default)", cfg_get(s.provider_cfg.clone(), selected.clone(), "home"), ui.FieldSpec {}, { move change => Msg.ProviderField("home", change) })
+                v.field("own_models", "Extra model ids, comma separated", cfg_get(s.provider_cfg.clone(), selected.clone(), "models"), ui.FieldSpec {}, { move change => Msg.ProviderField("models", change) })
+            }
+            let login = sign_in_command(selected.clone())
+            if installed && login.len() > 0 {
+                rule("pd_r3", mut v)
+                v.row("pd_account", row_box()) { mut v =>
+                    row_text("Account", if info.signed_in { "To switch accounts, run $login in a terminal." } else { "To sign in, run $login in a terminal." }, mut v)
+                    choice("pd_copy", "Copy command", false, Msg.CopyText(login.clone()), mut v)
+                }
+            }
+            let es_provider = s.sink.env_settings.default_provider_instance_id.clone()
+            let offered = all_models(info.models.clone(), s.provider_cfg.clone(), selected.clone())
+            if offered.len() > 0 {
+                rule("pd_r4", mut v)
+                v.row("pd_models_head", row_box()) { mut v =>
+                    row_text("Models", "${offered.len()} models. Pick the one new threads start with.", mut v)
+                }
+                for i in 0..offered.len() {
+                    let id = offered[i].clone()
+                    let on = es_provider == selected && s.default_model == id
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fixed(30.0), pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }, gap: 10.0, align: .Center }) { mut v =>
+                        v.text("m_name", model_label(selected.clone(), id.clone()), st_name)
+                        v.text("m_id", id.clone(), st_mono)
+                        v.spacer("m_gap", .Fill, .Hug)
+                        if on { value_text("m_on", "Default", mut v) } else { choice("m_use", "Use", false, Msg.DefaultModel(selected.clone(), id.clone()), mut v) }
+                    }
+                }
+                v.spacer("pd_pad", .Fill, .Fixed(10.0))
+            }
+        }
+    }
+}
+
+fn draw_settings_page(s: DesktopState, page: str, mut v: ui.View<Msg>) {
+    let st_card = card_style(mut v)
+    let st_small = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8A8A8A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let es = s.sink.env_settings
+
+    if page == "Providers" {
+        draw_providers_page(s, mut v)
+    } else if page == "Appearance" {
+        draw_appearance(s.look, mut v)
+    } else if page == "Source control" {
+        draw_scm_page(s, mut v)
+    } else if page == "General" {
+        section_title("h_side", "Sidebar", mut v)
+        v.col("c_side", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_settled", row_box()) { mut v =>
+                row_text("Show settled threads", "List settled threads in the sidebar with the active ones.", mut v)
+                toggle("t_settled", s.show_archived, Msg.ToggleShowArchived, mut v)
+            }
+            rule("side_1", mut v)
+            v.row("r_group", row_box()) { mut v =>
+                row_text("Group by project", "Keep each project's threads together under its name.", mut v)
+                toggle("t_group", s.grouped, Msg.ToggleGrouped, mut v)
+            }
+            rule("side_wt", mut v)
+            v.row("r_wt", row_box()) { mut v =>
+                row_text("New threads start in a worktree", "Each new thread gets its own branch and folder.", mut v)
+                toggle("t_wt", s.worktree_default, Msg.ToggleWorktreeDefault, mut v)
+            }
+            rule("side_2", mut v)
+            v.row("r_notify", row_box()) { mut v =>
+                row_text("Notify when a reply finishes", "Show a Mac notification.", mut v)
+                toggle("t_notify", s.notify_done, Msg.ToggleNotify, mut v)
+            }
+        }
+        section_title("h_power", "Power", mut v)
+        v.col("c_power", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_awake", row_box()) { mut v =>
+                row_text("Keep awake while agents work", "Stops this Mac sleeping on its own during a reply.", mut v)
+                toggle("t_awake", s.keep_awake, Msg.ToggleKeepAwake, mut v)
+            }
+        }
+        section_title("h_details", "Thread details", mut v)
+        v.col("c_details", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_env", row_box()) { mut v =>
+                row_text("Thread details card", "The card with the checkout, branch and changed files.", mut v)
+                toggle("t_env", s.show_env, Msg.ToggleEnvCard, mut v)
+            }
+        }
+    } else if page == "Chat" {
+        section_title("h_activity", "Activity", mut v)
+        v.col("c_activity", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_tools", row_box()) { mut v =>
+                row_text("Show tool calls", "Open each reply's \"Worked for\" list of commands, edits and searches.", mut v)
+                toggle("t_tools", s.show_work, Msg.ToggleWork, mut v)
+            }
+        }
+    } else if page == "Keybindings" {
+        section_title("h_keys", "Keybindings", mut v)
+        let keys: Vec<str> = ["Command palette: toggle|⌘ K", "New thread|⌘ N", "Stash the draft|⇧ ⌘ S", "Send message|Enter", "Close panel|Esc"]
+        v.col("c_keys", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            for i in 0..keys.len() {
+                let name = ""
+                let combo = ""
+                let part = 0u64
+                for piece in keys[i].split("|") {
+                    if part == 0 { name = piece.clone() } else { combo = piece.clone() }
+                    part = part + 1
+                }
+                if i > 0 { rule("k_rule_$i", mut v) }
+                v.row_ix(i, row_box()) { mut v =>
+                    row_text(name, "", mut v)
+                    value_text("combo", combo, mut v)
+                }
+            }
+        }
+    } else if page == "Threads" {
+        section_title("h_new", "New threads", mut v)
+        v.col("c_new", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_model", row_box()) { mut v =>
+                row_text("Model", "The model a new thread starts with. Change it in the model picker or under Providers.", mut v)
+                value_text("v_model", model_label(es.default_provider_instance_id.clone(), s.default_model.clone()), mut v)
+            }
+            rule("rt_1", mut v)
+            v.row("r_perm", row_box()) { mut v =>
+                row_text("Permissions", "What new threads may do without asking.", mut v)
+                choice("p_ask", "Standard", es.default_permission_mode == .Ask, Msg.EnvSetDefaultPermission(.Ask), mut v)
+                choice("p_edit", "Edit files", es.default_permission_mode == .AutoEdit, Msg.EnvSetDefaultPermission(.AutoEdit), mut v)
+                choice("p_full", "Full access", es.default_permission_mode == .FullAuto, Msg.EnvSetDefaultPermission(.FullAuto), mut v)
+            }
+        }
+    } else if page == "MCP servers" {
+        section_title("h_mcp", "MCP servers for this project", mut v)
+        v.col("c_mcp", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style: st_card }) { mut v =>
+            if s.mcp_servers.len() == 0 { v.text("mcp_empty", "None for this project yet", st_small) }
+            for mi in 0..s.mcp_servers.len() {
+                let srv = s.mcp_servers[mi]
+                let tr = if orchestrator.is_http_mcp_spec(srv.clone()) { "http" } else { "stdio" }
+                v.row("mcp_row_$mi", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    row_text(srv.name.clone(), tr, mut v)
+                    choice("mcp_rm", "Remove", false, Msg.McpRemoveServer(srv.name.clone()), mut v)
+                }
+            }
+            v.field("mcp_name_in", "Name", s.mcp_name_input, ui.FieldSpec {}, { move change => Msg.McpNameChanged(change) })
+            v.field("mcp_target_in", "Command and arguments, or http(s) URL", s.mcp_target_input, ui.FieldSpec {}, { move change => Msg.McpTargetChanged(change) })
+            v.field("mcp_token_in", "Bearer token (optional, HTTP only)", s.mcp_token_input, ui.FieldSpec {}, { move change => Msg.McpTokenChanged(change) })
+            choice("btn_mcp_add", "Add server", false, Msg.McpAddServer, mut v)
+        }
+    } else if page == "Projects" {
+        section_title("h_proj", "This project", mut v)
+        v.col("c_proj", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_folder", row_box()) { mut v =>
+                row_text(workspace_label(active_workspace(s)), active_workspace(s), mut v)
+                choice("pj_add", "Add project…", false, Msg.PickFolder, mut v)
+            }
+            rule("pj_1", mut v)
+            v.row("r_save", row_box()) { mut v =>
+                row_text("Project settings", "Use the current provider and permissions for this project.", mut v)
+                choice("pj_save", "Save", false, Msg.SaveProjectOverride, mut v)
+                choice("pj_clear", "Clear", false, Msg.ClearProjectOverride, mut v)
+            }
+            rule("pj_2", mut v)
+            v.row("r_t3", row_box()) { mut v =>
+                row_text("t3.json", "Keep this project's settings in the folder.", mut v)
+                choice("pj_t3", "Create t3.json", false, Msg.InitProjectConfig, mut v)
+            }
+        }
+        section_title("h_actions", "Actions", mut v)
+        v.col("c_actions", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            for i in 0..s.actions.len() {
+                let action = s.actions[i].clone()
+                v.row_ix(i, row_box()) { mut v =>
+                    row_text(action.name.clone(), action.command.clone(), mut v)
+                    choice("ac_run", "Run", false, Msg.RunAction(action.command.clone()), mut v)
+                    if action.name == action.command { choice("ac_drop", "Remove", false, Msg.RemoveAction(action.command.clone()), mut v) }
+                }
+            }
+            v.field("ac_new", "Command to add, such as npm test", s.action_input, ui.FieldSpec {}, { move change => Msg.ActionInput(change) })
+            choice("ac_add", "Add action", false, Msg.AddAction, mut v)
+        }
+    } else if page == "Worktrees" {
+        section_title("h_wt", "Worktrees of ${workspace_label(active_workspace(s))}", mut v)
+        v.col("c_wt", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            for i in 0..s.worktrees.len() {
+                if i > 0 { rule("wt_rule_$i", mut v) }
+                let path = worktree_path_of(s.worktrees[i].clone())
+                v.row_ix(i, row_box()) { mut v =>
+                    row_text(workspace_label(path.clone()), worktree_note_of(s.worktrees[i].clone()), mut v)
+                    choice("wt_rm", if s.removing_worktree == path { "Remove it" } else { "Remove…" }, false, Msg.RemoveWorktree(path.clone()), mut v)
+                }
+            }
+            if s.worktrees.len() == 0 { v.row("r_nowt", row_box()) { mut v => row_text("No worktrees", "Extra worktrees of this project are listed here.", mut v) } }
+        }
+    } else if page == "Diffs" {
+        section_title("h_diffs", "Diffs", mut v)
+        v.col("c_diffs", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_wrap", row_box()) { mut v =>
+                row_text("Wrap long lines", "Show the whole of a long line in diffs.", mut v)
+                toggle("t_wrap", !s.diff_no_wrap, Msg.ToggleDiffWrap, mut v)
+            }
+            rule("df_1", mut v)
+            v.row("r_space", row_box()) { mut v =>
+                row_text("Hide whitespace changes", "Leave spacing-only edits out of diffs.", mut v)
+                toggle("t_space", s.diff_ignore_space, Msg.ToggleDiffSpace, mut v)
+            }
+        }
+    } else if page == "Archive" {
+        section_title("h_arch", "Settled threads", mut v)
+        v.col("c_arch", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            let n = 0u64
+            for i in 0..s.sink.projections.len() {
+                let p = s.sink.projections[i]
+                if p.status != .Archived { continue }
+                if n > 0 { rule("ar_rule_$i", mut v) }
+                n = n + 1
+                v.row_ix(i, row_box()) { mut v =>
+                    let name = title_for_cached(s.thread_titles.view_of(), p.thread_id.clone())
+                    row_text(if name.len() > 60 { "${wrap_line(name.clone(), 59u64)[0]}…" } else { name }, workspace_label(p.workspace_path.clone()), mut v)
+                    choice("ar_open", "Open", false, Msg.SelectThread(i), mut v)
+                }
+            }
+            if n == 0 { v.row("r_none", row_box()) { mut v => row_text("No settled threads", "Threads you settle are listed here.", mut v) } }
+        }
+    } else {
+        section_title("h_about", "About", mut v)
+        v.col("c_about", ui.Box { w: .Fill, style: st_card }) { mut v =>
+            v.row("r_name", row_box()) { mut v => row_text("Blood T3", "A T3 Code style app written in Blood.", mut v) }
+            rule("ab_1", mut v)
+            v.row("r_data", row_box()) { mut v => row_text("Data file", "${s.state_dir}/state.json", mut v) }
+        }
+    }
+}
+
+pub fn draw_settings_screen(s: DesktopState, mut v: ui.View<Msg>) {
+    let st_back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 1.0)) })
+    let st_frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 1.0)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x1F1F1F, 1.0)), clip_children: true })
+    let st_side = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x111111, 1.0)) })
+    let st_line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1F1F1F, 1.0)) })
+    let st_crumb = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), font: ui.Font.sized(14.0, ui.FACE_MEDIUM) })
+    let st_muted = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8A8A8A, 1.0)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let page = if s.settings_page.len() > 0 { s.settings_page.clone() } else { "General" }
+
+    v.col("set_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 40.0, top: 40.0, right: 40.0, bottom: 40.0 }, style: st_back }) { mut v =>
+        v.row("set_frame", ui.Box { w: .Fill, h: .Fill, style: st_frame }) { mut v =>
+            v.col("set_nav", ui.Box { w: .Fixed(240.0), h: .Fill, pad: ui.Insets { left: 9.0, top: 12.0, right: 9.0, bottom: 9.0 }, gap: 3.0, style: st_side }) { mut v =>
+                settings_nav("n_general", "slider.horizontal.3", "General", page.clone(), mut v)
+                settings_nav("n_look", "paintpalette", "Appearance", page.clone(), mut v)
+                settings_nav("n_diffs", "plus.forwardslash.minus", "Diffs", page.clone(), mut v)
+                settings_nav("n_chat", "text.bubble", "Chat", page.clone(), mut v)
+                settings_nav("n_keys", "keyboard", "Keybindings", page.clone(), mut v)
+                nav_group("g_agents", "Agents", mut v)
+                settings_nav("n_providers", "cpu", "Providers", page.clone(), mut v)
+                settings_nav("n_threads", "bubble.left.and.bubble.right", "Threads", page.clone(), mut v)
+                settings_nav("n_mcp", "puzzlepiece.extension", "MCP servers", page.clone(), mut v)
+                nav_group("g_code", "Code", mut v)
+                settings_nav("n_projects", "square.grid.2x2", "Projects", page.clone(), mut v)
+                settings_nav("n_scm", "arrow.triangle.branch", "Source control", page.clone(), mut v)
+                settings_nav("n_wt", "square.stack.3d.up", "Worktrees", page.clone(), mut v)
+                nav_group("g_more", "More", mut v)
+                settings_nav("n_archive", "archivebox", "Archive", page.clone(), mut v)
+                settings_nav("n_about", "info.circle", "About", page.clone(), mut v)
+            }
+            v.col("set_split", ui.Box { w: .Fixed(1.0), h: .Fill, style: st_line }) { mut v => v.spacer("fill", .Fill, .Hug) }
+            v.col("set_main", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                v.row("set_head", ui.Box { w: .Fill, h: .Fixed(47.0), pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 }, gap: 12.0, align: .Center }) { mut v =>
+                    v.text("crumb_a", "Settings", st_muted)
+                    v.text("crumb_s", "/", st_muted)
+                    v.text("crumb_b", page.clone(), st_crumb)
+                    v.spacer("head_gap", .Fill, .Hug)
+                    icon_button("set_close", "xmark", Msg.CloseOverlays, mut v)
+                }
+                v.col("head_line", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_line }) { mut v => v.spacer("fill", .Fill, .Hug) }
+                v.scroll("set_scroll", ui.Box { w: .Fill, max_w: 848.0, h: .Fill }) { mut v =>
+                    v.col("set_body", ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, top: 26.0, right: 0.0, bottom: 30.0 }, gap: 10.0 }) { mut v =>
+                        draw_settings_page(s, page.clone(), mut v)
+                    }
+                }
+                if s.notice.len() > 0 {
+                    v.text("set_notice", s.notice, st_muted)
+                }
+            }
+        }
+    }
+}
+
+pub fn has_item(items: Vec<str>, item: str) -> bool {
+    for i in items {
+        if i == item { return true }
+    }
+    false
+}
+
+test "versions and vendors read from the CLIs" {
+    assert version_of("codex-cli 9.8.7\n") == "v9.8.7"
+    assert version_of("grok 2.0.1 (abc)") == "v2.0.1"
+    assert provider_vendor("inst-grok-default") == "xAI"
+}

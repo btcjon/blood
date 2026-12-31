@@ -1,0 +1,74 @@
+namespace blood_pi
+
+// JSON shapes pi's RPC clients expect.
+
+// pi's Model object. Costs are unknown to blood-pi and reported as zero.
+pub fn model_json(s: AppState, provider: str, model: str) -> str {
+    let shown = codex_display_model(provider, model)
+    let base = if provider == s.provider && !s.base_url.is_empty() {
+        s.base_url.clone()
+    } else {
+        match provider {
+            "openai" => "https://api.openai.com/v1",
+            "anthropic" => "https://api.anthropic.com",
+            "google" => "https://generativelanguage.googleapis.com/v1beta",
+            _ => "",
+        }
+    }
+    let input = if provider == "openai" || provider == "anthropic" || provider == "google" || provider == "codex" {
+        "[\"text\",\"image\"]"
+    } else {
+        "[\"text\"]"
+    }
+    let reasoning = !thinking_levels_for_provider(provider, model).is_empty()
+    "{\"id\":${q(shown)},\"name\":${q(shown)},\"provider\":${q(provider)},\"baseUrl\":${q(base)},\"input\":$input,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"api\":${q(pi_api_name(s, provider, model))},\"reasoning\":$reasoning,\"contextWindow\":${context_window_for(provider, model, s.models_json)},\"maxTokens\":${model_info(s.models_json, provider, model).max_tokens}}"
+}
+
+// A model set_model accepts: in the catalog, already in use, or scoped. Local
+// engines serve whatever is installed, so any name is accepted for them.
+pub fn is_known_model(s: AppState, provider: str, model: str) -> bool {
+    if provider == "local" || provider == "ollama" { return true }
+    if provider == "codex" && (model.is_empty() || model == "default") { return true }
+    let spec = "$provider/$model"
+    for x in builtin_model_catalog() { if x == spec { return true } }
+    for x in s.known_models { if x == spec { return true } }
+    for x in s.scoped_models { if x == spec || x == model { return true } }
+    false
+}
+
+fn level_rank(level: str) -> u64 {
+    match level {
+        "off" => 0, "minimal" => 1, "low" => 2, "medium" => 3, "high" => 4, "xhigh" => 5, "max" => 6,
+        _ => 7,
+    }
+}
+
+// The nearest supported level at or above the asked one, else the highest.
+pub fn clamp_thinking(provider: str, model: str, level: str) -> str {
+    let levels = thinking_levels_for_provider(provider, model)
+    if levels.is_empty() { return "off" }
+    for x in levels { if x == level { return level.clone() } }
+    for x in levels { if level_rank(x) >= level_rank(level) && level_rank(x) < 7 { return x.clone() } }
+    levels[levels.len() - 1].clone()
+}
+
+fn percent_json(used: u64, window: u64) -> str {
+    if window == 0 { return "0" }
+    let hundredths = used * 10000 / window
+    let frac = hundredths % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "${hundredths / 100}.$pad$frac"
+}
+
+fn stream_usage_json(tokens_in: u64, tokens_out: u64) -> str {
+    "{\"input\":$tokens_in,\"output\":$tokens_out,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":${tokens_in + tokens_out},\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+}
+
+fn update_event(usage: str, body: str) needs { std.sys.Stdio } {
+    emit("{\"type\":\"message_update\",\"usage\":$usage,\"assistantMessageEvent\":{$body}}")
+}
+
+// The system prompt as the first message of the conversation.
+pub fn system_message_json(s: AppState) -> str {
+    "{\"role\":\"system\",\"content\":${q(s.system_prompt)},\"timestamp\":${s.clock_ms}}"
+}

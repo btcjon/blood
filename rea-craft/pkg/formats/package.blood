@@ -1,0 +1,5 @@
+Package {
+    name: "formats"
+    caps: []
+    deps: [Dep { name: "image", source: .Blood }]
+}

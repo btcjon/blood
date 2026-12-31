@@ -1,0 +1,70 @@
+namespace auth
+
+/// Per-method authorization scopes.
+/// T3 Code rule: authenticating a socket does not authorize every method on it.
+@derive(Copy, Eq, Show)
+pub enum AuthScope {
+    ReadState
+    SubmitCommand
+    ManageOutbox
+    ManageSettings
+    Admin
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    Unauthenticated
+    Forbidden
+}
+
+@derive(Eq, Show)
+pub struct AuthToken {
+    pub token_id: str
+    pub secret: str
+    pub environment_id: str
+    pub scopes: Vec<AuthScope> = Vec.new()
+}
+
+pub struct AuthPolicy {
+    pub require_auth: bool = true
+    pub tokens: Vec<AuthToken> = Vec.new()
+}
+
+pub fn AuthPolicy.new(require_auth: bool = true) -> AuthPolicy {
+    AuthPolicy { require_auth }
+}
+
+pub fn AuthPolicy.register(mut p: AuthPolicy, move tok: AuthToken) {
+    p.tokens.push(move tok)
+}
+
+/// Validates a bearer secret against the target environment and required method scope.
+pub fn AuthPolicy.authorize(
+    p: AuthPolicy,
+    environment_id: str,
+    secret: str,
+    required: AuthScope,
+) -> () fails { AuthError } {
+    if !p.require_auth {
+        return
+    }
+    for tok in p.tokens {
+        if tok.secret == secret && tok.environment_id == environment_id {
+            for sc in tok.scopes {
+                if sc == .Admin || sc == required {
+                    return
+                }
+            }
+            fail .Forbidden
+        }
+    }
+    fail .Unauthenticated
+}
+
+/// Returns the required authorization scope for a given ThreadCommand.
+pub fn required_scope_for_command(cmd: contracts.ThreadCommand) -> AuthScope {
+    match cmd {
+        .UpdateEnvironmentSettings { .. } | .UpdateProjectSettings { .. } => .ManageSettings
+        _ => .SubmitCommand
+    }
+}

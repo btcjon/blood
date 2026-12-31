@@ -1,0 +1,400 @@
+namespace blood_pi
+
+// What blood-grok adds to blood-pi: xAI's web and X search, subagents, plan mode and
+// Grok Build's allow/deny permission rules.
+
+pub const GROK_OWN_TOOL: str = "blood-grok:builtin"
+
+pub const PLAN_PROMPT: str = "\n\nPlan mode is on. Do not change files or run commands. Read what you need, then answer with a short numbered plan and stop."
+
+fn grok_own_tool(name: str, description: str, field: str) -> McpTool {
+    McpTool {
+        full: name.clone(),
+        tool: name.clone(),
+        description: description.clone(),
+        schema: "{\"type\":\"object\",\"properties\":{\"$field\":{\"type\":\"string\"}},\"required\":[\"$field\"]}",
+        url: GROK_OWN_TOOL,
+    }
+}
+
+fn has_tool(s: AppState, name: str) -> bool {
+    for t in s.mcp_tools {
+        if t.full == name { return true }
+    }
+    false
+}
+
+fn grok_tool(name: str, description: str, properties: str, required: str) -> McpTool {
+    McpTool {
+        full: name.clone(),
+        tool: name.clone(),
+        description: description.clone(),
+        schema: "{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required]}",
+        url: GROK_OWN_TOOL,
+    }
+}
+
+const STR_PROP: str = "{\"type\":\"string\"}"
+
+fn agent_menu(s: AppState) -> str {
+    let out = ""
+    for a in s.agents { out.push(" ${a.name}: ${truncate_text(a.description.replace("\n", " "), 100)};") }
+    out
+}
+
+// Offer Grok's extra tools next to the built-ins when the provider is xAI.
+pub fn ensure_grok_tools(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    if s.no_tools || s.offline || !s.stream_cmd.is_empty() { return }
+    if s.provider != "xai" && s.provider != "grok" { return }
+    let wanted: Vec<McpTool> = []
+    if !s.no_web && s.provider == "xai" {
+        wanted.push(grok_own_tool("web_search", "Search the web and get an answer with source links.", "query"))
+        wanted.push(grok_own_tool("x_search", "Search posts on X and get an answer with source links.", "query"))
+    }
+    if !s.no_web { wanted.push(grok_own_tool("web_fetch", "Read the text of one web page.", "url")) }
+    if !s.no_web && s.provider == "xai" { wanted.push(grok_own_tool("image_gen", "Make an image from a description and save it as a file in the working folder.", "prompt")) }
+    if !s.no_subagents {
+        wanted.push(grok_tool("workflow", "Start a saved workflow (several agents working from a script). Only when the user asks for one.", "\"name\":$STR_PROP,\"args\":$STR_PROP", "\"name\""))
+        wanted.push(grok_tool("task", "Give a self-contained job to a subagent with a fresh context and get its final report. It is read-only unless every tool is already approved. Agent types:${agent_menu(s)}", "\"prompt\":$STR_PROP,\"subagent_type\":$STR_PROP,\"description\":$STR_PROP,\"run_in_background\":{\"type\":\"boolean\"},\"resume_from\":$STR_PROP,\"isolation\":{\"type\":\"string\",\"enum\":[\"none\",\"worktree\"]},\"cwd\":$STR_PROP", "\"prompt\""))
+    }
+    wanted.push(grok_tool("todo_write", "Keep the task list for this session. Send the whole list each time. status is pending, in_progress, completed or cancelled.", "\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"content\":$STR_PROP,\"status\":$STR_PROP},\"required\":[\"content\",\"status\"]}}", "\"todos\""))
+    wanted.push(grok_tool("ask_user_question", "Ask the user one question and wait for the answer. Only for choices you cannot make yourself.", "\"question\":$STR_PROP,\"options\":{\"type\":\"array\",\"items\":$STR_PROP}", "\"question\""))
+    wanted.push(grok_own_tool("background_bash", "Start a shell command that keeps running. Always use this, not bash, for servers, watchers and long builds: bash waits for the command and stops it after 120 seconds. Returns a task id at once.", "command"))
+    wanted.push(grok_tool("get_task_output", "Read a background task's output and status, optionally waiting for it.", "\"task_id\":$STR_PROP,\"wait_seconds\":{\"type\":\"integer\"}", "\"task_id\""))
+    wanted.push(grok_own_tool("kill_task", "Stop a background task.", "task_id"))
+    if lsp_tool_enabled(s) {
+        wanted.push(grok_tool("lsp", "Ask the language server: goToDefinition, findReferences, hover, goToImplementation, documentSymbol, workspaceSymbol or diagnostics. line and character are 1-based.", "\"operation\":$STR_PROP,\"file\":$STR_PROP,\"line\":{\"type\":\"integer\"},\"character\":{\"type\":\"integer\"},\"query\":$STR_PROP", "\"operation\""))
+    }
+    if !s.no_memory {
+        wanted.push(grok_tool("memory_remember", "Save a short fact for future sessions. Set everywhere to keep it for all folders.", "\"note\":$STR_PROP,\"everywhere\":{\"type\":\"boolean\"}", "\"note\""))
+        wanted.push(grok_own_tool("memory_search", "Search notes saved in earlier sessions.", "query"))
+        wanted.push(grok_own_tool("memory_forget", "Delete saved notes that contain the text.", "query"))
+    }
+    for t in wanted {
+        if has_tool(s, t.full) { continue }
+        // A tool counts as added only once listed, so list it and then apply the filters.
+        s.mcp_tools.push(t.clone())
+        if !is_tool_enabled(s, t.full) {
+            let _ = s.mcp_tools.pop() catch { std.NotFound { .. } => continue }
+        }
+    }
+}
+
+pub fn is_grok_own_tool(s: AppState, name: str) -> bool {
+    for t in s.mcp_tools {
+        if t.full == name { return t.url == GROK_OWN_TOOL }
+    }
+    false
+}
+
+fn tool_reply(call: ToolCall, output: str, is_error: bool) -> ToolResult {
+    ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: output.clone(), is_error: is_error }
+}
+
+fn argument(call: ToolCall, field: str) -> str {
+    let doc = std.json.Value.parse(call.args_json) catch { std.json.Bad { .. } => return "" }
+    json_str_field(doc, field)
+}
+
+// The answer text of a Responses API reply, with the links it cites.
+pub fn responses_answer(raw: str) -> str {
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    let text = ""
+    let links: Vec<str> = []
+    if doc.get_view("output") is .Some(output) {
+        for i in 0..output.len() {
+            let .Some(item) = output.at_view(i) else { continue }
+            let .Some(content) = item.get_view("content") else { continue }
+            for j in 0..content.len() {
+                let .Some(part) = content.at_view(j) else { continue }
+                if json_str_field(part, "type") != "output_text" { continue }
+                text.push(json_str_field(part, "text"))
+                let .Some(notes) = part.get_view("annotations") else { continue }
+                for k in 0..notes.len() {
+                    let .Some(note) = notes.at_view(k) else { continue }
+                    let url = json_str_field(note, "url")
+                    if !url.is_empty() && !links.contains(url) { links.push(url) }
+                }
+            }
+        }
+    }
+    if !text.is_empty() && !links.is_empty() {
+        text.push("\n\nSources:\n${std.text.join(links, "\n")}")
+    }
+    text
+}
+
+fn server_search(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let query = argument(call, "query")
+    if query.is_empty() { return tool_reply(call, "a query is required", true) }
+    let base = if s.base_url.is_empty() { "https://api.x.ai" } else { s.base_url.clone() }
+    let payload = "{\"model\":${json_string(s.model)},\"input\":[{\"role\":\"user\",\"content\":${json_string(query)}}],\"tools\":[{\"type\":${json_string(call.name)}}]}"
+    let tmp = "/tmp/blood_grok_search_${std.sys.Process.pid()}.json"
+    std.sys.write_text(tmp, payload) catch { std.sys.IoError { .. } => return tool_reply(call, "could not write the request", true) }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--max-time", "120", "-H", "Content-Type: application/json"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Authorization: Bearer ${s.api_key}")
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$tmp")
+    std.sys.arg(mut cmd, "$base/v1/responses")
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return tool_reply(call, "could not run curl", true) }
+    let answer = responses_answer(res.stdout)
+    if answer.is_empty() {
+        let detail = truncate_text("${res.stdout}${res.stderr}", 600)
+        return tool_reply(call, "the search failed: $detail", true)
+    }
+    tool_reply(call, truncate_text(answer, 30000), false)
+}
+
+// The program this process was started as, so a subagent runs the same build.
+pub fn own_program() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("ps")
+    for a in ["-o", "comm=", "-p"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, "${std.sys.Process.pid()}")
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "blood_grok" }
+    let path = res.stdout.trim()
+    if path.is_empty() { "blood_grok" } else { path.clone() }
+}
+
+// Flags that make a child run like this session, without its approval level or model.
+pub fn child_flags(s: AppState) -> Vec<str> {
+    let out: Vec<str> = ["--mode", "print", "--no-subagents", "--provider", s.provider.clone()]
+    // A key given on this command line is not in the environment, so hand it on.
+    if s.cli_key { out.push("--api-key"); out.push(s.api_key.clone()) }
+    if !s.base_url.is_empty() { out.push("--base-url"); out.push(s.base_url.clone()) }
+    for r in s.deny_rules { out.push("--deny"); out.push(r.clone()) }
+    for r in s.allow_rules { out.push("--allow"); out.push(r.clone()) }
+    for name in s.excluded_tools { out.push("--exclude-tools"); out.push(name.clone()) }
+    if s.no_web { out.push("--disable-web-search") }
+    if !s.sandbox.name.is_empty() { out.push("--sandbox"); out.push(s.sandbox.name.clone()) }
+    out
+}
+
+fn run_subagent(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prompt = argument(call, "prompt")
+    if prompt.is_empty() { return tool_reply(call, "a prompt is required", true) }
+    let wanted = argument(call, "subagent_type")
+    let kind = if wanted.is_empty() { "general-purpose" } else { wanted.clone() }
+    let chosen: Option<AgentDef> = .None
+    for a in s.agents {
+        if ascii_lower(a.name) == ascii_lower(kind) { chosen = .Some(a.clone()) }
+    }
+    let .Some(agent) = chosen else { return tool_reply(call, "unknown subagent type '$kind'. Types:${agent_menu(s)}", true) }
+    let started = fire_hooks(s, "SubagentStart", [agent.name.clone()], "\"subagentType\":${json_string(agent.name)}")
+    let place = s.cwd.clone()
+    let where_to = argument(call, "cwd")
+    if !where_to.is_empty() { place = resolve_path(s.cwd, where_to) }
+    if argument(call, "isolation") == "worktree" {
+        match create_worktree(s.home, s.cwd, "", "") {
+            .Ok(path) => { place = path.clone() }
+            .Err(why) => return tool_reply(call, why.clone(), true),
+        }
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "BLOOD_GROK_SUBAGENT=${agent.name}")
+    std.sys.arg(mut cmd, own_program())
+    if !started.context.is_empty() {
+        std.sys.arg(mut cmd, "--append-system-prompt")
+        std.sys.arg(mut cmd, started.context.clone())
+    }
+    // The child never gets more permission than this session already gave without asking.
+    let policy = if s.approval_policy == .AllowAll && !s.plan_mode && agent.permission_mode != "plan" { "allow" } else { "deny" }
+    let model = if agent.model.is_empty() { s.model.clone() } else { agent.model.clone() }
+    if !agent.prompt.is_empty() {
+        std.sys.arg(mut cmd, "--append-system-prompt")
+        std.sys.arg(mut cmd, agent.prompt.clone())
+    }
+    if !agent.tools.is_empty() {
+        std.sys.arg(mut cmd, "--tools")
+        std.sys.arg(mut cmd, std.text.join(agent.tools, ","))
+    }
+    for a in child_flags(s) { std.sys.arg(mut cmd, a.clone()) }
+    for a in ["--approval", policy, "--model", model, "--cwd", place.clone()] {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    // Its conversation is saved, so a later subagent can continue it.
+    let resume = argument(call, "resume_from")
+    let id = if resume.is_empty() { "sub-${std.sys.Process.pid()}-${call.id}" } else { resume.clone() }
+    for a in argv_session(resume, id) { std.sys.arg(mut cmd, a.clone()) }
+    for a in ["--", prompt.clone()] { std.sys.arg(mut cmd, a.clone()) }
+    let asked_background: Option<bool> = .None
+    if try_json(call.args_json) is .Some(doc) { asked_background = json_bool_field(doc, "run_in_background") }
+    let background = asked_background ?? (s.interactive || s.output_format == "acp")
+    if background {
+        let line: Vec<str> = [shell_quote(cmd.program)]
+        for a in cmd.args { line.push(shell_quote(a)) }
+        let (text, failed) = tool_background(s, std.text.join(line, " "))
+        return tool_reply(call, "$text The subagent's id for resume_from is $id.", failed)
+    }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return tool_reply(call, "could not start the subagent", true) }
+    if !(res.status is .Code(0)) {
+        return tool_reply(call, truncate_text("the subagent failed: ${res.stdout}${res.stderr}", 4000), true)
+    }
+    tool_reply(call, "${truncate_text(res.stdout, 30000)}\n\n[subagent id for resume_from: $id]", false)
+}
+
+fn argv_session(resume: str, id: str) -> Vec<str> {
+    if resume.is_empty() { ["--session-id", id.clone()] } else { ["--session", id.clone()] }
+}
+
+pub fn run_grok_tool(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match call.name {
+        "task" => run_subagent(s, call),
+        "lsp" => {
+            let (text, failed) = lsp_request(s, call.args_json)
+            tool_reply(call, text, failed)
+        }
+        "workflow" => tool_reply(call, start_workflow(s, argument(call, "name"), argument(call, "args")), false),
+        "web_search" | "x_search" => server_search(s, call),
+        _ => {
+            let (text, failed) = run_local_grok_tool(s, call.name, call.args_json)
+            tool_reply(call, text, failed)
+        }
+    }
+}
+
+// `*` matches any run of characters; everything else must match exactly.
+pub fn wildcard_match(text: str, pattern: str) -> bool {
+    if !pattern.contains("*") { return text == pattern }
+    let parts = pattern.split("*")
+    let count = parts.len()
+    let pos: u64 = 0
+    for i in 0..count {
+        let seg = parts[i]
+        if i == 0 {
+            if !text.starts_with(seg) { return false }
+            pos = seg.len()
+        } else if i + 1 == count {
+            return text.len() >= pos + seg.len() && text.ends_with(seg)
+        } else if !seg.is_empty() {
+            let at = text.find_from(seg, pos) catch { NotFound { .. } => return false }
+            pos = at + seg.len()
+        }
+    }
+    true
+}
+
+fn rule_name_covers(rule_name: str, tool: str) -> bool {
+    match ascii_lower(rule_name) {
+        "bash" => tool == "bash" || tool == "background_bash",
+        "read" => tool == "read" || tool == "grep",
+        "edit" => tool == "edit" || tool == "write",
+        "write" => tool == "write",
+        "grep" => tool == "grep",
+        "websearch" => tool == "web_search",
+        "webfetch" => tool == "web_fetch",
+        "xsearch" => tool == "x_search",
+        "task" => tool == "task",
+        _ => wildcard_match(ascii_lower(tool), ascii_lower(rule_name)),
+    }
+}
+
+fn split_rule(rule: str) -> (str, str) {
+    let trimmed = rule.trim()
+    let open = trimmed.find("(") catch { NotFound { .. } => return (trimmed.clone(), "") }
+    if !trimmed.ends_with(")") { return (trimmed.clone(), "") }
+    let inner = trimmed[(open + 1)..(trimmed.len() - 1)].clone()
+    let pattern = inner.replace(":*", "*")
+    (trimmed[0..open].clone(), pattern)
+}
+
+// Each command in a shell line, so a deny rule cannot be slipped past with `;` or `&&`.
+fn shell_parts(command: str) -> Vec<str> {
+    let joined = command.replace("&&", "\n").replace("||", "\n").replace(";", "\n").replace("|", "\n").replace("&", "\n")
+    let out: Vec<str> = [command.trim().clone()]
+    for part in joined.split("\n") { out.push(part.trim().clone()) }
+    out
+}
+
+pub fn has_shell_operator(command: str) -> bool {
+    for mark in [";", "&", "|", "`", "$(", ">", "<", "\n"] {
+        if command.contains(mark) { return true }
+    }
+    false
+}
+
+fn path_forms(cwd: str, path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone(), resolve_path(cwd, path)]
+    let prefix = "$cwd/"
+    if path.starts_with(prefix) { out.push(path[prefix.len()..path.len()].clone()) }
+    if path.starts_with("./") { out.push(path[2..path.len()].clone()) }
+    out
+}
+
+pub fn rule_denies(cwd: str, rule: str, call: ToolCall) -> bool {
+    let (name, pattern) = split_rule(rule)
+    if !rule_name_covers(name, call.name) { return false }
+    if pattern.is_empty() { return true }
+    if call.name == "background_bash" || call.name == "web_fetch" {
+        let target = argument(call, if call.name == "web_fetch" { "url" } else { "command" })
+        for part in shell_parts(target) {
+            if wildcard_match(part, pattern) { return true }
+        }
+        return false
+    }
+    if call.name == "bash" {
+        for part in shell_parts(call.command) {
+            if wildcard_match(part, pattern) { return true }
+        }
+        return false
+    }
+    for form in path_forms(cwd, call.path) {
+        if wildcard_match(form, pattern) { return true }
+    }
+    false
+}
+
+// Stricter than deny: a compound shell line or a path with `..` is never allowed by a pattern.
+pub fn rule_allows(cwd: str, rule: str, call: ToolCall) -> bool {
+    let (name, pattern) = split_rule(rule)
+    if !rule_name_covers(name, call.name) { return false }
+    if pattern.is_empty() { return true }
+    if call.name == "background_bash" {
+        let command = argument(call, "command")
+        return !has_shell_operator(command) && wildcard_match(command.trim(), pattern)
+    }
+    if call.name == "web_fetch" { return wildcard_match(argument(call, "url"), pattern) }
+    if call.name == "bash" {
+        return !has_shell_operator(call.command) && wildcard_match(call.command.trim(), pattern)
+    }
+    if call.path.contains("..") { return false }
+    for form in path_forms(cwd, call.path) {
+        if wildcard_match(form, pattern) { return true }
+    }
+    false
+}
+
+pub fn permission_denied(s: AppState, call: ToolCall) -> str {
+    for r in s.deny_rules {
+        if rule_denies(s.cwd, r, call) { return "denied by rule: $r" }
+    }
+    ""
+}
+
+pub fn call_needs_approval(s: AppState, call: ToolCall) -> bool {
+    if call.name == "search_tool" { return false }
+    if is_grok_own_tool(s, call.name) && call.name != "web_fetch" && call.name != "background_bash" && call.name != "image_gen" { return false }
+    for r in s.ask_rules {
+        if rule_denies(s.cwd, r, call) { return true }
+    }
+    if !s.plan_mode {
+        for r in s.allow_rules {
+            if rule_allows(s.cwd, r, call) { return false }
+        }
+    }
+    tool_needs_approval(call.name)
+}
+
+pub fn set_plan_mode(mut s: AppState, on: bool) {
+    if on == s.plan_mode { return }
+    s.plan_mode = on
+    if on {
+        s.policy_before_plan = s.approval_policy
+        s.approval_policy = .DenyMutating
+        s.system_prompt.push(PLAN_PROMPT)
+    } else {
+        s.approval_policy = s.policy_before_plan
+        s.system_prompt = s.system_prompt.replace(PLAN_PROMPT, "")
+    }
+}

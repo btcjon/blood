@@ -1,0 +1,402 @@
+// Safe Blood wrapper over the minimal POSIX subprocess stdio pipe shim (c_src/stdio_proc.c).
+// Used to launch official `codex app-server --listen stdio://` and `codex exec --json`.
+// Buffers raw bytes until newline (`\n`) before decoding complete UTF-8 records via
+// `std.text.from_utf8_lossy`, avoiding `Builder.push_byte` traps on non-ASCII bytes
+// and preventing split multibyte UTF-8 scalars across read chunks.
+
+pub shareable extern service StdioProcSys {
+    fn bc_spawn(argv_flat: [u8], cwd: [u8], flags: i32, @ptr mut out_fds: [i32]) -> i64 = "bc_spawn"
+    fn bc_isatty(fd: i32) -> i32 = "bc_isatty"
+    fn bc_is_dir(path: [u8]) -> i32 = "bc_is_dir"
+    fn bc_read_fd(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 = "bc_read_fd"
+    fn bc_write_fd(fd: i32, buf: [u8]) -> i32 = "bc_write_fd"
+    fn bc_close_fd(fd: i32) -> i32 = "bc_close_fd"
+    fn bc_kill_wait(pid: i64, sig: i32) -> i32 = "bc_kill_wait"
+    fn bc_poll_exit(pid: i64) -> i32 = "bc_poll_exit"
+    fn bc_getcwd(mut buf: [u8]) -> i64 = "bc_getcwd"
+    fn bc_run_interactive(argv_flat: [u8], cwd: [u8]) -> i32 = "bc_run_interactive"
+}
+
+pub fn run_interactive_child(argv: [str], cwd: str) -> i32 needs { StdioProcSys } {
+    if argv.len() == 0u64 {
+        return -1i32
+    }
+    let flat = encode_argv_nul(argv)
+    let cwd_b = str_bytes_raw(cwd)
+    StdioProcSys.bc_run_interactive(flat.view_of(), cwd_b.view_of())
+}
+
+pub fn fd_is_tty(fd: i32) -> bool needs { StdioProcSys } {
+    StdioProcSys.bc_isatty(fd) == 1i32
+}
+
+pub fn is_directory(path: str) -> bool needs { StdioProcSys } {
+    let bytes = str_bytes_raw(path)
+    StdioProcSys.bc_is_dir(bytes.view_of()) == 1i32
+}
+
+// Reads our own stdin to EOF. Returns "" when stdin is a terminal.
+pub fn read_piped_stdin() -> str needs { StdioProcSys } {
+    if fd_is_tty(0i32) {
+        return ""
+    }
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    let raw: Vec<u8> = []
+    while true {
+        let n = StdioProcSys.bc_read_fd(0i32, mut chunk.slice_mut(0u64, 4096u64), -1i32)
+        if n <= 0i64 {
+            break
+        }
+        let count = n.to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            raw.push(chunk[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+pub fn process_cwd() -> str needs { StdioProcSys } {
+    let buf: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        buf.push(0u8)
+        k += 1u64
+    }
+    let n = StdioProcSys.bc_getcwd(mut buf.slice_mut(0u64, 4096u64))
+    if n <= 0i64 {
+        return "."
+    }
+    bytes_to_str_lossy(buf.view_of(), n.to_u64())
+}
+
+pub enum ProcError {
+    SpawnFailed { detail: str }
+    Io { detail: str }
+}
+
+pub struct ChildProc {
+    pid: i64 = -1i64
+    stdin_fd: i32 = -1i32
+    stdout_fd: i32 = -1i32
+    stderr_fd: i32 = -1i32
+    out_buf: Vec<u8> = []
+    err_tail: Vec<u8> = []
+    closed: bool = false
+}
+
+pub enum ReadLine {
+    Line { text: str }
+    Timeout
+    Eof
+    Err { detail: str }
+}
+
+pub fn encode_argv_nul(argv: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let s = argv[i]
+        let j: u64 = 0u64
+        let n = std.text.len(s)
+        while j < n {
+            out.push(std.text.byte(s, j))
+            j += 1u64
+        }
+        out.push(0u8)
+        i += 1u64
+    }
+    out
+}
+
+pub fn str_bytes_raw(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = std.text.len(s)
+    while i < n {
+        out.push(std.text.byte(s, i))
+        i += 1u64
+    }
+    out
+}
+
+pub fn bytes_to_str_lossy(buf: [u8], count: u64) -> str {
+    let n = if count < buf.len() { count } else { buf.len() }
+    let copy: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        copy.push(buf[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(copy.view_of())
+}
+
+pub fn split_first_line_bytes(buf: [u8]) -> Option<(str, Vec<u8>)> {
+    let total = buf.len()
+    let idx: u64 = 0u64
+    let found = false
+    while idx < total {
+        if buf[idx] == 10u8 {
+            found = true
+            break
+        }
+        idx += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let line_end = if idx > 0u64 && buf[idx - 1u64] == 13u8 { idx - 1u64 } else { idx }
+    let line_bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < line_end {
+        line_bytes.push(buf[i])
+        i += 1u64
+    }
+    let rest: Vec<u8> = []
+    let j = idx + 1u64
+    while j < total {
+        rest.push(buf[j])
+        j += 1u64
+    }
+    .Some((std.text.from_utf8_lossy(line_bytes.view_of()), rest))
+}
+
+pub const SPAWN_PIPED: i32 = 0i32
+// Child shares our stdin and stderr; only its stdout is captured.
+pub const SPAWN_INHERIT_STDIN_STDERR: i32 = 3i32
+
+pub fn spawn_child(argv: [str], cwd: str) -> ChildProc needs { StdioProcSys } fails { ProcError } {
+    spawn_child_with(argv, cwd, SPAWN_PIPED)?
+}
+
+pub fn spawn_child_with(argv: [str], cwd: str, flags: i32) -> ChildProc needs { StdioProcSys } fails { ProcError } {
+    if argv.len() == 0u64 {
+        fail ProcError.SpawnFailed { detail: "empty command argv" }
+    }
+    let flat = encode_argv_nul(argv)
+    let cwd_b = str_bytes_raw(cwd)
+    let fds: Vec<i32> = [-1i32, -1i32, -1i32]
+    let pid = StdioProcSys.bc_spawn(flat.view_of(), cwd_b.view_of(), flags, mut fds.slice_mut(0u64, 3u64))
+    if pid <= 0i64 {
+        let errno_val = -pid
+        fail ProcError.SpawnFailed { detail: "failed to spawn `${argv[0]}` (errno $errno_val)" }
+    }
+    ChildProc {
+        pid: pid
+        stdin_fd: fds[0]
+        stdout_fd: fds[1]
+        stderr_fd: fds[2]
+        out_buf: []
+        err_tail: []
+        closed: false
+    }
+}
+
+pub fn write_child_line(child: ChildProc, line: str) -> bool needs { StdioProcSys } {
+    if child.closed || child.stdin_fd < 0i32 {
+        return false
+    }
+    let bytes = str_bytes_raw("$line\n")
+    let rc = StdioProcSys.bc_write_fd(child.stdin_fd, bytes.view_of())
+    rc == 0i32
+}
+
+pub fn write_child_text(child: ChildProc, text: str) -> bool needs { StdioProcSys } {
+    if child.closed || child.stdin_fd < 0i32 {
+        return false
+    }
+    let bytes = str_bytes_raw(text)
+    let rc = StdioProcSys.bc_write_fd(child.stdin_fd, bytes.view_of())
+    rc == 0i32
+}
+
+pub fn close_child_stdin(mut child: ChildProc) needs { StdioProcSys } {
+    if child.stdin_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stdin_fd)
+        child.stdin_fd = -1i32
+    }
+}
+
+priv fn pump_child_stderr(mut child: ChildProc) needs { StdioProcSys } {
+    if child.closed || child.stderr_fd < 0i32 {
+        return
+    }
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    let n = StdioProcSys.bc_read_fd(child.stderr_fd, mut chunk.slice_mut(0u64, 4096u64), 0i32)
+    if n == 0i64 {
+        return
+    }
+    if n < 0i64 {
+        let _ = StdioProcSys.bc_close_fd(child.stderr_fd)
+        child.stderr_fd = -1i32
+        return
+    }
+    let keep: Vec<u8> = []
+    let old = child.err_tail.len()
+    let j: u64 = if old > 4096u64 { old - 4096u64 } else { 0u64 }
+    while j < old {
+        keep.push(child.err_tail[j])
+        j += 1u64
+    }
+    let count = n.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        keep.push(chunk[i])
+        i += 1u64
+    }
+    child.err_tail = keep
+}
+
+// Puts already-consumed lines back in front of the unread stdout bytes.
+pub fn unread_child_lines(mut child: ChildProc, lines: [str]) {
+    if lines.len() == 0u64 {
+        return
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let bytes = str_bytes_raw("${lines[i]}\n")
+        let j: u64 = 0u64
+        while j < bytes.len() {
+            out.push(bytes[j])
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < child.out_buf.len() {
+        out.push(child.out_buf[k])
+        k += 1u64
+    }
+    child.out_buf = out
+}
+
+pub fn read_child_line(mut child: ChildProc, timeout_ms: i32) -> ReadLine needs { StdioProcSys } {
+    pump_child_stderr(mut child)
+    match split_first_line_bytes(child.out_buf.view_of()) {
+        .Some((line, rest)) => {
+            child.out_buf = rest
+            return ReadLine.Line { text: line }
+        }
+        .None => {}
+    }
+    if child.closed || child.stdout_fd < 0i32 {
+        if child.out_buf.len() > 0u64 {
+            let last = std.text.from_utf8_lossy(child.out_buf.view_of())
+            child.out_buf = []
+            return ReadLine.Line { text: last }
+        }
+        return ReadLine.Eof
+    }
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    let n = StdioProcSys.bc_read_fd(child.stdout_fd, mut chunk.slice_mut(0u64, 4096u64), timeout_ms)
+    if n == 0i64 {
+        return ReadLine.Timeout
+    }
+    if n == -1i64 {
+        if child.out_buf.len() > 0u64 {
+            let last = std.text.from_utf8_lossy(child.out_buf.view_of())
+            child.out_buf = []
+            return ReadLine.Line { text: last }
+        }
+        return ReadLine.Eof
+    }
+    if n < 0i64 {
+        return ReadLine.Err { detail: "read error on child stdout" }
+    }
+    let count = n.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        child.out_buf.push(chunk[i])
+        i += 1u64
+    }
+    match split_first_line_bytes(child.out_buf.view_of()) {
+        .Some((line, rest)) => {
+            child.out_buf = rest
+            return ReadLine.Line { text: line }
+        }
+        .None => ReadLine.Timeout
+    }
+}
+
+pub fn drain_child_stderr(child: ChildProc, timeout_ms: i32) -> str needs { StdioProcSys } {
+    if child.stderr_fd < 0i32 {
+        return std.text.trim(std.text.from_utf8_lossy(child.err_tail.view_of()))
+    }
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    let raw: Vec<u8> = []
+    let e: u64 = 0u64
+    while e < child.err_tail.len() {
+        raw.push(child.err_tail[e])
+        e += 1u64
+    }
+    let tries: u64 = 0u64
+    while tries < 4u64 {
+        let wait = if tries == 0u64 { timeout_ms } else { 0i32 }
+        let n = StdioProcSys.bc_read_fd(child.stderr_fd, mut chunk.slice_mut(0u64, 4096u64), wait)
+        if n <= 0i64 {
+            break
+        }
+        let count = n.to_u64()
+        let i: u64 = 0u64
+        while i < count {
+            raw.push(chunk[i])
+            i += 1u64
+        }
+        tries += 1u64
+    }
+    std.text.trim(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+pub fn poll_child_exit(child: ChildProc) -> i32 needs { StdioProcSys } {
+    if child.closed || child.pid <= 0i64 {
+        return -1i32
+    }
+    StdioProcSys.bc_poll_exit(child.pid)
+}
+
+pub fn stop_child(mut child: ChildProc, sig: i32) -> i32 needs { StdioProcSys } {
+    if child.closed {
+        return 0i32
+    }
+    child.closed = true
+    if child.stdin_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stdin_fd)
+        child.stdin_fd = -1i32
+    }
+    if child.stdout_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stdout_fd)
+        child.stdout_fd = -1i32
+    }
+    if child.stderr_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stderr_fd)
+        child.stderr_fd = -1i32
+    }
+    if child.pid > 0i64 {
+        let rc = StdioProcSys.bc_kill_wait(child.pid, sig)
+        child.pid = -1i64
+        return rc
+    }
+    0i32
+}

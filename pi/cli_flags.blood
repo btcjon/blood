@@ -1,0 +1,37 @@
+namespace blood_pi
+
+// pi's checks on flags that pick a session, and what it says when they clash.
+
+fn alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn valid_session_id(id: str) -> bool {
+    if id.is_empty() || !alnum(id.byte(0)) || !alnum(id.byte(id.len() - 1)) { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(alnum(b) || b == 45 || b == 46 || b == 95) { return false }
+    }
+    true
+}
+
+// "" when the combination is allowed.
+pub fn session_flag_error(cfg: CliConfig) -> str {
+    let taken: Vec<str> = []
+    if !cfg.session_open.is_empty() { taken.push("--session") }
+    if cfg.continue_last { taken.push("--continue") }
+    if cfg.resume_session { taken.push("--resume") }
+    if cfg.fork_last {
+        let with_fork: Vec<str> = []
+        for f in taken { with_fork.push(f.clone()) }
+        if cfg.no_session { with_fork.push("--no-session") }
+        if !with_fork.is_empty() { return "--fork cannot be combined with ${std.text.join(with_fork, ", ")}" }
+    }
+    if !cfg.session_id_opt.is_empty() {
+        if !taken.is_empty() { return "--session-id cannot be combined with ${std.text.join(taken, ", ")}" }
+        if !valid_session_id(cfg.session_id_opt) {
+            return "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character"
+        }
+    }
+    ""
+}

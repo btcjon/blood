@@ -1,0 +1,233 @@
+namespace orchestrator
+
+/// Project-level configuration stored at `<workspace_path>/t3.json`.
+@derive(Eq, Show, std.Json)
+pub struct ProjectConfig {
+    pub default_provider: str = "inst-claude-default"
+    pub default_permission_mode: contracts.PermissionMode = .Ask
+    pub setup_script: str = ""
+    pub dev_script: str = ""
+    pub mcp_servers: Vec<str> = Vec.new()
+}
+
+pub fn ProjectConfig.default() -> ProjectConfig {
+    ProjectConfig {
+        default_provider: "inst-claude-default"
+        default_permission_mode: .Ask
+        setup_script: ""
+        dev_script: ""
+        mcp_servers: Vec.new()
+    }
+}
+
+pub fn project_config_path(workspace_path: str) -> str {
+    std.path.join(workspace_path, "t3.json")
+}
+
+pub fn load_project_config(workspace_path: str) -> Option<ProjectConfig> needs { std.sys.Fs } {
+    let path = project_config_path(workspace_path)
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    try {
+        .Some(std.json.decode<ProjectConfig>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+pub fn save_project_config(workspace_path: str, cfg: ProjectConfig) -> str needs { std.sys.Fs } fails { OrchestratorError } {
+    let path = project_config_path(workspace_path)
+    let json = std.json.encode<ProjectConfig>(cfg)
+    try {
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str("$json\n").view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+    path
+}
+
+/// Adds an MCP server declaration to `<workspace_path>/t3.json` (idempotent).
+pub fn mcp_add_server(workspace_path: str, server_name: str) -> ProjectConfig needs { std.sys.Fs } fails { OrchestratorError } {
+    let trimmed = server_name.trim()
+    let cfg = match load_project_config(workspace_path.clone()) {
+        .Some(existing) => existing
+        .None => {
+            // Present but undecodable: refuse rather than overwrite the user's file.
+            let present = try {
+                std.sys.Fs.exists(project_config_path(workspace_path.clone()))?
+            } catch {
+                std.sys.IoError { .. } => fail .PersistenceFailed
+            }
+            if present {
+                fail .PersistenceFailed
+            }
+            ProjectConfig.default()
+        }
+    }
+    if trimmed.len() == 0 {
+        return cfg
+    }
+    let already = false
+    for s in cfg.mcp_servers {
+        if s == trimmed {
+            already = true
+        }
+    }
+    if !already {
+        cfg.mcp_servers.push(trimmed)
+        let _ = save_project_config(workspace_path, cfg.clone())?
+    }
+    cfg
+}
+
+/// Removes an MCP server declaration from `<workspace_path>/t3.json`.
+pub fn mcp_remove_server(workspace_path: str, server_name: str) -> ProjectConfig needs { std.sys.Fs } fails { OrchestratorError } {
+    let trimmed = server_name.trim()
+    let cfg = match load_project_config(workspace_path.clone()) {
+        .Some(existing) => existing
+        .None => return ProjectConfig.default()
+    }
+    let kept: Vec<str> = Vec.new()
+    for s in cfg.mcp_servers {
+        if s != trimmed {
+            kept.push(s.clone())
+        }
+    }
+    cfg.mcp_servers = kept
+    let _ = save_project_config(workspace_path, cfg.clone())?
+    cfg
+}
+
+pub fn format_project_config(workspace_path: str, cfg: ProjectConfig) -> str {
+    let mcps = if cfg.mcp_servers.len() == 0 {
+        "(none)"
+    } else {
+        let joined = ""
+        for i in 0..cfg.mcp_servers.len() {
+            if i > 0 {
+                joined = "$joined, "
+            }
+            joined = "$joined${cfg.mcp_servers[i]}"
+        }
+        joined
+    }
+    "t3.json (${project_config_path(workspace_path)})\nprovider: ${cfg.default_provider}\npermission: ${cfg.default_permission_mode}\nsetup_script: ${cfg.setup_script}\ndev_script: ${cfg.dev_script}\nmcp_servers: $mcps"
+}
+
+/// Real local usage telemetry computed strictly from persisted EventSink state.
+/// Reports observed thread/message/byte counts overall and per provider (no fabricated token/cost estimates).
+pub fn format_usage_summary(sink: EventSink) -> str {
+    let total_threads = sink.projections.len()
+    let total_events = sink.events.len()
+    let user_msgs: u64 = 0
+    let asst_msgs: u64 = 0
+    let total_bytes: u64 = 0
+
+    let prov_ids: Vec<str> = Vec.new()
+    let prov_msgs: Vec<u64> = Vec.new()
+    let prov_bytes: Vec<u64> = Vec.new()
+
+    for m in sink.messages {
+        match m.role {
+            .User => user_msgs = user_msgs + 1
+            .Assistant => asst_msgs = asst_msgs + 1
+            .System => ()
+        }
+        let mlen = m.content.len()
+        total_bytes = total_bytes + mlen
+        let pid = if m.provider_instance_id.len() > 0 { m.provider_instance_id.clone() } else { "unknown" }
+        let found = false
+        for i in 0..prov_ids.len() {
+            if prov_ids[i] == pid {
+                prov_msgs[i] = prov_msgs[i] + 1
+                prov_bytes[i] = prov_bytes[i] + mlen
+                found = true
+            }
+        }
+        if !found {
+            prov_ids.push(pid)
+            prov_msgs.push(1)
+            prov_bytes.push(mlen)
+        }
+    }
+    let out = "Local Usage Telemetry (observed from EventSink)\n"
+    out = "${out}threads=$total_threads  events=$total_events  user_msgs=$user_msgs  assistant_msgs=$asst_msgs  msg_bytes=$total_bytes\n"
+    if prov_ids.len() > 0 {
+        out = "${out}per-provider:\n"
+        for i in 0..prov_ids.len() {
+            out = "${out}  ${prov_ids[i]}  msgs=${prov_msgs[i]}  bytes=${prov_bytes[i]}\n"
+        }
+    }
+    out = "${out}(No provider token/cost billing API connected; byte counts reflect persisted messages only.)"
+    out
+}
+
+test "t3.json project config saves, reloads, and manages mcp_servers idempotently" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-t3-config-test"
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = std.sys.Fs.remove(std.path.join(dir, "t3.json"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let mcps: Vec<str> = Vec.new()
+        mcps.push("filesystem")
+        mcps.push("git")
+        let cfg = ProjectConfig {
+            default_provider: "inst-codex-default"
+            default_permission_mode: .AutoEdit
+            setup_script: "npm install"
+            dev_script: "npm test"
+            mcp_servers: mcps
+        }
+        let _ = save_project_config(dir, cfg)?
+        let _ = mcp_add_server(dir, "filesystem")?
+        let _ = mcp_add_server(dir, "sqlite")?
+        let after_add = load_project_config(dir)
+        let .Some(loaded) = after_add else {
+            assert false
+            return
+        }
+        assert loaded.default_provider == "inst-codex-default"
+        assert loaded.default_permission_mode == .AutoEdit
+        assert loaded.mcp_servers.len() == 3
+        let after_rm = mcp_remove_server(dir, "git")?
+        assert after_rm.mcp_servers.len() == 2
+        assert format_project_config(dir, after_rm).contains("filesystem, sqlite")
+        assert !format_project_config(dir, after_rm).contains("git")
+    }
+}
+
+test "format_usage_summary reflects real persisted message counts and per-provider totals" {
+    let sink = EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "u-1"
+        thread_id: "thr-u"
+        workspace_path: "."
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "u-2"
+        thread_id: "thr-u"
+        body: "hello"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordAssistantMessage {
+        command_id: "u-3"
+        thread_id: "thr-u"
+        provider_instance_id: "inst-codex-default"
+        body: "world!"
+    })?
+    let summary = format_usage_summary(sink)
+    assert summary.contains("threads=1")
+    assert summary.contains("user_msgs=1")
+    assert summary.contains("assistant_msgs=1")
+    assert summary.contains("msg_bytes=11")
+    assert summary.contains("inst-claude-default  msgs=1  bytes=5")
+    assert summary.contains("inst-codex-default  msgs=1  bytes=6")
+}

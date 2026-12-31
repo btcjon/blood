@@ -1,0 +1,616 @@
+// blood-codex: independent Blood client for official Codex app-server (stdio JSON-RPC)
+// and official `codex exec --json`. Official Codex owns auth, tools, sandboxing, and approvals.
+
+priv fn proc_error_text(err: ProcError) -> str {
+    match err {
+        ProcError.SpawnFailed { detail } => detail.clone()
+        ProcError.Io { detail } => detail.clone()
+    }
+}
+
+// stdin and stderr are shared with `codex exec`, so piped input becomes its `<stdin>` block
+// and its diagnostics reach the user exactly as they would without this wrapper.
+priv fn run_exec_headless(argv: [str], cwd: str) -> u8 needs { StdioProcSys, std.sys.Stdio } {
+    let child = spawn_child_with(argv, cwd, SPAWN_INHERIT_STDIN_STDERR) catch {
+        err => {
+            let msg = proc_error_text(err)
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        }
+    }
+
+    let turn_failed = false
+    let saw_error = false
+    let saw_turn_completed = false
+    let last_error = ""
+    while true {
+        match read_child_line(mut child, 500i32) {
+            ReadLine.Timeout => {}
+            ReadLine.Eof => break
+            ReadLine.Err { detail } => {
+                std.sys.Stdio.eprintln("Error: $detail")
+                turn_failed = true
+                break
+            }
+            ReadLine.Line { text } => {
+                match parse_exec_line(text) {
+                    ExecEvent.ThreadStarted { thread_id } => {
+                        std.sys.Stdio.eprintln("[thread] $thread_id")
+                    }
+                    ExecEvent.AgentMessage { text: msg } => {
+                        std.sys.Stdio.write_out("$msg\n") catch { _ => {} }
+                    }
+                    ExecEvent.Reasoning { text: r } => {
+                        if std.text.len(r) > 0u64 {
+                            std.sys.Stdio.eprintln("[reasoning] $r")
+                        }
+                    }
+                    ExecEvent.CommandStarted { command } => {
+                        std.sys.Stdio.eprintln("[cmd start] $command")
+                    }
+                    ExecEvent.CommandCompleted { command, status } => {
+                        std.sys.Stdio.eprintln("[cmd $status] $command")
+                    }
+                    ExecEvent.FileChange { summary, status } => {
+                        std.sys.Stdio.eprintln("[file $status] $summary")
+                    }
+                    ExecEvent.McpToolCall { summary, status } => {
+                        std.sys.Stdio.eprintln("[mcp $status] $summary")
+                    }
+                    ExecEvent.TurnCompleted { input_tokens, output_tokens } => {
+                        saw_turn_completed = true
+                        std.sys.Stdio.eprintln("[usage] in=$input_tokens out=$output_tokens")
+                    }
+                    ExecEvent.TurnFailed { message } => {
+                        if message != last_error {
+                            std.sys.Stdio.eprintln("Error: $message")
+                        }
+                        turn_failed = true
+                    }
+                    ExecEvent.ErrorEvent { message } => {
+                        std.sys.Stdio.eprintln("Error: $message")
+                        last_error = message
+                        saw_error = true
+                    }
+                    ExecEvent.WarningEvent { message } => {
+                        std.sys.Stdio.eprintln("Warning: $message")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let exit_rc = stop_child(mut child, 0i32)
+    if exit_rc > 0i32 && exit_rc < 256i32 {
+        return exit_rc.to_u8()
+    }
+    // A stream error that the turn recovered from (e.g. a reconnect) is not a failure.
+    if exit_rc != 0i32 || turn_failed || (saw_error && !saw_turn_completed) {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn wait_rpc_response_headless(
+    mut child: ChildProc,
+    target_id: u64,
+    timeout_iters: u64
+) -> Option<RpcFrame> needs { StdioProcSys } {
+    let want = "$target_id"
+    let iter: u64 = 0u64
+    while iter < timeout_iters {
+        match read_child_line(mut child, 100i32) {
+            ReadLine.Line { text } => {
+                match parse_rpc_frame(text) {
+                    RpcFrame.Response { id, ok, line, error_msg } => {
+                        if id == want {
+                            return .Some(RpcFrame.Response { id: id, ok: ok, line: line, error_msg: error_msg })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ReadLine.Timeout => {
+                iter += 1u64
+            }
+            ReadLine.Eof => return .None
+            ReadLine.Err { .. } => return .None
+        }
+    }
+    .None
+}
+
+priv fn run_app_server_headless(
+    opts: TuiOptions,
+    prompt: str,
+    deny_approvals: bool,
+    cancel_after_delta: bool
+) -> u8 needs { StdioProcSys, std.sys.Stdio } {
+    let argv = with_codex_opts(app_server_argv(opts.codex_bin).view_of(), opts.codex_opts.view_of())
+    let child = spawn_child(argv.view_of(), opts.cwd) catch {
+        err => {
+            let msg = match err {
+                ProcError.SpawnFailed { detail } => detail.clone()
+                ProcError.Io { detail } => detail
+            }
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1u8
+        }
+    }
+
+    let next_id: u64 = 1u64
+    let init_id = next_id
+    next_id += 1u64
+    if !write_child_line(child, encode_initialize(init_id)) {
+        let _ = stop_child(mut child, SIG_TERM)
+        std.sys.Stdio.eprintln("Error: failed to send initialize to app-server")
+        return 1u8
+    }
+    match wait_rpc_response_headless(mut child, init_id, 50u64) {
+        .Some(RpcFrame.Response { ok, error_msg, .. }) => {
+            if !ok {
+                let _ = stop_child(mut child, SIG_TERM)
+                std.sys.Stdio.eprintln("Error: initialize failed: $error_msg")
+                return 1u8
+            }
+        }
+        _ => {
+            let err_tail = drain_child_stderr(child, 50i32)
+            let _ = stop_child(mut child, SIG_TERM)
+            std.sys.Stdio.eprintln("Error: no initialize response from app-server. $err_tail")
+            return 1u8
+        }
+    }
+    let _ = write_child_line(child, encode_initialized())
+
+    let target_resume_id = opts.resume_id.clone()
+    if std.text.len(target_resume_id) == 0u64 && opts.resume_last {
+        let list_req = next_id
+        next_id += 1u64
+        if write_child_line(child, encode_thread_list_latest(list_req, opts.cwd)) {
+            match wait_rpc_response_headless(mut child, list_req, 30u64) {
+                .Some(RpcFrame.Response { ok, line, .. }) => {
+                    if ok {
+                        target_resume_id = extract_first_thread_id(line)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let tid_req = next_id
+    next_id += 1u64
+    let eff_policy = if opts.auto_approve { policy_for_auto_approve(opts.approval_policy) } else { opts.approval_policy.clone() }
+    let start_msg = if std.text.len(target_resume_id) > 0u64 {
+        encode_thread_resume(tid_req, target_resume_id, opts.cwd, opts.model, sandbox_label(opts.sandbox), eff_policy)
+    } else {
+        encode_thread_start(tid_req, opts.cwd, opts.model, sandbox_label(opts.sandbox), eff_policy)
+    }
+    if !write_child_line(child, start_msg) {
+        let _ = stop_child(mut child, SIG_TERM)
+        std.sys.Stdio.eprintln("Error: failed to send thread start/resume")
+        return 1u8
+    }
+    let thread_id = ""
+    match wait_rpc_response_headless(mut child, tid_req, 600u64) {
+        .Some(RpcFrame.Response { ok, line, error_msg, .. }) => {
+            if !ok {
+                let _ = stop_child(mut child, SIG_TERM)
+                std.sys.Stdio.eprintln("Error: thread open failed: $error_msg")
+                return 1u8
+            }
+            thread_id = extract_thread_id(line)
+        }
+        _ => {
+            let _ = stop_child(mut child, SIG_TERM)
+            std.sys.Stdio.eprintln("Error: timed out waiting for thread start/resume")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.eprintln("[thread] $thread_id")
+
+    let turn_model = opts.model.clone()
+    let turn_req_id = next_id
+    next_id += 1u64
+    if !write_child_line(child, with_images(encode_turn_start(turn_req_id, thread_id, prompt, turn_model, opts.reasoning_effort), opts.images.view_of())) {
+        let _ = stop_child(mut child, SIG_TERM)
+        std.sys.Stdio.eprintln("Error: failed to send turn/start")
+        return 1u8
+    }
+
+    let active_turn_id = ""
+    let sent_cancel = false
+    let rc: u8 = 0u8
+    let done = false
+    let in_total: u64 = 0u64
+    let out_total: u64 = 0u64
+    let last_error = ""
+    // No idle deadline: models can think, and tools can run, for a long time without output.
+    while !done {
+        match read_child_line(mut child, 100i32) {
+            ReadLine.Timeout => {}
+            ReadLine.Eof => {
+                std.sys.Stdio.eprintln("Error: app-server closed stream unexpectedly")
+                rc = 1u8
+                done = true
+            }
+            ReadLine.Err { detail } => {
+                std.sys.Stdio.eprintln("Error: $detail")
+                rc = 1u8
+                done = true
+            }
+            ReadLine.Line { text } => {
+                match parse_rpc_frame(text) {
+                    RpcFrame.Response { id, ok, line, error_msg } => {
+                        if id == "$turn_req_id" {
+                            if ok {
+                                let tid = extract_turn_id(line)
+                                if std.text.len(tid) > 0u64 {
+                                    active_turn_id = tid
+                                }
+                            } else {
+                                std.sys.Stdio.eprintln("Error: turn/start failed: $error_msg")
+                                rc = 1u8
+                                done = true
+                            }
+                        }
+                    }
+                    RpcFrame.ServerRequest { id, method, line } => {
+                        match parse_server_request_event(id, method, line) {
+                            .Some(ServerEvent.ApprovalRequired { id: rid, kind, summary, .. }) => {
+                                let decision = if deny_approvals { "decline" } else if opts.auto_approve { "accept" } else { "decline" }
+                                std.sys.Stdio.eprintln("[approval:$decision] $kind $summary")
+                                let _ = write_child_line(child, encode_approval_response(rid, decision))
+                            }
+                            .Some(ServerEvent.PermissionsRequired { id: rid, summary, granted_json, .. }) => {
+                                if opts.auto_approve && !deny_approvals {
+                                    std.sys.Stdio.eprintln("[permissions:granted] $summary")
+                                    let _ = write_child_line(child, encode_permissions_response(rid, granted_json, "turn"))
+                                } else {
+                                    std.sys.Stdio.eprintln("[permissions:empty] $summary")
+                                    let _ = write_child_line(child, encode_permissions_response(rid, "{}", "turn"))
+                                }
+                            }
+                            .Some(ServerEvent.McpElicitationRequired { id: rid, server_name, .. }) => {
+                                std.sys.Stdio.eprintln("[mcp-elicitation:decline] $server_name")
+                                let _ = write_child_line(child, encode_mcp_elicitation_decline(rid))
+                            }
+                            .Some(ServerEvent.UserInputRequired { id: rid, question_id, .. }) => {
+                                std.sys.Stdio.eprintln("[user-input:empty] $question_id")
+                                let _ = write_child_line(child, encode_user_input_response(rid, "", ""))
+                            }
+                            .Some(ServerEvent.UnknownServerRequest { id: rid, method: req_method }) => {
+                                std.sys.Stdio.eprintln("[unsupported-request:-32601] $req_method")
+                                let _ = write_child_line(child, encode_method_not_found(rid, req_method))
+                            }
+                            _ => {}
+                        }
+                    }
+                    RpcFrame.Notification { method, line } => {
+                        match parse_notification_event(method, line) {
+                            .Some(ServerEvent.AgentDelta { text: d }) => {
+                                std.sys.Stdio.write_out(d) catch { _ => {} }
+                                if cancel_after_delta && !sent_cancel {
+                                    sent_cancel = true
+                                    let int_id = next_id
+                                    next_id += 1u64
+                                    std.sys.Stdio.eprintln("\n[interrupt] sending turn/interrupt")
+                                    let _ = write_child_line(child, encode_turn_interrupt(int_id, thread_id, active_turn_id))
+                                }
+                            }
+                            .Some(ServerEvent.ReasoningDelta { text: d }) => {
+                                std.sys.Stdio.eprintln("[reasoning] $d")
+                            }
+                            .Some(ServerEvent.CommandOutputDelta { text: d }) => {
+                                std.sys.Stdio.eprintln("[cmd-out] $d")
+                            }
+                            .Some(ServerEvent.ItemStarted { summary, .. }) => {
+                                std.sys.Stdio.eprintln("[item start] $summary")
+                            }
+                            .Some(ServerEvent.ItemCompleted { item_type, summary, status, .. }) => {
+                                if item_type != "agentMessage" && item_type != "userMessage" && item_type != "reasoning" {
+                                    std.sys.Stdio.eprintln("[item $status] $summary")
+                                }
+                            }
+                            .Some(ServerEvent.TurnCompleted { input_tokens, output_tokens, .. }) => {
+                                std.sys.Stdio.write_out("\n") catch { _ => {} }
+                                let in_shown = if in_total > 0u64 { in_total } else { input_tokens }
+                                let out_shown = if out_total > 0u64 { out_total } else { output_tokens }
+                                std.sys.Stdio.eprintln("[usage] in=$in_shown out=$out_shown")
+                                done = true
+                            }
+                            .Some(ServerEvent.ReviewDenied { summary, .. }) => {
+                                std.sys.Stdio.eprintln("[auto-review:denied] $summary")
+                            }
+                            .Some(ServerEvent.TokenTotals { input_tokens, output_tokens }) => {
+                                in_total = input_tokens
+                                out_total = output_tokens
+                            }
+                            .Some(ServerEvent.TurnFailed { message }) => {
+                                if message != last_error {
+                                    std.sys.Stdio.eprintln("\nError: $message")
+                                }
+                                rc = 1u8
+                                done = true
+                            }
+                            .Some(ServerEvent.TurnCancelled) => {
+                                std.sys.Stdio.eprintln("\n[cancelled]")
+                                done = true
+                            }
+                            .Some(ServerEvent.ServerError { message }) => {
+                                // turn/completed carries the outcome; this may be a retried stream error.
+                                std.sys.Stdio.eprintln("\nError: $message")
+                                last_error = message
+                            }
+                            _ => {}
+                        }
+                    }
+                    RpcFrame.Invalid { .. } => {}
+                }
+            }
+        }
+    }
+
+    let _ = stop_child(mut child, SIG_TERM)
+    rc
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        StdioProcSys
+    } {
+        let raw = std.os.args()
+        let here = process_cwd()
+        match parse_args(raw.view_of()) {
+            Parsed.Bad { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                2u8
+            }
+            Parsed.Official { args, codex_bin } => {
+                let full: Vec<str> = [codex_path(codex_bin, here)]
+                for a in args { full.push(a.clone()) }
+                let rc = run_interactive_child(full.view_of(), here)
+                if rc >= 0i32 && rc < 256i32 { rc.to_u8() } else { 1u8 }
+            }
+            Parsed.Ours { args, codex_opts, images } => run_ours(args, codex_opts, images, here),
+        }
+    }
+}
+
+priv fn codex_path(flag: str, here: str) -> str needs { std.sys.Env } {
+    let codex_raw = if std.text.len(flag) > 0u64 {
+        flag.clone()
+    } else {
+        std.sys.Env.var_non_empty("BLOOD_CODEX_BIN") ?? DEFAULT_CODEX_BIN.clone()
+    }
+    // A relative path is relative to the caller's directory, not to -C.
+    if std.text.contains(codex_raw, "/") { resolve_path(here, codex_raw) } else { codex_raw }
+}
+
+priv fn run_ours(args: CliArgs, codex_opts: Vec<str>, images: Vec<str>, here: str) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, StdioProcSys
+} {
+            if args.help {
+                std.sys.Stdio.write_out(cli_help_text()) catch { _ => {} }
+                return 0u8
+            }
+            if args.version {
+                std.sys.Stdio.write_out("blood-codex 0.2.0\n") catch { _ => {} }
+                return 0u8
+            }
+            let image_paths: Vec<str> = []
+            for p in images {
+                let full = resolve_path(here, p)
+                let found = std.sys.Fs.exists(full) catch { _ => false }
+                if !found {
+                    std.sys.Stdio.eprintln("Error: image not found: $full")
+                    return 1u8
+                }
+                image_paths.push(full)
+            }
+            let cwd = if std.text.len(args.cwd) > 0u64 {
+                resolve_path(here, args.cwd)
+            } else {
+                here.clone()
+            }
+            if !is_directory(cwd) {
+                std.sys.Stdio.eprintln("Error: working directory does not exist: $cwd")
+                return 1u8
+            }
+
+            let one_shot = if args.prompt.is_empty() && !args.mode.is_empty() && args.mode != "tui" { args.initial_prompt.clone() } else { args.prompt.clone() }
+            let eff_mode = if std.text.len(args.mode) > 0u64 {
+                args.mode.clone()
+            } else if std.text.len(one_shot) > 0u64 {
+                "exec"
+            } else {
+                "tui"
+            }
+            if eff_mode != "tui" && eff_mode != "exec" && eff_mode != "app-server" {
+                std.sys.Stdio.eprintln("Error: invalid --mode `$eff_mode`. Choose: tui | exec | app-server.")
+                return 2u8
+            }
+            if std.text.len(args.sandbox) > 0u64 && args.sandbox != "read-only" && args.sandbox != "workspace-write" && args.sandbox != "danger-full-access" {
+                std.sys.Stdio.eprintln("Error: invalid --sandbox `${args.sandbox}`. Choose: read-only | workspace-write | danger-full-access.")
+                return 2u8
+            }
+            if std.text.len(args.approval_policy) > 0u64 && !is_approval_policy(args.approval_policy) {
+                std.sys.Stdio.eprintln("Error: invalid --approval-policy `${args.approval_policy}`. Choose: on-request | never | untrusted.")
+                return 2u8
+            }
+            if eff_mode == "exec" && (args.auto_approve || args.deny_approvals || args.cancel_after_delta) {
+                std.sys.Stdio.eprintln("Error: --auto-approve, --deny-approvals and --cancel-after-delta need --mode app-server or the TUI; `codex exec` cannot answer approval requests.")
+                return 2u8
+            }
+            if args.auto_approve && args.deny_approvals {
+                std.sys.Stdio.eprintln("Error: --auto-approve cannot be used with --deny-approvals.")
+                return 2u8
+            }
+
+            let codex_bin = codex_path(args.codex_bin, here)
+
+            if eff_mode == "exec" {
+                // Without -p, piped stdin is the prompt, as with `codex exec`.
+                let prompt = if std.text.len(one_shot) > 0u64 {
+                    one_shot.clone()
+                } else if !fd_is_tty(0i32) {
+                    "-"
+                } else {
+                    std.sys.Stdio.eprintln("Error: --mode exec requires --prompt <text> or piped stdin")
+                    return 2u8
+                }
+                // Only explicit flags are forwarded; `codex exec` reads its own config.
+                let argv = build_exec_argv_full(codex_bin, args.model, args.reasoning_effort, args.sandbox, args.approval_policy, cwd, args.resume_id, args.resume_last, prompt)
+                for p in image_paths { argv.push("--image=$p") }
+                // Codex-wide options go right after the program name.
+                argv = with_codex_opts(argv.view_of(), codex_opts.view_of())
+                if args.skip_git_repo_check {
+                    // An option, so it has to sit right after `--json`, ahead of the positionals.
+                    let full: Vec<str> = []
+                    let i: u64 = 0u64
+                    while i < argv.len() {
+                        full.push(argv[i].clone())
+                        if argv[i] == "--json" {
+                            full.push("--skip-git-repo-check")
+                        }
+                        i += 1u64
+                    }
+                    return run_exec_headless(full.view_of(), cwd)
+                }
+                return run_exec_headless(argv.view_of(), cwd)
+            }
+
+            // Only `codex exec` accepts `--profile`; elsewhere its settings go in as `-c`.
+            let codex_opts = if eff_mode == "exec" {
+                codex_opts
+            } else {
+                let expanded: Vec<str> = []
+                let rest: Vec<str> = []
+                let i: u64 = 0u64
+                while i < codex_opts.len() {
+                    if codex_opts[i] == "--profile" && i + 1u64 < codex_opts.len() {
+                        let name = codex_opts[i + 1u64].clone()
+                        let base = default_config_path()
+                        let path = "${base[0u64..base.len() - 11u64]}$name.config.toml"
+                        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+                        if text.is_empty() {
+                            std.sys.Stdio.eprintln("Error: profile not found: $path")
+                            return 1u8
+                        }
+                        for o in profile_overrides(text) { expanded.push(o.clone()) }
+                        i += 2u64
+                        continue
+                    }
+                    rest.push(codex_opts[i].clone())
+                    i += 1u64
+                }
+                for o in rest { expanded.push(o.clone()) }
+                expanded
+            }
+            let config_path = default_config_path()
+            let config_raw = std.sys.Fs.read_text(config_path) catch { _ => "" }
+            let overrides = override_lines(codex_opts.view_of())
+
+            // Unset model and effort stay empty so Codex picks its own defaults.
+            let model = if std.text.len(args.model) > 0u64 {
+                args.model.clone()
+            } else {
+                config_value(overrides, config_raw, "model") ?? ""
+            }
+            let reasoning_effort = if std.text.len(args.reasoning_effort) > 0u64 {
+                args.reasoning_effort.clone()
+            } else {
+                config_value(overrides, config_raw, "model_reasoning_effort") ?? ""
+            }
+            let sandbox_raw = if std.text.len(args.sandbox) > 0u64 {
+                args.sandbox.clone()
+            } else {
+                config_value(overrides, config_raw, "sandbox_mode") ?? "workspace-write"
+            }
+            let config_policy = config_value(overrides, config_raw, "approval_policy") ?? "on-request"
+            let approval_policy = if std.text.len(args.approval_policy) > 0u64 {
+                args.approval_policy.clone()
+            } else if is_approval_policy(config_policy) {
+                config_policy
+            } else {
+                // A form only Codex understands (e.g. a granular table): let Codex apply it.
+                ""
+            }
+
+            let sandbox = parse_sandbox_mode(sandbox_raw)
+            let docs_present = has_project_instructions(cwd)
+            let opts = TuiOptions {
+                codex_bin: codex_bin.clone()
+                model: model.clone()
+                reasoning_effort: reasoning_effort.clone()
+                cwd: cwd.clone()
+                approval_policy: approval_policy
+                auto_approve: args.auto_approve
+                sandbox: sandbox.clone()
+                alt_screen: !args.no_alt_screen
+                resume_id: args.resume_id.clone()
+                resume_last: args.resume_last
+                has_project_docs: docs_present
+                codex_opts: codex_opts.clone()
+                images: image_paths.clone()
+                initial_prompt: args.initial_prompt.clone()
+            }
+
+            if eff_mode == "app-server" {
+                let piped = read_piped_stdin()
+                let prompt = if one_shot == "-" || std.text.len(one_shot) == 0u64 {
+                    piped
+                } else if std.text.len(piped) > 0u64 {
+                    // Same framing `codex exec` uses for a prompt plus piped input.
+                    let nl = if std.text.ends_with(piped, "\n") { "" } else { "\n" }
+                    "${one_shot}\n\n<stdin>\n$piped$nl</stdin>"
+                } else {
+                    one_shot.clone()
+                }
+                if std.text.len(prompt) == 0u64 {
+                    std.sys.Stdio.eprintln("Error: --mode app-server requires --prompt <text> or piped stdin")
+                    return 2u8
+                }
+                return run_app_server_headless(opts, prompt, args.deny_approvals, args.cancel_after_delta)
+            }
+
+            if !fd_is_tty(0i32) {
+                std.sys.Stdio.eprintln("Error: stdin is not a terminal")
+                return 1u8
+            }
+            if !fd_is_tty(1i32) {
+                std.sys.Stdio.eprintln("Error: stdout is not a terminal")
+                return 1u8
+            }
+            let res = run_tui_with_handoff(opts)
+            match res.handoff {
+                .Some(ho) => {
+                    if std.text.len(ho.note) > 0u64 {
+                        std.sys.Stdio.eprintln(ho.note)
+                    }
+                    let rc = run_interactive_child(ho.args.view_of(), ho.cwd)
+                    if rc == 0i32 { 0u8 } else { 1u8 }
+                }
+                .None => {
+                    if res.exit_code == 0i32 { 0u8 } else { 1u8 }
+                }
+            }
+}
+
+priv fn is_approval_policy(value: str) -> bool {
+    value == "on-request" || value == "never" || value == "untrusted"
+}
+
+priv fn config_value(overrides: str, config: str, key: str) -> Option<str> {
+    if read_config_value(overrides, key) is .Some(found) { return .Some(found) }
+    read_config_value(config, key)
+}

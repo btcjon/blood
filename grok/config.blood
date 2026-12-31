@@ -1,0 +1,246 @@
+namespace blood_pi
+
+// `blood-pi config`: turn skills and prompt templates on or off, saved the way
+// pi saves them ("+path" / "-path" entries in settings.json).
+
+pub struct ResourceItem {
+    pub kind: str,
+    pub rel: str,
+    pub path: str,
+    pub enabled: bool = true,
+}
+
+pub fn scope_dir(agent_dir: str, cwd: str, local: bool) -> str {
+    if local { std.path.join(cwd, ".pi") } else { agent_dir.clone() }
+}
+
+pub fn read_settings_doc(dir: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(dir, "settings.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+}
+
+pub fn settings_list(raw: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return out }
+    let .Some(v) = doc.get_view(key) else { return out }
+    let i: u64 = 0
+    while v.at_view(i) is .Some(e) {
+        if e.as_str() is .Some(t) { out.push(t.clone()) }
+        i += 1
+    }
+    out
+}
+
+fn base_name(path: str) -> str {
+    let rest = path.clone()
+    while true {
+        let at = rest.find("/") catch { NotFound { .. } => break }
+        rest = rest[(at + 1)..rest.len()].clone()
+    }
+    rest
+}
+
+// pi's rules: "!glob" excludes, then "+exact" restores, then "-exact" removes.
+pub fn enabled_by_patterns(patterns: [str], rel: str) -> bool {
+    let parent = if rel.ends_with("/SKILL.md") { rel[0..(rel.len() - 9)].clone() } else { rel.clone() }
+    let enabled = true
+    for p in patterns {
+        if p.starts_with("!") {
+            let glob = p[1..p.len()].clone()
+            if match_glob_ci(rel, glob) || match_glob_ci(parent, glob) || match_glob_ci(base_name(rel), glob) { enabled = false }
+        }
+    }
+    for p in patterns {
+        if p.starts_with("+") && (p[1..p.len()] == rel || p[1..p.len()] == parent) { enabled = true }
+    }
+    for p in patterns {
+        if p.starts_with("-") && (p[1..p.len()] == rel || p[1..p.len()] == parent) { enabled = false }
+    }
+    enabled
+}
+
+// The settings for the scope that owns this file decide whether it is loaded.
+fn path_enabled(path: str, kind: str, agent_dir: str, cwd: str) -> bool needs { std.sys.Fs } {
+    for local in [false, true] {
+        let dir = scope_dir(agent_dir, cwd, local)
+        if dir.is_empty() { continue }
+        let prefix = "$dir/"
+        if path.starts_with(prefix) {
+            let rel = path[prefix.len()..path.len()].clone()
+            return enabled_by_patterns(settings_list(read_settings_doc(dir), kind).view_of(), rel)
+        }
+    }
+    true
+}
+
+pub fn drop_disabled_resources(mut s: AppState) needs { std.sys.Fs } {
+    let skills: Vec<SkillEntry> = []
+    for k in s.skills {
+        if path_enabled(k.path.clone(), "skills", s.agent_dir.clone(), s.cwd.clone()) { skills.push(k.clone()) }
+    }
+    s.skills = skills
+    let prompts: Vec<PromptTemplate> = []
+    for t in s.prompt_templates {
+        if path_enabled(t.path.clone(), "prompts", s.agent_dir.clone(), s.cwd.clone()) { prompts.push(t.clone()) }
+    }
+    s.prompt_templates = prompts
+}
+
+pub fn list_resources(agent_dir: str, cwd: str, local: bool) -> Vec<ResourceItem> needs { std.sys.Fs } {
+    let dir = scope_dir(agent_dir, cwd, local)
+    let out: Vec<ResourceItem> = []
+    let raw = read_settings_doc(dir)
+    let prefix = "$dir/"
+    let skills: Vec<SkillEntry> = []
+    scan_skills_path(std.path.join(dir, "skills"), mut skills)
+    for k in skills {
+        if k.path.starts_with(prefix) {
+            let rel = k.path[prefix.len()..k.path.len()].clone()
+            let on = enabled_by_patterns(settings_list(raw, "skills").view_of(), rel)
+            out.push(ResourceItem { kind: "skills", rel: rel, path: k.path.clone(), enabled: on })
+        }
+    }
+    let prompts: Vec<PromptTemplate> = []
+    scan_templates_path(std.path.join(dir, "prompts"), mut prompts)
+    for t in prompts {
+        if t.path.starts_with(prefix) {
+            let rel = t.path[prefix.len()..t.path.len()].clone()
+            let on = enabled_by_patterns(settings_list(raw, "prompts").view_of(), rel)
+            out.push(ResourceItem { kind: "prompts", rel: rel, path: t.path.clone(), enabled: on })
+        }
+    }
+    out
+}
+
+pub fn json_string(text: str) -> str {
+    std.json.encode<std.json.Value>(.Str { value: text.clone() })
+}
+
+// Replace one list in settings.json (items are JSON text) and keep every other member.
+pub fn write_settings_list(dir: str, key: str, items: [str]) -> bool needs { std.sys.Fs } {
+    let raw = read_settings_doc(dir)
+    let list = "["
+    for i in 0..items.len() {
+        if i > 0 { list.push(",") }
+        list.push(items[i].clone())
+    }
+    list.push("]")
+    let out = "{"
+    let written = false
+    let first = true
+    if !raw.trim().is_empty() {
+        let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+        for name in object_keys(doc.clone()) {
+            if name == key && written { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("\n  ${json_string(name.clone())}: ")
+            if name == key {
+                out.push(list)
+                written = true
+            } else if doc.get_view(name) is .Some(v) {
+                out.push(std.json.encode<std.json.Value>(v.to_owned()))
+            }
+        }
+    }
+    if !written {
+        if !first { out.push(",") }
+        out.push("\n  ${json_string(key)}: $list")
+    }
+    out.push("\n}\n")
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.write_text(std.path.join(dir, "settings.json"), out) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+pub fn set_resource_enabled(agent_dir: str, cwd: str, local: bool, kind: str, rel: str, enabled: bool) -> bool needs { std.sys.Fs } {
+    let dir = scope_dir(agent_dir, cwd, local)
+    let entries: Vec<str> = []
+    for p in settings_list(read_settings_doc(dir), kind) {
+        if p != "+$rel" && p != "-$rel" { entries.push(json_string(p.clone())) }
+    }
+    entries.push(json_string(if enabled { "+$rel" } else { "-$rel" }))
+    write_settings_list(dir, kind, entries.view_of())
+}
+
+fn config_frame(items: [ResourceItem], at: u64, local: bool, note: str) -> str {
+    let out = "$CLEAR_SCREEN"
+    let scope = if local { "project (.pi)" } else { "global" }
+    out.push("Resources · $scope\r\n↑/↓ move · space on/off · tab scope · q quit\r\n\r\n")
+    if items.is_empty() { out.push("  No skills or prompt templates in this scope.\r\n") }
+    let from: u64 = if at > 15 { at - 15 } else { 0 }
+    for i in from..items.len() {
+        if i >= from + 18 { break }
+        let mark = if i == at { ">" } else { " " }
+        let box = if items[i].enabled { "[x]" } else { "[ ]" }
+        out.push("$mark $box ${items[i].rel}\r\n")
+    }
+    if !note.is_empty() { out.push("\r\n$note\r\n") }
+    out
+}
+
+fn config_loop(agent_dir: str, cwd: str, start_local: bool) needs { StdioProcSys, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let local = start_local
+    let items = list_resources(agent_dir, cwd, local)
+    let at: u64 = 0
+    let note = ""
+    write_stdout(config_frame(items.view_of(), at, local, note))?
+    while true {
+        let bytes: Vec<u8> = []
+        match read_tty_poll(100i32) {
+            .Eof => return,
+            .Timeout => continue,
+            .Data { bytes: got } => { bytes = got }
+        }
+        for key in decode_keys(bytes.view_of()) {
+            match key {
+                .Up => { if at > 0 { at -= 1 } }
+                .Down => { if at + 1 < items.len() { at += 1 } }
+                .Tab => {
+                    local = !local
+                    items = list_resources(agent_dir, cwd, local)
+                    at = 0
+                }
+                .Char { ch } => {
+                    if ch == "q" { return }
+                    if ch == " " && at < items.len() {
+                        let kind = items[at].kind.clone()
+                        let rel = items[at].rel.clone()
+                        let next = !items[at].enabled
+                        note = if set_resource_enabled(agent_dir, cwd, local, kind, rel, next) { "" } else { "Could not save settings.json" }
+                        items = list_resources(agent_dir, cwd, local)
+                    }
+                }
+                .Escape | .CtrlC | .CtrlD => return,
+                _ => (),
+            }
+        }
+        write_stdout(config_frame(items.view_of(), at, local, note))?
+    }
+}
+
+pub fn run_config_screen(agent_dir: str, cwd: str, local: bool) -> Result<(), str> needs { StdioProcSys, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+    let fd = std.os.from_raw(0)
+    let mode_res: Result<std.sys.TtyMode, std.sys.IoError> = try {
+        Result.Ok(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = std.os.into_raw(move fd)
+    let saved = match mode_res {
+        .Ok(m) => m,
+        .Err(_) => return .Err("could not set up the terminal"),
+    }
+    defer {
+        let restore_fd = std.os.from_raw(0)
+        let _ = std.sys.Tty.restore(restore_fd, saved) catch { std.sys.IoError { .. } => () }
+        let _ = std.os.into_raw(move restore_fd)
+        let _ = write_stdout("$CURSOR_SHOW$ALT_SCREEN_OFF") catch { std.sys.IoError { .. } => () }
+    }
+    let _ = write_stdout(ALT_SCREEN_ON) catch { std.sys.IoError { .. } => return .Err("terminal write failed") }
+    config_loop(agent_dir, cwd, local) catch { std.sys.IoError { .. } => return .Err("terminal error") }
+    .Ok(())
+}

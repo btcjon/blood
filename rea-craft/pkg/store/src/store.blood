@@ -1,0 +1,326 @@
+namespace store
+
+@derive(sql.Row)
+pub struct IndexSummaryRow {
+    target: str,
+    mode: str,
+    phase: str,
+    evidence_count: i64,
+    unknown_count: i64,
+    check_count: i64,
+}
+
+@derive(sql.Row)
+priv struct ProjectRow {
+    target: str,
+    mode: str,
+    phase: str,
+    next_id: i64,
+}
+
+@derive(sql.Row)
+priv struct EvidenceRow {
+    id: i64,
+    source_tool: str,
+    confidence: str,
+    observation: str,
+    limitation: str,
+}
+
+@derive(sql.Row)
+priv struct UnknownRow {
+    id: i64,
+    question: str,
+    resolved: i64,
+}
+
+@derive(sql.Row)
+priv struct ParityCheckRow {
+    dimension: str,
+    score_pct: i64,
+    detail: str,
+}
+
+priv fn parse_mode(s: str) -> core.AnalysisMode {
+    if s == "deep" { core.AnalysisMode.Deep } else { core.AnalysisMode.CleanRoom }
+}
+
+priv fn parse_phase(s: str) -> core.WorkflowPhase {
+    if s == "Build" { core.WorkflowPhase.Build }
+    else if s == "Check" { core.WorkflowPhase.Check }
+    else if s == "Ready" { core.WorkflowPhase.Ready }
+    else { core.WorkflowPhase.Study }
+}
+
+priv fn parse_confidence(s: str) -> core.Confidence {
+    if s == "inferred" { core.Confidence.Inferred }
+    else if s == "unknown" { core.Confidence.Unknown }
+    else { core.Confidence.Observed }
+}
+
+pub fn encode_snapshot(p: core.ProjectSnapshot) -> str fails { core.SnapshotError } {
+    core.validate_snapshot(p)?
+    std.json.encode<core.ProjectSnapshot>(p)
+}
+
+pub fn decode_snapshot(text: str) -> core.ProjectSnapshot fails { core.SnapshotError } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        fail core.SnapshotError { message: "Snapshot JSON is empty." }
+    }
+    let snap = try {
+        std.json.decode<core.ProjectSnapshot>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail core.SnapshotError { message: "Malformed snapshot JSON." }
+        }
+    }
+    core.validate_snapshot(snap)?
+    snap
+}
+
+pub fn save_snapshot(path: str, p: core.ProjectSnapshot) needs { std.sys.Fs } fails { std.sys.IoError, core.SnapshotError } {
+    let encoded = encode_snapshot(p)?
+    std.sys.write_text(path, "${encoded}\n")?
+}
+
+pub fn load_snapshot(path: str) -> core.ProjectSnapshot needs { std.sys.Fs } fails { std.sys.IoError, core.SnapshotError } {
+    if !std.sys.Fs.exists(path)? {
+        fail core.SnapshotError { message: "Snapshot file not found: ${path}" }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => {
+            fail core.SnapshotError { message: "Snapshot file is not valid UTF-8: ${path}" }
+        }
+        std.sys.IoError { .. } => {
+            fail core.SnapshotError { message: "Could not read snapshot file: ${path}" }
+        }
+    }
+    decode_snapshot(raw)?
+}
+
+pub fn load_visual_tokens(path: str) -> core.VisualTokens needs { std.sys.Fs } fails { std.sys.IoError, core.SnapshotError } {
+    if !std.sys.Fs.exists(path)? {
+        fail core.SnapshotError { message: "Visual fixture not found: ${path}" }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => {
+            fail core.SnapshotError { message: "Visual fixture is not valid UTF-8: ${path}" }
+        }
+        std.sys.IoError { .. } => {
+            fail core.SnapshotError { message: "Could not read visual fixture: ${path}" }
+        }
+    }
+    let tokens = try {
+        std.json.decode<core.VisualTokens>(raw.trim())?
+    } catch {
+        std.json.Bad { .. } => {
+            fail core.SnapshotError { message: "Malformed visual tokens JSON in ${path}" }
+        }
+    }
+    tokens
+}
+
+priv fn ensure_sqlite_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS projects (target TEXT PRIMARY KEY, mode TEXT NOT NULL, phase TEXT NOT NULL, next_id INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS evidence (target TEXT NOT NULL, id INTEGER NOT NULL, source_tool TEXT NOT NULL, confidence TEXT NOT NULL, observation TEXT NOT NULL, limitation TEXT NOT NULL, PRIMARY KEY (target, id)); CREATE TABLE IF NOT EXISTS unknowns (target TEXT NOT NULL, id INTEGER NOT NULL, question TEXT NOT NULL, resolved INTEGER NOT NULL, PRIMARY KEY (target, id)); CREATE TABLE IF NOT EXISTS parity_checks (target TEXT NOT NULL, idx INTEGER NOT NULL, dimension TEXT NOT NULL, score_pct INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY (target, idx));")?
+}
+
+priv fn write_project_in_db(p: core.ProjectSnapshot) needs { sql.Db } fails { sql.Error } {
+    ensure_sqlite_schema()?
+    let _ = sql.exec("DELETE FROM evidence WHERE target = ?", [sql.text(p.target)])?
+    let _ = sql.exec("DELETE FROM unknowns WHERE target = ?", [sql.text(p.target)])?
+    let _ = sql.exec("DELETE FROM parity_checks WHERE target = ?", [sql.text(p.target)])?
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO projects (target, mode, phase, next_id) VALUES (?, ?, ?, ?)",
+        [
+            sql.text(p.target),
+            sql.text(core.mode_name(p.mode)),
+            sql.text(core.phase_name(p.phase)),
+            sql.int(p.next_id.to_i64()),
+        ],
+    )?
+    for i in 0..p.evidence.len() {
+        let e = p.evidence[i]
+        let _ = sql.exec(
+            "INSERT INTO evidence (target, id, source_tool, confidence, observation, limitation) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(p.target),
+                sql.int(e.id.to_i64()),
+                sql.text(e.source_tool),
+                sql.text(core.confidence_name(e.confidence)),
+                sql.text(e.observation),
+                sql.text(e.limitation),
+            ],
+        )?
+    }
+    for i in 0..p.unknowns.len() {
+        let u = p.unknowns[i]
+        let done_i = if u.resolved { 1i64 } else { 0i64 }
+        let _ = sql.exec(
+            "INSERT INTO unknowns (target, id, question, resolved) VALUES (?, ?, ?, ?)",
+            [
+                sql.text(p.target),
+                sql.int(u.id.to_i64()),
+                sql.text(u.question),
+                sql.int(done_i),
+            ],
+        )?
+    }
+    for i in 0..p.checks.len() {
+        let c = p.checks[i]
+        let _ = sql.exec(
+            "INSERT INTO parity_checks (target, idx, dimension, score_pct, detail) VALUES (?, ?, ?, ?, ?)",
+            [
+                sql.text(p.target),
+                sql.int(i.to_i64()),
+                sql.text(c.dimension),
+                sql.int(c.score_pct.to_i64()),
+                sql.text(c.detail),
+            ],
+        )?
+    }
+}
+
+priv fn read_project_in_db(target: str) -> core.ProjectSnapshot needs { sql.Db } fails { sql.Error, core.SnapshotError } {
+    ensure_sqlite_schema()?
+    let prows = sql.query_as<ProjectRow>(
+        "SELECT target, mode, phase, next_id FROM projects WHERE target = ?",
+        [sql.text(target)],
+    )?
+    if prows.is_empty() {
+        fail core.SnapshotError { message: "Project '${target}' not found in SQLite index." }
+    }
+    let pr = prows[0]
+    let ev_rows = sql.query_as<EvidenceRow>(
+        "SELECT id, source_tool, confidence, observation, limitation FROM evidence WHERE target = ? ORDER BY id",
+        [sql.text(target)],
+    )?
+    let un_rows = sql.query_as<UnknownRow>(
+        "SELECT id, question, resolved FROM unknowns WHERE target = ? ORDER BY id",
+        [sql.text(target)],
+    )?
+    let ck_rows = sql.query_as<ParityCheckRow>(
+        "SELECT dimension, score_pct, detail FROM parity_checks WHERE target = ? ORDER BY idx",
+        [sql.text(target)],
+    )?
+
+    let evs: Vec<core.EvidenceItem> = []
+    for i in 0..ev_rows.len() {
+        let r = ev_rows[i]
+        evs.push(core.EvidenceItem {
+            id: r.id.to_u64(),
+            source_tool: r.source_tool.clone(),
+            confidence: parse_confidence(r.confidence),
+            observation: r.observation.clone(),
+            limitation: r.limitation.clone(),
+        })
+    }
+    let uns: Vec<core.UnknownItem> = []
+    for i in 0..un_rows.len() {
+        let r = un_rows[i]
+        uns.push(core.UnknownItem {
+            id: r.id.to_u64(),
+            question: r.question.clone(),
+            resolved: r.resolved != 0,
+        })
+    }
+    let cks: Vec<core.ParityCheck> = []
+    for i in 0..ck_rows.len() {
+        let r = ck_rows[i]
+        cks.push(core.ParityCheck {
+            dimension: r.dimension.clone(),
+            score_pct: r.score_pct.to_u64(),
+            detail: r.detail.clone(),
+        })
+    }
+    core.ProjectSnapshot {
+        schema_version: core.SCHEMA_VERSION,
+        target: pr.target.clone(),
+        mode: parse_mode(pr.mode),
+        phase: parse_phase(pr.phase),
+        next_id: pr.next_id.to_u64(),
+        evidence: evs,
+        unknowns: uns,
+        checks: cks,
+    }
+}
+
+priv fn read_index_summaries_in_db() -> Vec<IndexSummaryRow> needs { sql.Db } fails { sql.Error } {
+    ensure_sqlite_schema()?
+    sql.query_as<IndexSummaryRow>(
+        "SELECT p.target, p.mode, p.phase, (SELECT COUNT(*) FROM evidence e WHERE e.target = p.target) AS evidence_count, (SELECT COUNT(*) FROM unknowns u WHERE u.target = p.target) AS unknown_count, (SELECT COUNT(*) FROM parity_checks c WHERE c.target = p.target) AS check_count FROM projects p ORDER BY p.target",
+        [],
+    )?
+}
+
+pub fn index_project_sqlite(db_path: str, p: core.ProjectSnapshot) needs { std.sys.Fs, std.sys.Clock } fails { core.SnapshotError } {
+    core.validate_snapshot(p)?
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            write_project_in_db(p)?
+        }
+    } catch {
+        _ => {
+            fail core.SnapshotError { message: "SQLite index write failed for ${db_path}" }
+        }
+    }
+}
+
+pub fn load_project_sqlite(db_path: str, target: str) -> core.ProjectSnapshot needs { std.sys.Fs, std.sys.Clock } fails { core.SnapshotError } {
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            read_project_in_db(target)?
+        }
+    } catch {
+        core.SnapshotError { message } => {
+            fail core.SnapshotError { message: message }
+        }
+        _ => {
+            fail core.SnapshotError { message: "SQLite index read failed for ${db_path}" }
+        }
+    }
+}
+
+pub fn list_indexed_projects_sqlite(db_path: str) -> Vec<IndexSummaryRow> needs { std.sys.Fs, std.sys.Clock } fails { core.SnapshotError } {
+    try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            read_index_summaries_in_db()?
+        }
+    } catch {
+        _ => {
+            fail core.SnapshotError { message: "SQLite index read failed for ${db_path}" }
+        }
+    }
+}
+
+test "store SQLite full project write and reopen round-trip" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let p = core.init_project("indexed-app", core.AnalysisMode.CleanRoom)
+        let _ = core.record_evidence(mut p, "web.visual_snapshot", core.Confidence.Observed, "Top bar", "Desktop")
+        let u = core.add_unknown(mut p, "Footer links?")
+        let _ = core.resolve_unknown(mut p, u)
+        core.record_parity_check(mut p, "layout", 100, "exact")
+        p.phase = core.advance_phase(p.phase)
+
+        write_project_in_db(p)?
+        let rows = read_index_summaries_in_db()?
+        assert rows.len() == 1
+        assert rows[0].target == "indexed-app"
+        assert rows[0].evidence_count == 1
+        assert rows[0].unknown_count == 1
+        assert rows[0].check_count == 1
+
+        let reopened = read_project_in_db("indexed-app")?
+        assert reopened.target == "indexed-app"
+        assert reopened.phase == core.WorkflowPhase.Build
+        assert reopened.evidence.len() == 1
+        assert reopened.evidence[0].observation == "Top bar"
+        assert reopened.unknowns.len() == 1
+        assert reopened.unknowns[0].resolved
+        assert core.compute_parity_pct(reopened) == 100
+    }
+}

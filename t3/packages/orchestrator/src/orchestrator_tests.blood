@@ -1,0 +1,345 @@
+namespace orchestrator
+
+test "create, send, stop, and idempotent replay" {
+    let sink = EventSink.new("local")
+
+    let r1 = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "cmd-create"
+        thread_id: "thr-1"
+        workspace_path: "/opt/blood/t3"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    assert r1.committed_seq == 1
+
+    let r1_dup = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "cmd-create"
+        thread_id: "thr-1"
+        workspace_path: "/opt/blood/t3"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    assert r1_dup.committed_seq == 1
+    assert sink.events.len() == 1
+
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "cmd-msg-1"
+        thread_id: "thr-1"
+        body: "Refactor the parser"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.StopThread {
+        command_id: "cmd-stop-1"
+        thread_id: "thr-1"
+    })?
+
+    assert sink.outbox.len() == 2
+    assert sink.outbox[0].lane == .ProviderCall
+    assert sink.outbox[1].lane == .Control
+
+    // Draining Control lane does not wait on ProviderCall.
+    assert sink.drain_lane(.Control) == 1
+    assert sink.outbox[1].completed
+    assert !sink.outbox[0].completed
+
+    let .Some(proj) = sink.find_thread("thr-1") else { assert false; return }
+    assert proj.status == .Stopping
+    assert proj.message_count == 1
+}
+
+test "recovery retires provider effects without retiring control effects" {
+    let sink = EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "c1"
+        thread_id: "t1"
+        workspace_path: "/tmp/ws"
+        provider_instance_id: "inst-codex-default"
+        permission_mode: .AutoEdit
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "c2"
+        thread_id: "t1"
+        body: "Run tests"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.StopThread {
+        command_id: "c3"
+        thread_id: "t1"
+    })?
+
+    assert sink.retire_lost_provider_effects() == 1
+    assert sink.outbox[0].retired
+    assert !sink.outbox[1].retired
+}
+
+test "step retention preserves inline_work_output and never emits events" {
+    let sink = EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "c1"
+        thread_id: "t1"
+        workspace_path: "/tmp/ws"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordStep {
+        command_id: "s1"
+        thread_id: "t1"
+        step_id: "step-1"
+        kind: "tool_call"
+        summary: "read file"
+        inline_work_output: false
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordStep {
+        command_id: "s2"
+        thread_id: "t1"
+        step_id: "step-2"
+        kind: "artifact"
+        summary: "important diff"
+        inline_work_output: true
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordStep {
+        command_id: "s3"
+        thread_id: "t1"
+        step_id: "step-3"
+        kind: "tool_call"
+        summary: "latest"
+        inline_work_output: false
+    })?
+
+    let events_before = sink.events.len()
+    let pruned = sink.prune_old_steps(1)
+    assert pruned == 1
+    assert sink.steps.len() == 2
+    assert sink.steps[0].step_id == "step-2"
+    assert sink.steps[1].step_id == "step-3"
+    assert sink.events.len() == events_before
+}
+
+test "event log compaction keeps bounded replay window" {
+    let sink = EventSink.new("local")
+    sink.env_settings.max_retained_events = 2
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "c1"
+        thread_id: "t1"
+        workspace_path: "/tmp/ws"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "c2"
+        thread_id: "t1"
+        body: "one"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "c3"
+        thread_id: "t1"
+        body: "two"
+    })?
+    assert sink.compact_event_log() == 1
+    assert sink.events.len() == 2
+    assert sink.find_thread("t1").is_some()
+}
+
+test "rewind rejects shared active worktree" {
+    let sink = EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "c1"
+        thread_id: "t1"
+        workspace_path: "/tmp/shared"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "c2"
+        thread_id: "t2"
+        workspace_path: "/tmp/shared"
+        provider_instance_id: "inst-codex-default"
+        permission_mode: .Ask
+    })?
+    let rewound = try {
+        let _ = sink.handle(move contracts.ThreadCommand.RewindThread {
+            command_id: "c3"
+            thread_id: "t1"
+            target_seq: 1
+        })?
+        true
+    } catch {
+        OrchestratorError.WorktreeShared => false
+        _ => true
+    }
+    assert !rewound
+}
+
+test "apply_and_persist preserves interleaved updates across writers" {
+    provide { std.sys.Host } {
+        let dir = ".blood-t3-test-interleave"
+        let r1 = apply_and_persist(dir, move contracts.ThreadCommand.CreateThread {
+            command_id: "race-cmd-1"
+            thread_id: "thr-race-1"
+            workspace_path: "/tmp/ws-a"
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+        })?
+        assert r1.committed_seq >= 1
+
+        let r2 = apply_and_persist(dir, move contracts.ThreadCommand.CreateThread {
+            command_id: "race-cmd-2"
+            thread_id: "thr-race-2"
+            workspace_path: "/tmp/ws-b"
+            provider_instance_id: "inst-codex-default"
+            permission_mode: .AutoEdit
+        })?
+        assert r2.committed_seq > r1.committed_seq
+
+        let reloaded = EventSink.load_from_dir(dir)?
+        assert reloaded.find_thread("thr-race-1").is_some()
+        assert reloaded.find_thread("thr-race-2").is_some()
+        assert reloaded.find_receipt("race-cmd-1").is_some()
+        assert reloaded.find_receipt("race-cmd-2").is_some()
+        assert reloaded.projections.len() >= 2
+    }
+}
+
+test "archive and unarchive thread round-trip" {
+    let sink = EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "arch-c1"
+        thread_id: "thr-arch-1"
+        workspace_path: "/tmp/ws-arch"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.ArchiveThread {
+        command_id: "arch-c2"
+        thread_id: "thr-arch-1"
+    })?
+    let .Some(p1) = sink.find_thread("thr-arch-1") else { assert false; return }
+    assert p1.status == .Archived
+
+    let _ = sink.handle(move contracts.ThreadCommand.UnarchiveThread {
+        command_id: "arch-c3"
+        thread_id: "thr-arch-1"
+    })?
+    let .Some(p2) = sink.find_thread("thr-arch-1") else { assert false; return }
+    assert p2.status == .Idle
+}
+
+test "thread ids that would escape file or branch names are refused" {
+    assert is_valid_thread_id("thr-1")
+    assert is_valid_thread_id("fix_login.v2")
+    assert !is_valid_thread_id("")
+    assert !is_valid_thread_id("../evil")
+    assert !is_valid_thread_id("a/b")
+    assert !is_valid_thread_id("-rf")
+    assert !is_valid_thread_id("a b")
+}
+
+test "archived threads stay archived, replies complete turns, stop settles, ids do not collide" {
+    let sink = EventSink.new("local")
+    let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+        command_id: "a1"
+        thread_id: "thr-2"
+        workspace_path: "/tmp/ws"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    })?
+    assert sink.next_thread_id() == "thr-3"
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "a2"
+        thread_id: "thr-2"
+        body: "hi"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.RecordAssistantMessage {
+        command_id: "a3"
+        thread_id: "thr-2"
+        provider_instance_id: "inst-claude-default"
+        body: "hello"
+    })?
+    assert sink.outbox[0].completed
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "a4"
+        thread_id: "thr-2"
+        body: "again"
+    })?
+    let _ = sink.handle(move contracts.ThreadCommand.StopThread { command_id: "a5", thread_id: "thr-2" })?
+    sink.settle_stopped("thr-2")
+    let .Some(stopped) = sink.find_thread("thr-2") else { assert false; return }
+    assert stopped.status == .Idle
+    assert sink.outbox[1].retired
+
+    let _ = sink.handle(move contracts.ThreadCommand.ArchiveThread { command_id: "a6", thread_id: "thr-2" })?
+    let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+        command_id: "a7"
+        thread_id: "thr-2"
+        body: "late"
+    })?
+    let .Some(proj) = sink.find_thread("thr-2") else { assert false; return }
+    assert proj.status == .Archived
+}
+
+test "mcp responses are matched by parsed id and tool errors are failures" {
+    let spaced = r#"{"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}"#
+    assert is_response_for(spaced, "2")
+    assert !is_response_for(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, "2")
+    assert !is_response_for(r#"{"jsonrpc":"2.0","id":21,"result":{}}"#, "2")
+    assert !is_failed_response(spaced)
+    assert !is_failed_response(r#"{"id":2,"result":{"content":[{"type":"text","text":"\"error\": quoted"}]}}"#)
+    assert is_failed_response(r#"{"id":2,"result":{"isError":true,"content":[]}}"#)
+    assert is_failed_response(r#"{"id":2,"error":{"code":-1,"message":"no"}}"#)
+}
+
+test "damaged config files are never overwritten" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-t3-damaged-config-test"
+        std.sys.Fs.make_dir_all(dir)?
+        let junk = "{not json"
+        std.sys.Fs.write_atomic(mcp_spec_path(dir), std.bytes.of_str(junk).view_of())?
+        std.sys.Fs.write_atomic(project_config_path(dir), std.bytes.of_str(junk).view_of())?
+        let registered = try {
+            let _ = register_mcp_spec(dir, McpServerSpec { name: "n", command: "true" })?
+            true
+        } catch {
+            OrchestratorError.PersistenceFailed => false
+            OrchestratorError.ThreadAlreadyExists
+            | OrchestratorError.ThreadNotFound
+            | OrchestratorError.EmptyMessage
+            | OrchestratorError.WorktreeShared
+            | OrchestratorError.InvalidThreadId => true
+        }
+        assert !registered
+        let added = try {
+            let _ = mcp_add_server(dir, "x")?
+            true
+        } catch {
+            OrchestratorError.PersistenceFailed => false
+            OrchestratorError.ThreadAlreadyExists
+            | OrchestratorError.ThreadNotFound
+            | OrchestratorError.EmptyMessage
+            | OrchestratorError.WorktreeShared
+            | OrchestratorError.InvalidThreadId => true
+        }
+        assert !added
+        assert std.sys.Fs.read_text(mcp_spec_path(dir))? == junk
+        assert std.sys.Fs.read_text(project_config_path(dir))? == junk
+    }
+}
+
+test "deleting a thread removes it and its messages" {
+    let sink = EventSink.new("local")
+    for tid in ["keep", "drop"] {
+        let _ = sink.handle(move contracts.ThreadCommand.CreateThread {
+            command_id: "c-$tid"
+            thread_id: tid.clone()
+            workspace_path: "/tmp"
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+        })?
+        let _ = sink.handle(move contracts.ThreadCommand.SendUserMessage {
+            command_id: "m-$tid"
+            thread_id: tid.clone()
+            body: "hello"
+        })?
+    }
+    let _ = sink.handle(move contracts.ThreadCommand.DeleteThread { command_id: "d1", thread_id: "drop" })?
+    assert sink.find_thread("drop") is .None
+    assert sink.messages_for("drop").len() == 0
+    assert sink.messages_for("keep").len() == 1
+}

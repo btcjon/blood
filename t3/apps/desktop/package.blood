@@ -1,0 +1,33 @@
+Package {
+    name: "t3_desktop"
+    version: "0.1.0"
+    entry: "t3_desktop.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "git_ops", caps: [.Fs, .Process] }
+        Dep { name: "providers", caps: [.Env, .Fs, .Process] }
+        Dep { name: "orchestrator", caps: [.Clock, .Db, .Fs, .Process] }
+        Dep {
+            name: "pty"
+            source: .Blood
+            allow_ffi: true
+        }
+        Dep {
+            name: "vt"
+            source: .Blood
+        }
+        Dep {
+            name: "ui"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep {
+            name: "ui.app"
+            source: .Blood
+            allow_ffi: true
+        }
+    ]
+}

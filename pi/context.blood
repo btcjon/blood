@@ -1,0 +1,178 @@
+namespace blood_pi
+
+// Context files and the system prompt, in pi's layout.
+
+fn context_file_in(dir: str) -> str needs { std.sys.Fs } {
+    for name in ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+        let full = std.path.join(dir, name)
+        if std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false } { return full }
+    }
+    ""
+}
+
+// The agent folder's file, then one per folder from the root down to cwd.
+// Files directly in cwd are listed by name, others by full path.
+pub fn find_context_files(cwd: str, agent_dir: str = "") -> Vec<str> needs { std.sys.Fs } {
+    let chain: Vec<str> = []
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        let found = context_file_in(dir)
+        if !found.is_empty() { chain.push(found) }
+        let parent = std.path.parent(dir) catch { NotFound { .. } => "" }
+        if parent == dir { break }
+        dir = parent
+    }
+    let out: Vec<str> = []
+    if !agent_dir.is_empty() {
+        let global = context_file_in(agent_dir)
+        if !global.is_empty() { out.push(global) }
+    }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let full = chain[i].clone()
+        if !out.is_empty() && out[0] == full { continue }
+        let prefix = "$cwd/"
+        let short = full.starts_with(prefix) && !full[prefix.len()..full.len()].contains("/")
+        out.push(if short { full[prefix.len()..full.len()].clone() } else { full })
+    }
+    out
+}
+
+pub fn load_context_prompt(cwd: str, files: [str]) -> str needs { std.sys.Fs } {
+    let out = ""
+    for name in files {
+        let full = resolve_path(cwd, name)
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        out.push("\n\n<project_instructions path=\"$full\">\n$text\n</project_instructions>")
+    }
+    if out.is_empty() { return "" }
+    "<project_context>\nProject-specific instructions and guidelines:$out\n</project_context>"
+}
+
+// A prompt argument that names a file is read from it, as in pi.
+pub fn prompt_input(cwd: str, value: str) -> str needs { std.sys.Fs } {
+    if value.is_empty() || value.contains("\n") { return value.clone() }
+    let full = resolve_path(cwd, value)
+    if !(std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }) { return value.clone() }
+    std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => value.clone()
+    }
+}
+
+// .pi/<name> in a trusted project, else <agent_dir>/<name>, else "".
+pub fn discovered_prompt(cwd: str, agent_dir: str, name: str, trusted: bool) -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if trusted { paths.push(std.path.join(cwd, ".pi/$name")) }
+    if !agent_dir.is_empty() { paths.push(std.path.join(agent_dir, name)) }
+    for path in paths {
+        if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } {
+            return std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        }
+    }
+    ""
+}
+
+// --system-prompt / --append-system-prompt, or the SYSTEM.md files.
+pub fn load_prompt_overrides(mut s: AppState, custom: str, appends: [str]) needs { std.sys.Fs } {
+    let trusted = !s.no_approve_project
+    s.base_instructions = if custom.is_empty() {
+        discovered_prompt(s.cwd, s.agent_dir, "SYSTEM.md", trusted)
+    } else {
+        prompt_input(s.cwd, custom)
+    }
+    let parts: Vec<str> = []
+    for item in appends {
+        let text = prompt_input(s.cwd, item)
+        if !text.is_empty() { parts.push(text) }
+    }
+    if appends.is_empty() {
+        let text = discovered_prompt(s.cwd, s.agent_dir, "APPEND_SYSTEM.md", trusted)
+        if !text.is_empty() { parts.push(text) }
+    }
+    s.developer_instructions = std.text.join(parts, "\n\n")
+}
+
+fn tool_snippet(name: str) -> str {
+    match name {
+        "read" => "Read file contents",
+        "bash" => "Execute bash commands (ls, grep, find, etc.)",
+        "edit" => "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+        "write" => "Create or overwrite files",
+        "grep" => "Search file contents for patterns (respects .gitignore)",
+        "find" => "Find files by glob pattern (respects .gitignore)",
+        "ls" => "List directory contents",
+        "codemode" => "Run JavaScript that calls other tools",
+        "tool_search" => "Search for tools that are not loaded yet and load the matches",
+        _ => "",
+    }
+}
+
+fn tool_rules(name: str) -> Vec<str> {
+    match name {
+        "read" => ["Use read to examine files instead of cat or sed."],
+        "bash" => ["You can inspect PI_* environment variables for current model and session details."],
+        "edit" => [
+            "Use edit for targeted changes. Batch changes to one file in a single call.",
+            "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+        ],
+        "write" => ["Use write only for new files or complete rewrites."],
+        "codemode" => ["Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls."],
+        _ => [],
+    }
+}
+
+fn section(name: str, body: str) -> str {
+    "<$name>\n$body\n</$name>"
+}
+
+pub fn build_system_prompt(s: AppState, context: str) -> str {
+    let parts: Vec<str> = []
+    if !s.base_instructions.is_empty() {
+        parts.push(s.base_instructions.clone())
+    } else {
+        parts.push("You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.")
+        let tools: Vec<str> = []
+        for name in ["read", "bash", "edit", "write", "grep", "find", "ls"] {
+            if is_tool_enabled(s, name) { tools.push(name.clone()) }
+        }
+        for t in s.mcp_tools {
+            if t.server.is_empty() && !tool_snippet(t.full).is_empty() { tools.push(t.full.clone()) }
+        }
+        let lines: Vec<str> = []
+        for name in tools { lines.push("- $name: ${tool_snippet(name)}") }
+        let listed = if lines.is_empty() { "(none)" } else { std.text.join(lines, "\n") }
+        parts.push(section("tools", "$listed\n\nAdditional tools may be available."))
+        let rules: Vec<str> = []
+        if is_tool_enabled(s, "bash") && !is_tool_enabled(s, "grep") && !is_tool_enabled(s, "find") && !is_tool_enabled(s, "ls") {
+            rules.push("- Use bash for file operations like ls, rg, find")
+        }
+        for name in tools {
+            for rule in tool_rules(name) { rules.push("- $rule") }
+        }
+        rules.push("- Be concise in your responses")
+        rules.push("- Show file paths clearly when working with files")
+        parts.push(section("rules", std.text.join(rules, "\n")))
+    }
+    if !s.developer_instructions.is_empty() { parts.push(section("addendum", s.developer_instructions)) }
+    if !context.is_empty() { parts.push(context.clone()) }
+    let skills = skills_prompt(s)
+    if !skills.is_empty() { parts.push(skills) }
+    let model = codex_display_model(s.provider, s.model)
+    parts.push(section("model", "You are powered by the model $model (provider: ${s.provider})."))
+    if s.clock_ms > 0 && s.clock_iso.len() >= 10 { parts.push(section("date", s.clock_iso[0..10])) }
+    parts.push(section("cwd", s.cwd))
+    // Extension sections come last, as in pi.
+    for extra in [codemode_prompt(s), mcp_servers_prompt(s)] {
+        if !extra.is_empty() { parts.push(extra.clone()) }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+// Run before each turn, so a new model, folder or tool set is described.
+pub fn refresh_system_prompt(mut s: AppState) needs { std.sys.Fs } {
+    let context = load_context_prompt(s.cwd, s.context_files.view_of())
+    s.system_prompt = build_system_prompt(s, context)
+}

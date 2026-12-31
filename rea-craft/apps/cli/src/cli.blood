@@ -1,0 +1,781 @@
+namespace cli
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    ""
+}
+
+priv fn resolve_state_path(args: [str]) -> str {
+    let p = flag_value(args, "--state")
+    if p.is_empty() { ".blood-rea-craft.json" } else { p }
+}
+
+priv fn run_readonly_cmd(bin: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return .Err("${bin} timed out.")
+        }
+        match out.status {
+            std.sys.Exit.Code(code) => {
+                if code == 0 {
+                    .Ok(out.stdout.trim().clone())
+                } else {
+                    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { out.stdout.trim().clone() }
+                    .Err(if msg.is_empty() { "${bin} exited with code ${code}" } else { msg })
+                }
+            }
+            _ => .Err("${bin} terminated abnormally.")
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to run ${bin}.")
+    }
+}
+
+// Errors go to stderr and fail the command, so scripts can tell.
+priv fn die(message: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(message.trim())
+    std.sys.Process.exit(1u8)
+}
+
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            die("ERROR: cannot read $path: ${kind.message()}")
+            []
+        }
+    }
+}
+
+// The plist parser reads XML; Apple's own tool converts the binary form.
+priv fn plist_text(path: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let raw = read_input(path)
+    if formats.has_prefix(raw, [0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]) {
+        return match run_readonly_cmd("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path.clone()]) {
+            .Ok(xml) => xml,
+            .Err(e) => {
+                die("ERROR: cannot convert binary plist: $e")
+                ""
+            }
+        }
+    }
+    std.text.from_utf8(raw) catch { _ => "" }
+}
+
+priv fn print_format_report(path: str, r: formats.FormatReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("file: ${path}\nformat: ${r.format_name}\ncategory: ${r.category}\ndetail: ${r.detail}\nsize: ${r.size_bytes} bytes\nlimitation: ${r.limitation}\n")?
+}
+
+priv fn gate_or_print(mode: core.AnalysisMode, tool_name: str) -> bool needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let spec = match core.find_tool(tool_name) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    try {
+        core.gate_tool(mode, spec)?
+        true
+    } catch {
+        core.GateBlocked { tool, reason } => {
+            die("BLOCKED [${tool}]: ${reason}\n")
+            false
+        }
+    }
+}
+
+priv fn print_usage(mode: core.AnalysisMode) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let catalog = core.unified_catalog()
+    let allowed = 0u64
+    let deep_only = 0u64
+    for i in 0..catalog.len() {
+        if core.check_tool_allowed(mode, catalog[i]) {
+            allowed = allowed + 1
+        } else {
+            deep_only = deep_only + 1
+        }
+    }
+    std.sys.Stdio.write_out("blood-rea-craft v0.4.0 (mode: ${core.mode_name(mode)})\n")?
+    std.sys.Stdio.write_out("Scope: read-only inspection & evidence management for owned/authorized material\n")?
+    std.sys.Stdio.write_out("Workflow: Study -> Build -> Check -> Ready\n")?
+    std.sys.Stdio.write_out("Unified catalog: ${catalog.len()} tools (${allowed} allowed now, ${deep_only} require --deep)\n")?
+    std.sys.Stdio.write_out("Commands:\n")?
+    std.sys.Stdio.write_out("  status [--deep]\n")?
+    std.sys.Stdio.write_out("  workbench [--state PATH]\n")?
+    std.sys.Stdio.write_out("  tools [--deep] [--toolset T] [--query Q]\n")?
+    std.sys.Stdio.write_out("  init <target> [--deep] [--state PATH]\n")?
+    std.sys.Stdio.write_out("  record <tool> <observation> [--limit TEXT] [--state PATH]\n")?
+    std.sys.Stdio.write_out("  unknown <question> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  resolve <id> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  advance [--state PATH]\n")?
+    std.sys.Stdio.write_out("  export <out.json> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  import <in.json> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  report <out.md> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  inspect <file> [--deep]\n")?
+    std.sys.Stdio.write_out("  inspect-media <file>\n")?
+    std.sys.Stdio.write_out("  inspect-sections <file> --deep\n")?
+    std.sys.Stdio.write_out("  list-archive <file> --deep\n")?
+    std.sys.Stdio.write_out("  inspect-wasm <file> --deep\n")?
+    std.sys.Stdio.write_out("  inspect-js <file> --deep\n")?
+    std.sys.Stdio.write_out("  apple-bundle <path.app|Info.plist> --deep\n")?
+    std.sys.Stdio.write_out("  symbols <file> --deep\n")?
+    std.sys.Stdio.write_out("  capture-summary <file.pcap> --deep\n")?
+    std.sys.Stdio.write_out("  firmware-regions <file> --deep\n")?
+    std.sys.Stdio.write_out("  asset-catalog <folder> --deep\n")?
+    std.sys.Stdio.write_out("  snapshot <page.html> <out.png>\n")?
+    std.sys.Stdio.write_out("  sqlite-schema <db.sqlite> --deep\n")?
+    std.sys.Stdio.write_out("  provider-bridge <file> --deep\n")?
+    std.sys.Stdio.write_out("  compare-visual <a.json> <b.json> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  compare-images <a> <b> [--overlay out.png] [--state PATH]\n")?
+    std.sys.Stdio.write_out("  sqlite-index <db.sqlite> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  sqlite-status <db.sqlite>\n")?
+    std.sys.Stdio.write_out("  setup [claude-code|codex|cursor|gemini-cli]\n")?
+    std.sys.Stdio.write_out("  conversion-discover <source-root>\n")?
+    std.sys.Stdio.write_out("  conversion-packet [--target NAME] [--revision REV] [--repository HTTPS-URL] [--root SOURCE-ROOT] [--prior PACKET] [--query TEXT] <source-file>...\n")?
+    std.sys.Stdio.write_out("  conversion-handoff <packet.json>\n")?
+    std.sys.Stdio.write_out("  conversion-scaffold <packet.json> <new-output.blood>\n")?
+    std.sys.Stdio.write_out("  mcp [--deep] [--state PATH]\n")?
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let mode = if has_flag(args, "--deep") { core.AnalysisMode.Deep } else { core.AnalysisMode.CleanRoom }
+        let state_path = resolve_state_path(args)
+        let cmd = if args.len() > 0 { args[0] } else { "status" }
+
+        if cmd == "help" || cmd == "--help" || cmd == "-h" || cmd == "status" {
+            print_usage(mode)?
+        } else if cmd == "conversion-discover" {
+            if args.len() != 2 {
+                std.sys.Stdio.write_err_bytes("Usage: conversion-discover <source-root>\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let report = conversion.discover_source_paths(args[1].clone())
+            std.sys.Stdio.write_out("${std.json.encode<conversion.DiscoveryReport>(report)}\n")?
+        } else if cmd == "conversion-handoff" {
+            if args.len() != 2 {
+                std.sys.Stdio.write_err_bytes("Usage: conversion-handoff <packet.json>\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let meta = std.sys.Fs.stat(args[1].clone())?
+            if meta.len > 2097152u64 {
+                std.sys.Stdio.write_err_bytes("ERROR: packet exceeds 2 MiB.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let raw = try { std.sys.Fs.read_text(args[1].clone())? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.write_err_bytes("ERROR: packet is not UTF-8.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.write_err_bytes("ERROR: cannot read packet.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                },
+            }
+            let parsed = try { std.json.decode<conversion.ConversionPacket>(raw)? } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_err_bytes("ERROR: invalid conversion packet JSON.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                },
+            }
+            if parsed.schema_version != 1 || parsed.items.len() > 1000 || parsed.queue.len() > 1000 {
+                std.sys.Stdio.write_err_bytes("ERROR: unsupported packet version or more than 1000 items.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let handoff = conversion.handoff(parsed)
+            std.sys.Stdio.write_out("${std.json.encode<conversion.ConversionHandoff>(handoff)}\n")?
+        } else if cmd == "conversion-scaffold" {
+            if args.len() != 3 {
+                std.sys.Stdio.write_err_bytes("Usage: conversion-scaffold <packet.json> <new-output.blood>\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let meta = std.sys.Fs.stat(args[1].clone())?
+            if meta.len > 2097152u64 {
+                std.sys.Stdio.write_err_bytes("ERROR: packet exceeds 2 MiB.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let raw = try { std.sys.Fs.read_text(args[1].clone())? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.write_err_bytes("ERROR: packet is not UTF-8.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                },
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.write_err_bytes("ERROR: cannot read packet.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                },
+            }
+            let parsed = try { std.json.decode<conversion.ConversionPacket>(raw)? } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.write_err_bytes("ERROR: invalid conversion packet JSON.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                },
+            }
+            if parsed.schema_version != 1 || parsed.items.len() > 1000 {
+                std.sys.Stdio.write_err_bytes("ERROR: unsupported packet version or more than 1000 items.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let contents = conversion.scaffold_template(parsed)
+            // CreateNew is atomic and refuses an existing file or symlink.
+            let fd = std.sys.Fs.open(args[2].clone(), .CreateNew)?
+            let write_failed = try {
+                std.sys.Fs.write_all(fd, contents)?
+                false
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            std.sys.Fs.close(move fd)?
+            if write_failed {
+                std.sys.Stdio.write_err_bytes("ERROR: scaffold write failed; the newly created file may be partial.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            std.sys.Stdio.write_out("Created incomplete scaffold; review and implement behavior before use.\n")?
+        } else if cmd == "conversion-packet" {
+            let target = flag_value(args, "--target")
+            let revision = flag_value(args, "--revision")
+            let query = flag_value(args, "--query")
+            let prior_path = flag_value(args, "--prior")
+            let repository = flag_value(args, "--repository")
+            if !conversion.valid_repository_url(repository.clone()) {
+                std.sys.Stdio.write_err_bytes("ERROR: repository must be an HTTPS URL without userinfo, query or fragment.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let requested_root = flag_value(args, "--root")
+            let root = if requested_root.is_empty() { "" } else { std.sys.Fs.resolve(requested_root)? }
+            if !root.is_empty() {
+                let root_stat = std.sys.Fs.stat(root.clone())?
+                if root_stat.kind != std.sys.FileKind.Dir {
+                    std.sys.Stdio.write_err_bytes("ERROR: source root must be a directory.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                }
+            }
+            let items: Vec<conversion.SourceItem> = []
+            let i = 1u64
+            let count = 0u64
+            while i < args.len() {
+                let path = args[i].clone()
+                if path == "--target" || path == "--revision" || path == "--query" || path == "--prior" || path == "--root" || path == "--repository" {
+                    if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                        std.sys.Stdio.write_err_bytes("ERROR: conversion option requires a value.\n")?
+                        fail std.sys.IoError { kind: .Invalid, path: "" }
+                    }
+                    i = i + 2
+                } else {
+                    if path.starts_with("--") {
+                        std.sys.Stdio.write_err_bytes("ERROR: unknown conversion option.\n")?
+                        fail std.sys.IoError { kind: .Invalid, path: "" }
+                    }
+                    if count >= 100 {
+                        std.sys.Stdio.write_err_bytes("ERROR: at most 100 explicit source files are accepted per packet.\n")?
+                        fail std.sys.IoError { kind: .Invalid, path: "" }
+                    }
+                    count = count + 1
+                    let item = try {
+                        let meta = std.sys.Fs.stat(path.clone())?
+                        if meta.len > 1048576u64 {
+                            conversion.source_item(path.clone(), "", "too_large: exceeds 1 MiB", meta.len)
+                        } else {
+                            let text = std.sys.Fs.read_text(path.clone())?
+                            conversion.source_item(path.clone(), text, "read", meta.len)
+                        }
+                    } catch {
+                        std.Malformed { .. } => conversion.source_item(path.clone(), "", "not_utf8", 0),
+                        std.sys.IoError { .. } => conversion.source_item(path.clone(), "", "unreadable", 0),
+                    }
+                    items.push(conversion.resolve_relative_imports(item, root.clone()))
+                    i = i + 1
+                }
+            }
+            if count == 0 {
+                std.sys.Stdio.write_err_bytes("ERROR: provide at least one explicit source file.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let combined = if prior_path.is_empty() {
+                conversion.merge_items([], items)
+            } else {
+                let meta = std.sys.Fs.stat(prior_path.clone())?
+                if meta.len > 2097152u64 {
+                    std.sys.Stdio.write_err_bytes("ERROR: prior packet exceeds 2 MiB.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                }
+                let raw = try { std.sys.Fs.read_text(prior_path)? } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.write_err_bytes("ERROR: prior packet is not UTF-8.\n")?
+                        fail std.sys.IoError { kind: .Invalid, path: "" }
+                    },
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.write_err_bytes("ERROR: cannot read prior packet.\n")?
+                        fail std.sys.IoError { kind: .Invalid, path: "" }
+                    },
+                }
+                let prior = try { std.json.decode<conversion.ConversionPacket>(raw)? } catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.write_err_bytes("ERROR: invalid prior packet JSON.\n")?
+                        fail std.sys.IoError { kind: .Invalid, path: "" }
+                    },
+                }
+                if prior.schema_version != 1 || prior.items.len() > 1000 || prior.target != target || prior.source_revision != revision || (!prior.source_root.is_empty() && prior.source_root != root) || (!prior.source_repository.is_empty() && prior.source_repository != repository) {
+                    std.sys.Stdio.write_err_bytes("ERROR: prior packet version, target, revision, repository, source root, or item count does not match.\n")?
+                    fail std.sys.IoError { kind: .Invalid, path: "" }
+                }
+                conversion.merge_items(prior.items, items)
+            }
+            if combined.len() > 1000 {
+                std.sys.Stdio.write_err_bytes("ERROR: merged packet exceeds 1000 items; split the inventory into smaller packets.\n")?
+                fail std.sys.IoError { kind: .Invalid, path: "" }
+            }
+            let selected: Vec<conversion.SourceItem> = []
+            for item in combined {
+                if conversion.matches_query(item.clone(), query.clone()) { selected.push(item.clone()) }
+            }
+            let p = conversion.packet(target, revision, root, repository, selected)
+            std.sys.Stdio.write_out("${std.json.encode<conversion.ConversionPacket>(p)}\n")?
+        } else if cmd == "tools" {
+            let ts = flag_value(args, "--toolset")
+            let q = flag_value(args, "--query")
+            let list = core.filter_tools(ts, q)
+            for i in 0..list.len() {
+                let s = list[i]
+                let tag = if core.check_tool_allowed(mode, s) { "ALLOW" } else { "DEEP " }
+                std.sys.Stdio.write_out("[${tag}] ${s.toolset}/${s.name} (${core.origin_name(s.origin)}) - ${s.summary}\n")?
+            }
+            std.sys.Stdio.write_out("\nTotal shown: ${list.len()}\n")?
+        } else if cmd == "init" {
+            let target = if args.len() > 1 { args[1] } else { "target" }
+            let proj = core.init_project(target, mode)
+            try {
+                store.save_snapshot(state_path, proj)?
+                std.sys.Stdio.write_out("Initialized '${target}' (${core.mode_name(mode)}) -> ${state_path}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error writing ${state_path}\n")
+                }
+            }
+        } else if cmd == "workbench" {
+            try {
+                let proj = store.load_snapshot(state_path)?
+                std.sys.Stdio.write_out(core.render_workbench(proj))?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error reading ${state_path}\n")
+                }
+            }
+        } else if cmd == "record" {
+            if args.len() < 3 {
+                die("Usage: record <tool> <observation> [--limit TEXT] [--state PATH]\n")
+                return
+            }
+            let tool = args[1]
+            let obs = args[2]
+            let lim = flag_value(args, "--limit")
+            try {
+                let proj = store.load_snapshot(state_path)?
+                let id = core.record_evidence(mut proj, tool, core.Confidence.Observed, obs, lim)
+                store.save_snapshot(state_path, proj)?
+                std.sys.Stdio.write_out("Recorded evidence #${id} in ${state_path}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error accessing ${state_path}\n")
+                }
+            }
+        } else if cmd == "unknown" {
+            if args.len() < 2 {
+                die("Usage: unknown <question> [--state PATH]\n")
+                return
+            }
+            try {
+                let proj = store.load_snapshot(state_path)?
+                let id = core.add_unknown(mut proj, args[1])
+                store.save_snapshot(state_path, proj)?
+                std.sys.Stdio.write_out("Added unknown #${id} in ${state_path}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error accessing ${state_path}\n")
+                }
+            }
+        } else if cmd == "resolve" {
+            if args.len() < 2 {
+                die("Usage: resolve <id> [--state PATH]\n")
+                return
+            }
+            let id = try { std.num.parse_u64(args[1])? } catch { _ => {
+                die("ERROR: Invalid unknown id '${args[1]}'\n")
+                return
+            } }
+            try {
+                let proj = store.load_snapshot(state_path)?
+                if core.resolve_unknown(mut proj, id) {
+                    store.save_snapshot(state_path, proj)?
+                    std.sys.Stdio.write_out("Resolved unknown #${id}\n")?
+                } else {
+                    die("ERROR: Unknown #${id} not found\n")
+                }
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error accessing ${state_path}\n")
+                }
+            }
+        } else if cmd == "advance" {
+            try {
+                let proj = store.load_snapshot(state_path)?
+                proj.phase = core.advance_phase(proj.phase)
+                store.save_snapshot(state_path, proj)?
+                std.sys.Stdio.write_out("Advanced phase to ${core.phase_name(proj.phase)}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error accessing ${state_path}\n")
+                }
+            }
+        } else if cmd == "export" {
+            if args.len() < 2 {
+                die("Usage: export <out.json> [--state PATH]\n")
+                return
+            }
+            try {
+                let proj = store.load_snapshot(state_path)?
+                store.save_snapshot(args[1], proj)?
+                std.sys.Stdio.write_out("Exported snapshot -> ${args[1]}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error exporting to ${args[1]}\n")
+                }
+            }
+        } else if cmd == "import" {
+            if args.len() < 2 {
+                die("Usage: import <in.json> [--state PATH]\n")
+                return
+            }
+            try {
+                let proj = store.load_snapshot(args[1])?
+                store.save_snapshot(state_path, proj)?
+                std.sys.Stdio.write_out("Imported snapshot '${proj.target}' (${proj.evidence.len()} evidence) -> ${state_path}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error importing from ${args[1]}\n")
+                }
+            }
+        } else if cmd == "report" {
+            if args.len() < 2 {
+                die("Usage: report <out.md> [--state PATH]\n")
+                return
+            }
+            try {
+                let proj = store.load_snapshot(state_path)?
+                let md = core.render_markdown_report(proj)
+                std.sys.write_text(args[1], md)?
+                std.sys.Stdio.write_out("Exported Markdown report -> ${args[1]}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error writing ${args[1]}\n")
+                }
+            }
+        } else if cmd == "inspect" {
+            if args.len() < 2 {
+                die("Usage: inspect <file> [--deep]\n")
+                return
+            }
+            if !gate_or_print(mode, "format.inspect_headers")? { return }
+            // .app first: several in /Applications are links, which stat does not follow.
+            if args[1].ends_with(".app") || args[1].ends_with(".app/") {
+                let plist_path = "${args[1]}/Contents/Info.plist"
+                print_format_report(plist_path, formats.inspect_apple_plist_xml(plist_text(plist_path)))?
+                return
+            }
+            let meta = std.sys.Fs.stat(args[1]) catch { std.sys.IoError { .. } => { die("ERROR: cannot read ${args[1]}"); return } }
+            if meta.kind == .Dir {
+                match mcp.run_extra_tool("games.asset_catalog", args[1].clone(), "") {
+                    .Ok(text) => std.sys.Stdio.write_out("$text\n")?,
+                    .Err(why) => die("ERROR: $why"),
+                }
+                return
+            }
+            let raw = read_input(args[1])
+            print_format_report(args[1], formats.identify(args[1], raw))?
+        } else if cmd == "inspect-media" {
+            if args.len() < 2 {
+                die("Usage: inspect-media <file>\n")
+                return
+            }
+            let raw = read_input(args[1])
+            print_format_report(args[1], formats.inspect_media_header(raw))?
+        } else if cmd == "inspect-sections" {
+            if args.len() < 2 {
+                die("Usage: inspect-sections <file> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "native.sections")? { return }
+            let raw = read_input(args[1])
+            print_format_report(args[1], formats.inspect_native_sections(raw))?
+        } else if cmd == "list-archive" {
+            if args.len() < 2 {
+                die("Usage: list-archive <file> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "archive.list_entries")? { return }
+            let raw = read_input(args[1])
+            print_format_report(args[1], formats.list_zip_entries(raw, 128u64))?
+        } else if cmd == "inspect-wasm" {
+            if args.len() < 2 {
+                die("Usage: inspect-wasm <file> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "wasm.inspect_module")? { return }
+            let raw = read_input(args[1])
+            print_format_report(args[1], formats.inspect_wasm_sections(raw))?
+        } else if cmd == "inspect-js" {
+            if args.len() < 2 {
+                die("Usage: inspect-js <file> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "web.js_bundle_inspect")? { return }
+            let raw = read_input(args[1])
+            let text = try { std.text.from_utf8(raw)? } catch { _ => "" }
+            print_format_report(args[1], formats.inspect_js_bundle_text(text))?
+        } else if cmd == "apple-bundle" {
+            if args.len() < 2 {
+                die("Usage: apple-bundle <path.app|Info.plist> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "apple.bundle_info")? { return }
+            let plist_path = if args[1].ends_with(".app") { "${args[1]}/Contents/Info.plist" } else { args[1].clone() }
+            print_format_report(plist_path, formats.inspect_apple_plist_xml(plist_text(plist_path)))?
+        } else if cmd == "capture-summary" || cmd == "firmware-regions" || cmd == "asset-catalog" || cmd == "snapshot" {
+            if args.len() < 2 || (cmd == "snapshot" && args.len() < 3) {
+                die("Usage: capture-summary|firmware-regions|asset-catalog <path> --deep, or snapshot <page.html> <out.png>")
+            }
+            let tool = if cmd == "capture-summary" { "net.capture_summary" } else if cmd == "firmware-regions" { "firmware.regions" } else if cmd == "asset-catalog" { "games.asset_catalog" } else { "web.visual_snapshot" }
+            if !gate_or_print(mode, tool)? { return }
+            let out = if cmd == "snapshot" { args[2].clone() } else { "" }
+            match mcp.run_extra_tool(tool, args[1].clone(), out) {
+                .Ok(text) => std.sys.Stdio.write_out("$text\n")?,
+                .Err(why) => die("ERROR: $why"),
+            }
+        } else if cmd == "symbols" {
+            if args.len() < 2 {
+                die("Usage: symbols <file> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "native.symbols")? { return }
+            match run_readonly_cmd("/usr/bin/nm", ["-gU", args[1].clone()]) {
+                .Ok(out) => {
+                    let lines = out.lines()
+                    let cap = if lines.len() > 64 { 64u64 } else { lines.len() }
+                    std.sys.Stdio.write_out("file: ${args[1]}\nsource: /usr/bin/nm -gU (${lines.len()} exported symbol line(s), showing ${cap})\n")?
+                    for i in 0..cap {
+                        std.sys.Stdio.write_out("  ${lines[i]}\n")?
+                    }
+                    std.sys.Stdio.write_out("limitation: Read-only exported symbol table names only; stripped binaries yield none.\n")?
+                }
+                .Err(e) => {
+                    die("ERROR: ${e}\n")
+                }
+            }
+        } else if cmd == "sqlite-schema" {
+            if args.len() < 2 {
+                die("Usage: sqlite-schema <db.sqlite> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "db.sqlite_schema")? { return }
+            let raw = read_input(args[1])
+            print_format_report(args[1], formats.inspect_sqlite_header(raw))?
+            match run_readonly_cmd("/usr/bin/sqlite3", ["-readonly", args[1].clone(), "SELECT type, name FROM sqlite_master ORDER BY type, name LIMIT 64;"]) {
+                .Ok(out) => {
+                    let lines = out.lines()
+                    std.sys.Stdio.write_out("schema objects (cap 64):\n")?
+                    if out.trim().is_empty() {
+                        std.sys.Stdio.write_out("  (empty schema)\n")?
+                    } else {
+                        for i in 0..lines.len() {
+                            std.sys.Stdio.write_out("  ${lines[i]}\n")?
+                        }
+                    }
+                }
+                .Err(e) => {
+                    die("ERROR reading sqlite_master: ${e}\n")
+                }
+            }
+        } else if cmd == "provider-bridge" {
+            if args.len() < 2 {
+                die("Usage: provider-bridge <file> --deep\n")
+                return
+            }
+            if !gate_or_print(mode, "provider.bridge_query")? { return }
+            match run_readonly_cmd("/usr/bin/file", ["-b", args[1].clone()]) {
+                .Ok(file_out) => {
+                    let detail = file_out.clone()
+                    if file_out.contains("Mach-O") {
+                        match run_readonly_cmd("/usr/bin/otool", ["-hv", args[1].clone()]) {
+                            .Ok(otool_out) => { detail = "${file_out} | ${otool_out}" }
+                            .Err(_) => {}
+                        }
+                    }
+                    std.sys.Stdio.write_out("file: ${args[1]}\nprovider: /usr/bin/file -b (and otool -hv for Mach-O)\ndetail: ${detail}\n")?
+                }
+                .Err(e) => {
+                    die("ERROR: ${e}\n")
+                }
+            }
+        } else if cmd == "compare-visual" {
+            if args.len() < 3 {
+                die("Usage: compare-visual <a.json> <b.json> [--state PATH]\n")
+                return
+            }
+            try {
+                let a = store.load_visual_tokens(args[1])?
+                let b = store.load_visual_tokens(args[2])?
+                let checks = core.compare_visual_tokens(a, b)
+                let total = 0u64
+                std.sys.Stdio.write_out("Visual comparison: ${a.name} vs ${b.name}\n")?
+                for i in 0..checks.len() {
+                    total = total + checks[i].score_pct
+                    std.sys.Stdio.write_out("  ${checks[i].dimension}: ${checks[i].score_pct}% (${checks[i].detail})\n")?
+                }
+                let avg = total / checks.len()
+                std.sys.Stdio.write_out("Overall parity: ${avg}%\n")?
+                if std.sys.Fs.exists(state_path)? {
+                    let proj = store.load_snapshot(state_path)?
+                    for i in 0..checks.len() {
+                        core.record_parity_check(mut proj, checks[i].dimension, checks[i].score_pct, checks[i].detail)
+                    }
+                    store.save_snapshot(state_path, proj)?
+                    std.sys.Stdio.write_out("Saved parity checks to ${state_path}\n")?
+                }
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error comparing visual fixtures\n")
+                }
+            }
+        } else if cmd == "compare-images" {
+            if args.len() < 3 {
+                die("Usage: compare-images <a> <b> [--overlay out.png] [--state PATH]\n")
+                return
+            }
+            let raw_a = mcp.image_bytes(args[1], read_input(args[1]))
+            let raw_b = mcp.image_bytes(args[2], read_input(args[2]))
+            let ov = formats.compare_image_with_overlay(raw_a, raw_b)
+            let report = ov.report
+            std.sys.Stdio.write_out("Decoded pixel comparison: ${args[1]} vs ${args[2]}\n")?
+            std.sys.Stdio.write_out("  formats:           ${report.a_format} vs ${report.b_format}\n")?
+            std.sys.Stdio.write_out("  decoded ok:        ${report.decoded_ok}\n")?
+            std.sys.Stdio.write_out("  dimensions match:  ${report.dimension_match}\n")?
+            std.sys.Stdio.write_out("  exact pixels:      ${report.exact_pixels}/${report.total_pixels}\n")?
+            std.sys.Stdio.write_out("  mismatched pixels: ${report.mismatched_pixels}\n")?
+            std.sys.Stdio.write_out("  max channel delta: ${report.max_delta}\n")?
+            std.sys.Stdio.write_out("  pixel parity:      ${report.pixel_parity_pct}%\n")?
+            std.sys.Stdio.write_out("  detail:            ${report.detail}\n")?
+            std.sys.Stdio.write_out("  limitation:        ${report.limitation}\n")?
+            let overlay_path = flag_value(args, "--overlay")
+            if !overlay_path.is_empty() {
+                if ov.has_overlay {
+                    std.sys.Fs.write(overlay_path, ov.diff_png)?
+                    std.sys.Stdio.write_out("  overlay saved:     ${overlay_path}\n")?
+                } else {
+                    std.sys.Stdio.write_out("  overlay skipped:   dimensions mismatch or decode failed\n")?
+                }
+            }
+            if report.decoded_ok && std.sys.Fs.exists(state_path)? {
+                try {
+                    let proj = store.load_snapshot(state_path)?
+                    core.record_parity_check(mut proj, "image_pixels", report.pixel_parity_pct, report.detail)
+                    store.save_snapshot(state_path, proj)?
+                    std.sys.Stdio.write_out("Saved pixel parity check to ${state_path}\n")?
+                } catch {
+                    core.SnapshotError { message } => {
+                        die("ERROR: ${message}\n")
+                    }
+                    std.sys.IoError { .. } => {
+                        die("ERROR: I/O error saving pixel parity check\n")
+                    }
+                }
+            }
+        } else if cmd == "sqlite-index" {
+            if args.len() < 2 {
+                die("Usage: sqlite-index <db.sqlite> [--state PATH]\n")
+                return
+            }
+            try {
+                let proj = store.load_snapshot(state_path)?
+                store.index_project_sqlite(args[1], proj)?
+                std.sys.Stdio.write_out("Indexed '${proj.target}' (${proj.evidence.len()} evidence, ${proj.unknowns.len()} unknowns, ${proj.checks.len()} checks) -> ${args[1]}\n")?
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error indexing to ${args[1]}\n")
+                }
+            }
+        } else if cmd == "sqlite-status" {
+            if args.len() < 2 {
+                die("Usage: sqlite-status <db.sqlite>\n")
+                return
+            }
+            try {
+                let rows = store.list_indexed_projects_sqlite(args[1])?
+                std.sys.Stdio.write_out("SQLite index: ${args[1]} (${rows.len()} project(s))\n")?
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    std.sys.Stdio.write_out("  ${r.target} [${r.mode} / ${r.phase}] evidence=${r.evidence_count} unknowns=${r.unknown_count} checks=${r.check_count}\n")?
+                }
+            } catch {
+                core.SnapshotError { message } => {
+                    die("ERROR: ${message}\n")
+                }
+                std.sys.IoError { .. } => {
+                    die("ERROR: I/O error reading ${args[1]}\n")
+                }
+            }
+        } else if cmd == "setup" {
+            let client = if args.len() > 1 { args[1] } else { "" }
+            std.sys.Stdio.write_out("${mcp.render_agent_setup(client)}\n")?
+        } else if cmd == "mcp" {
+            mcp.run_stdio(mode, state_path)?
+        } else {
+            die("ERROR: unknown command '$cmd'. Run with --help for the list.")
+        }
+    }
+}

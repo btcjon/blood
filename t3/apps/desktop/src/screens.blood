@@ -1,0 +1,615 @@
+namespace t3_desktop
+
+// Full-window screens: agent usage, pull requests, and source control status.
+
+pub struct UsageRow {
+    pub day: str,
+    pub agent: str,
+    pub model: str,
+    pub tokens: u64,
+    pub micros: u64,
+    pub priced: bool,
+}
+
+pub struct LimitRow {
+    pub agent: str,
+    pub label: str,
+    pub used: u64,
+    pub resets: str,
+}
+
+pub struct PullRow {
+    pub number: u64,
+    pub title: str,
+    pub branch: str,
+    pub author: str,
+    pub draft: bool,
+    pub url: str,
+}
+
+pub struct Screens {
+    pub open: str,
+    pub usage_tab: str,
+    pub usage_allowed: bool,
+    pub usage_loading: bool,
+    pub usage: Vec<UsageRow>,
+    pub limits: Vec<LimitRow>,
+    pub pulls: Vec<PullRow>,
+    pub pulls_note: str,
+    pub scm: Vec<str>,
+    pub merge_method: str,
+    pub auto_pull: bool,
+    pub merging: u64,
+    pub git: GitPanel,
+}
+
+pub fn no_screens() -> Screens {
+    Screens { open: "", usage_tab: "Tokens", usage_allowed: false, usage_loading: false, usage: Vec.new(), limits: Vec.new(), pulls: Vec.new(), pulls_note: "", scm: Vec.new(), merge_method: "Squash", auto_pull: false, merging: 0, git: no_git() }
+}
+
+fn number(text: str) -> u64 {
+    try {
+        std.num.parse_u64(text.trim())?
+    } catch {
+        _ => 0u64
+    }
+}
+
+fn fields(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in line.split("\t") { out.push(part.clone()) }
+    out
+}
+
+/// Rows of the scanner's output: `U day agent model in cached write out`.
+pub fn parse_usage(text: str) -> Vec<UsageRow> {
+    let out: Vec<UsageRow> = Vec.new()
+    for line in text.lines() {
+        let f = fields(line.clone())
+        if f.len() == 9 && f[0] == "U" {
+            let tokens = number(f[4].clone()) + number(f[5].clone()) + number(f[6].clone()) + number(f[7].clone())
+            let priced = f[8] != "-1"
+            out.push(UsageRow { day: f[1].clone(), agent: f[2].clone(), model: f[3].clone(), tokens: tokens, micros: number(f[8].clone()), priced: priced })
+        }
+    }
+    out
+}
+
+pub fn parse_limits(text: str) -> Vec<LimitRow> {
+    let out: Vec<LimitRow> = Vec.new()
+    for line in text.lines() {
+        let f = fields(line.clone())
+        if f.len() == 5 && f[0] == "L" {
+            out.push(LimitRow { agent: f[1].clone(), label: f[2].clone(), used: number(f[3].clone()), resets: f[4].clone() })
+        }
+    }
+    out
+}
+
+/// "4.6B", "12.3M", "950".
+pub fn compact_count(n: u64) -> str {
+    let units: Vec<str> = ["B", "M", "K"]
+    let size = 1000000000u64
+    for i in 0..3 {
+        if n >= size {
+            return "${n / size}.${(n % size) / (size / 10u64)}${units[i]}"
+        }
+        size = size / 1000u64
+    }
+    "$n"
+}
+
+/// "$$12,345" from millionths of a dollar; cents below a thousand dollars.
+pub fn money(micros: u64) -> str {
+    let cents = (micros + 5000u64) / 10000u64
+    let dollars = cents / 100u64
+    if dollars < 1000u64 {
+        let rest = cents % 100u64
+        let pad = if rest < 10u64 { "0" } else { "" }
+        return "$$$dollars.$pad$rest"
+    }
+    let tail = dollars % 1000u64
+    let pad = if tail < 10u64 { "00" } else if tail < 100u64 { "0" } else { "" }
+    if dollars < 1000000u64 { "$$${dollars / 1000u64},$pad$tail" } else { "$$${dollars / 1000000u64}M+" }
+}
+
+/// Sum tokens per key, keeping first-seen order. `by` is "day", "agent" or "model".
+pub fn totals(rows: Vec<UsageRow>, by: str) -> Vec<UsageRow> {
+    let out: Vec<UsageRow> = Vec.new()
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let key = if by == "day" { r.day.clone() } else if by == "agent" { r.agent.clone() } else { r.model.clone() }
+        let found = false
+        for j in 0..out.len() {
+            let have = if by == "day" { out[j].day.clone() } else if by == "agent" { out[j].agent.clone() } else { out[j].model.clone() }
+            if have == key {
+                let next = out[j].clone()
+                next.tokens = next.tokens + r.tokens
+                next.micros = next.micros + r.micros
+                next.priced = next.priced || r.priced
+                out[j] = next
+                found = true
+                break
+            }
+        }
+        if !found { out.push(r) }
+    }
+    out
+}
+
+/// Biggest token count first.
+pub fn largest_first(move rows: Vec<UsageRow>) -> Vec<UsageRow> {
+    let out: Vec<UsageRow> = Vec.new()
+    let used: Vec<bool> = Vec.new()
+    for _ in 0..rows.len() { used.push(false) }
+    for _ in 0..rows.len() {
+        let best = rows.len()
+        for i in 0..rows.len() {
+            if !used[i] && (best == rows.len() || rows[i].tokens > rows[best].tokens) { best = i }
+        }
+        used[best] = true
+        out.push(rows[best].clone())
+    }
+    out
+}
+
+fn helper_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    let bundled = try {
+        std.path.join(std.path.parent(std.path.parent(std.sys.Process.self_path()?)?)?, "Resources/usage_scan.py")
+    } catch {
+        _ => ""
+    }
+    if bundled.len() > 0 && exists_quiet(bundled.clone()) { bundled } else { "apps/desktop/helpers/usage_scan.py" }
+}
+
+/// Scan the session logs in the background; the result lands in `usage.tsv`.
+pub fn start_usage_scan(state_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let out = std.path.join(state_dir, "usage.tsv")
+    let done = std.path.join(state_dir, "usage.done")
+    let cmd = std.sys.command("/bin/sh")
+    let script = "rm -f \"$$3\"; (/usr/bin/env python3 -I \"$$1\" > \"$$2.tmp\" 2>/dev/null && mv \"$$2.tmp\" \"$$2\"; : > \"$$3\") >/dev/null 2>&1 &"
+    for a in ["-c", script, "usage-scan", helper_path(), out, done] { cmd.args.push(a.clone()) }
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn read_usage(state_dir: str, mut screens: Screens) needs { std.sys.Fs } {
+    let text = read_text_quiet(std.path.join(state_dir, "usage.tsv"))
+    screens.usage = parse_usage(text.clone())
+    screens.limits = parse_limits(text)
+}
+
+pub fn usage_finished(state_dir: str) -> bool needs { std.sys.Fs } {
+    exists_quiet(std.path.join(state_dir, "usage.done"))
+}
+
+fn run_text(program: str, args: [str], cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    if cwd.len() > 0 { cmd.cwd = cwd.clone() }
+    for a in args { cmd.args.push(a.clone()) }
+    try {
+        std.sys.Process.run(cmd)?.stdout.trim().clone()
+    } catch {
+        _ => ""
+    }
+}
+
+fn gh_path() -> str needs { std.sys.Fs } {
+    for p in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        if exists_quiet(p.clone()) { return p.clone() }
+    }
+    "gh"
+}
+
+/// Parse `gh pr list --json ...` output.
+pub fn parse_pulls(text: str) -> Vec<PullRow> {
+    let out: Vec<PullRow> = Vec.new()
+    try {
+        let list = std.json.Value.parse(text)?
+        for i in 0..list.len() {
+            let item = list.at(i)?
+            let author = item.get("author")?.get("login")?.as_str()
+            let branch = try { item.get("headRefName")?.as_str().unwrap_or("") } catch { NotFound { .. } => "" }
+            let draft = try { item.get("isDraft")?.as_bool().unwrap_or(false) } catch { NotFound { .. } => false }
+            let n = item.get("number")?.as_i64()
+            out.push(PullRow {
+                number: if n is .Some(found) { number("$found") } else { 0u64 },
+                title: item.get("title")?.as_str().unwrap_or(""),
+                branch: branch,
+                author: author.unwrap_or(""),
+                draft: draft,
+                url: item.get("url")?.as_str().unwrap_or(""),
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => {}
+        NotFound { .. } => {}
+    }
+    out
+}
+
+/// Open pull requests, or issues, of the project.
+pub fn load_pulls(workspace: str, issues: bool, mut screens: Screens) needs { std.sys.Fs, std.sys.Process } {
+    let kind = if issues { "issue" } else { "pr" }
+    let wanted = if issues { "number,title,author,url" } else { "number,title,headRefName,author,isDraft,url" }
+    let text = run_text(gh_path(), [kind, "list", "--limit", "30", "--json", wanted], workspace)
+    screens.pulls = parse_pulls(text.clone())
+    screens.merging = 0
+    let what = if issues { "issues" } else { "pull requests" }
+    screens.pulls_note = if screens.pulls.len() > 0 { "" }
+        else if text.starts_with("[") { "No open $what." }
+        else { "Could not list $what. This folder needs a GitHub remote and a signed-in gh." }
+}
+
+pub fn merge_flag(method: str) -> str {
+    if method == "Rebase" { "--rebase" } else if method == "Merge commit" { "--merge" } else { "--squash" }
+}
+
+/// Merge one pull request; "" on success, else why not.
+pub fn merge_pull(workspace: str, num: u64, method: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(gh_path())
+    cmd.cwd = workspace.clone()
+    for a in ["pr", "merge", "$num", merge_flag(method)] { cmd.args.push(a.clone()) }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        ""
+    } catch {
+        std.sys.Nonzero { .. } => "GitHub did not merge #$num. Open it to see why."
+        std.sys.IoError { .. } => "Could not run gh."
+    }
+}
+
+/// Fast-forward the default branch when nothing local would be touched.
+pub fn auto_pull_script() -> str {
+    "cd \"$$1\" || exit 0; export GIT_TERMINAL_PROMPT=0; head=$$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null) || exit 0; [ \"$$(git branch --show-current)\" = \"$${head#origin/}\" ] || exit 0; [ -z \"$$(git status --porcelain)\" ] || exit 0; git pull --ff-only --quiet"
+}
+
+pub fn auto_pull(workspace: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    let background = "/bin/sh -c \"$$1\" pull \"$$2\" >/dev/null 2>&1 &"
+    for a in ["-c", background, "auto-pull", auto_pull_script(), workspace.clone()] { cmd.args.push(a.clone()) }
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn load_scm_choices(state_dir: str, mut screens: Screens) needs { std.sys.Fs } {
+    for line in read_text_quiet(std.path.join(state_dir, "source-control")).lines() {
+        if line.starts_with("merge=") { screens.merge_method = line[6..line.len()].clone() }
+        if line.starts_with("autopull=") { screens.auto_pull = line == "autopull=on" }
+    }
+}
+
+pub fn save_scm_choices(state_dir: str, method: str, pull: bool) needs { std.sys.Fs } {
+    let flag = if pull { "on" } else { "off" }
+    let _ = try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.write_atomic(std.path.join(state_dir, "source-control"), std.bytes.of_str("merge=$method\nautopull=$flag\n").view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// git version, gh version, gh account, branch, remote.
+pub fn load_scm(workspace: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let gh = gh_path()
+    let out: Vec<str> = Vec.new()
+    out.push(run_text("/usr/bin/git", ["--version"], ""))
+    let version = run_text(gh.clone(), ["--version"], "")
+    let first = ""
+    for line in version.lines() {
+        first = line.clone()
+        break
+    }
+    out.push(first)
+    // Only the account name is asked for; the token is never read.
+    out.push(run_text(gh, ["api", "user", "--jq", ".login"], ""))
+    out.push(run_text("/usr/bin/git", ["branch", "--show-current"], workspace))
+    out.push(run_text("/usr/bin/git", ["remote", "get-url", "origin"], workspace))
+    out
+}
+
+/// A remote address without any credentials written into it.
+pub fn safe_remote(url: str) -> str {
+    let scheme = 0u64
+    for i in 0..url.len() {
+        if i + 2 < url.len() && url.byte(i) == 58u8 && url.byte(i + 1) == 47u8 && url.byte(i + 2) == 47u8 {
+            scheme = i + 3
+            break
+        }
+    }
+    if scheme == 0 { return url.clone() }
+    let after = 0u64
+    for i in scheme..url.len() {
+        if url.byte(i) == 47u8 { break }
+        if url.byte(i) == 64u8 { after = i + 1 }
+    }
+    if after == 0 { url.clone() } else { "${url[0u64..scheme]}${url[after..url.len()]}" }
+}
+
+fn ink(size: f32, face: u8, rgb: u32, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ui.Color.from_rgb(rgb, 1.0)), font: ui.Font.sized(size, face) })
+}
+
+fn bar(key: str, label: str, value: str, permille: u64, mut v: ui.View<Msg>) {
+    let fill = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3D63D9, 1.0)), radius: 4.0 })
+    let name = ink(12.0, ui.FACE_REGULAR, 0x9A9A9A, mut v)
+    let amount = ink(12.0, ui.FACE_MEDIUM, 0xEDEDED, mut v)
+    let width: f32 = 2.0
+    for _ in 0..permille { width = width + 0.42 }
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(22.0), gap: 10.0, align: .Center }) { mut v =>
+        v.col("l", ui.Box { w: .Fixed(190.0) }) { mut v => v.text("t", label, name) }
+        v.col("b", ui.Box { w: .Fixed(width), h: .Fixed(10.0), style: fill }) { mut v => v.spacer("f", .Fill, .Hug) }
+        v.text("v", value, amount)
+    }
+}
+
+fn bars(prefix: str, rows: Vec<UsageRow>, by: str, mut v: ui.View<Msg>) {
+    let top = 1u64
+    for i in 0..rows.len() { if rows[i].tokens > top { top = rows[i].tokens } }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let label = if by == "day" { r.day.clone() } else if by == "agent" { provider_vendor_name(r.agent.clone()) } else { r.model.clone() }
+        v.col_ix(i, ui.Box { w: .Fill }) { mut v => bar(prefix.clone(), label.clone(), if r.priced { "${compact_count(r.tokens)}  ·  ${money(r.micros)}" } else { "${compact_count(r.tokens)}  ·  no list price" }, r.tokens / (top / 1000u64 + 1u64), mut v) }
+    }
+}
+
+fn provider_vendor_name(agent: str) -> str {
+    if agent == "claude" { "Claude" } else if agent == "codex" { "Codex" } else { agent.clone() }
+}
+
+fn entry(items: Vec<str>, i: u64) -> str {
+    if i < items.len() { items[i].clone() } else { "" }
+}
+
+fn or_dash(text: str) -> str {
+    if text.len() > 0 { text.clone() } else { "Not found" }
+}
+
+fn draw_limits(title: str, agent: str, limits: Vec<LimitRow>, none: str, mut v: ui.View<Msg>) {
+    let muted = ink(12.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let card = card_style(mut v)
+    section_title("h_$agent", title, mut v)
+    v.col("c_$agent", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style: card }) { mut v =>
+        let shown = 0u64
+        for i in 0..limits.len() {
+            let l = limits[i].clone()
+            if l.agent != agent { continue }
+            shown = shown + 1
+            v.col_ix(i, ui.Box { w: .Fill }) { mut v => bar("lim", l.label.clone(), "${l.used}% used, resets ${l.resets}", l.used * 10u64 / 2u64, mut v) }
+        }
+        if shown == 0 { v.text("none", none, muted) }
+    }
+}
+
+fn draw_usage(screens: Screens, mut v: ui.View<Msg>) {
+    let big = ink(26.0, ui.FACE_SEMIBOLD, 0xF5F5F5, mut v)
+    let strong = ink(14.0, ui.FACE_MEDIUM, 0xEDEDED, mut v)
+    let muted = ink(12.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let card = card_style(mut v)
+    if !screens.usage_allowed {
+        v.col("ask", ui.Box { w: .Fill, max_w: 420.0, pad: ui.Insets { left: 0.0, top: 90.0, right: 0.0, bottom: 0.0 }, gap: 12.0 }) { mut v =>
+            v.text("q", "Show agent usage?", big)
+            v.text("d1", "Blood T3 reads token counts from Claude and Codex session logs", muted)
+            v.text("d2", "on this Mac. It does not read your messages or send anything.", muted)
+            v.row("go", ui.Box { w: .Hug, gap: 8.0 }) { mut v => choice("allow", "Allow", true, Msg.UsageAllow, mut v) }
+        }
+        return
+    }
+    if screens.usage_loading {
+        v.col("wait", ui.Box { w: .Fill, pad: ui.Insets.all(40.0), align: .Center }) { mut v => v.text("t", "Reading the last 30 days of session logs…", muted) }
+        return
+    }
+    if screens.usage_tab == "Limits" {
+        draw_limits("Claude", "claude", screens.limits.clone(), "Claude Code did not report limits. Check that it is signed in.", mut v)
+        draw_limits("Codex", "codex", screens.limits.clone(), "No limit reported in the last 30 days of Codex logs.", mut v)
+        return
+    }
+    let all = 0u64
+    let cost = 0u64
+    for i in 0..screens.usage.len() {
+        all = all + screens.usage[i].tokens
+        cost = cost + screens.usage[i].micros
+    }
+    v.col("sum", ui.Box { w: .Fill, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 8.0 }, gap: 2.0 }) { mut v =>
+        v.text("n", "${compact_count(all)} tokens  ·  about ${money(cost)}", big)
+        v.text("d", "Last 30 days. The cost is what this would be at API list prices, not what you were billed.", muted)
+    }
+    if screens.usage.len() == 0 { return }
+    section_title("h_agent", "By agent", mut v)
+    v.col("c_agent", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 4.0, style: card }) { mut v => bars("a", totals(screens.usage.clone(), "agent"), "agent", mut v) }
+    section_title("h_model", "By model", mut v)
+    v.col("c_model", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 4.0, style: card }) { mut v => bars("m", largest_first(totals(screens.usage.clone(), "model")), "model", mut v) }
+    let days = totals(screens.usage.clone(), "day")
+    let recent: Vec<UsageRow> = Vec.new()
+    let skip = if days.len() > 14 { days.len() - 14 } else { 0u64 }
+    for i in skip..days.len() { recent.push(days[i].clone()) }
+    section_title("h_day", "Recent days", mut v)
+    v.col("c_day", ui.Box { w: .Fill, pad: ui.Insets.all(14.0), gap: 4.0, style: card }) { mut v => bars("d", recent, "day", mut v) }
+}
+
+fn draw_pulls(screens: Screens, open: u64, detail: Vec<str>, mut v: ui.View<Msg>) {
+    let strong = ink(13.0, ui.FACE_MEDIUM, 0xEDEDED, mut v)
+    let muted = ink(12.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let card = card_style(mut v)
+    if screens.pulls.len() == 0 {
+        v.col("none", ui.Box { w: .Fill, pad: ui.Insets.all(40.0), align: .Center }) { mut v => v.text("t", screens.pulls_note, muted) }
+        return
+    }
+    let issues = screens.open == "issues"
+    if open > 0 && !issues {
+        let body = ink(13.0, ui.FACE_REGULAR, 0xD4D4D4, mut v)
+        v.col("detail", ui.Box { w: .Fill, pad: ui.Insets.all(16.0), gap: 5.0, style: card }) { mut v =>
+            for i in 0..detail.len() {
+                let line = detail[i].clone()
+                if line.len() == 0 {
+                    v.spacer("gap_$i", .Fill, .Fixed(8.0))
+                } else {
+                    let parts = wrap_line(line, 100u64)
+                    for pi in 0..parts.len() { v.text("d_${i}_$pi", parts[pi].clone(), if i == 0 { strong } else { body }) }
+                }
+            }
+            v.row("detail_buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+                choice("close", "Close", false, Msg.PrDetail(0), mut v)
+                choice("checkout", "Check out branch", true, Msg.PrCheckout(open), mut v)
+            }
+        }
+    }
+    v.col("list", ui.Box { w: .Fill, style: card }) { mut v =>
+        for i in 0..screens.pulls.len() {
+            let p = screens.pulls[i].clone()
+            if i > 0 { rule("pr_rule_$i", mut v) }
+            let limit = if issues { 90u64 } else { 70u64 }
+            let title = if p.title.len() > limit { "${wrap_line(p.title.clone(), limit - 1u64)[0]}…" } else { p.title.clone() }
+            let state = if p.draft { "Draft · " } else { "" }
+            let branch = if p.branch.len() > 0 { " · ${p.branch}" } else { "" }
+            v.row_ix(i, ui.Box { w: .Fill, pad: ui.Insets { left: 16.0, top: 10.0, right: 12.0, bottom: 10.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, gap: 4.0, align: .Start }) { mut v =>
+                    v.text("title", title, strong)
+                    v.text("meta", "${state}#${p.number} by ${p.author}$branch", muted)
+                    v.on_click(Msg.OpenLink(p.url.clone()))
+                }
+                if !issues { choice("more", "Details", false, Msg.PrDetail(p.number), mut v) }
+                if !issues && !p.draft {
+                    if screens.merging == p.number {
+                        choice("yes", "Confirm ${screens.merge_method.lower()}", true, Msg.MergeConfirm(p.number), mut v)
+                        choice("no", "Cancel", false, Msg.MergeAsk(0), mut v)
+                    } else {
+                        choice("merge", "Merge", false, Msg.MergeAsk(p.number), mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_screen_panel(s: DesktopState, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 1.0)) })
+    let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 1.0)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x1F1F1F, 1.0)), clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1F1F1F, 1.0)) })
+    let crumb = ink(14.0, ui.FACE_MEDIUM, 0xF5F5F5, mut v)
+    let muted = ink(14.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let usage = s.screens.open == "usage"
+    v.col("scr_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(40.0), style: back }) { mut v =>
+        v.col("scr_frame", ui.Box { w: .Fill, h: .Fill, align: .Center, style: frame }) { mut v =>
+            v.row("scr_head", ui.Box { w: .Fill, h: .Fixed(47.0), pad: ui.Insets { left: 20.0, top: 0.0, right: 12.0, bottom: 0.0 }, gap: 10.0, align: .Center }) { mut v =>
+                v.text("a", if s.screens.open == "git" { "Git" } else if usage { "Usage" } else if s.screens.open == "issues" { "Issues" } else { "Pull requests" }, crumb)
+                v.text("b", "/", muted)
+                v.text("c", if usage { "This Mac" } else { workspace_label(active_workspace(s)) }, muted)
+                v.spacer("gap", .Fill, .Hug)
+                if usage && s.screens.usage_allowed {
+                    choice("tab_tokens", "Tokens", s.screens.usage_tab == "Tokens", Msg.UsageTab("Tokens"), mut v)
+                    choice("tab_limits", "Limits", s.screens.usage_tab == "Limits", Msg.UsageTab("Limits"), mut v)
+                }
+                icon_button("refresh", "arrow.clockwise", if s.screens.open == "git" { Msg.OpenGit } else if usage { Msg.OpenUsage } else if s.screens.open == "issues" { Msg.OpenIssues } else { Msg.OpenPrs }, mut v)
+                icon_button("close", "xmark", Msg.CloseOverlays, mut v)
+            }
+            v.col("scr_line", ui.Box { w: .Fill, h: .Fixed(1.0), style: line }) { mut v => v.spacer("fill", .Fill, .Hug) }
+            if !usage && s.screens.open != "git" && s.notice.len() > 0 { v.text("scr_notice", s.notice, muted) }
+            v.scroll("scr_scroll", ui.Box { w: .Fill, max_w: 848.0, h: .Fill }) { mut v =>
+                v.col("scr_body", ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, top: 22.0, right: 0.0, bottom: 30.0 }, gap: 10.0, align: .Center }) { mut v =>
+                    if s.screens.open == "git" { draw_git(s, mut v) } else if usage { draw_usage(s.screens, mut v) } else { draw_pulls(s.screens, s.pr_open, s.pr_detail.clone(), mut v) }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_scm_page(s: DesktopState, mut v: ui.View<Msg>) {
+    let card = card_style(mut v)
+    let info = s.screens.scm.clone()
+    section_title("h_repos", "Repositories", mut v)
+    v.col("c_repos", ui.Box { w: .Fill, style: card }) { mut v =>
+        v.row("autopull", row_box()) { mut v =>
+            row_text("Automatically pull", "Keeps the default branch current when there are no local changes or commits.", mut v)
+            v.spacer("gap", .Fill, .Hug)
+            toggle("t_pull", s.screens.auto_pull, Msg.ToggleAutoPull, mut v)
+        }
+        rule("r0", mut v)
+        v.row("method", row_box()) { mut v =>
+            row_text("Default merge method", "Used by Merge on a pull request.", mut v)
+            v.spacer("gap", .Fill, .Hug)
+            let methods: Vec<str> = ["Squash", "Merge commit", "Rebase"]
+            for i in 0..methods.len() {
+                v.col_ix(i, ui.Box { w: .Hug }) { mut v => choice("m", methods[i].clone(), methods[i] == s.screens.merge_method, Msg.SetMergeMethod(methods[i].clone()), mut v) }
+            }
+        }
+    }
+    section_title("h_vcs", "Version control", mut v)
+    v.col("c_vcs", ui.Box { w: .Fill, style: card }) { mut v =>
+        v.row("git", row_box()) { mut v =>
+            row_text("Git", or_dash(entry(info.clone(), 0u64)), mut v)
+            v.spacer("gap", .Fill, .Hug)
+            value_text("state", if entry(info.clone(), 0u64).len() > 0 { "Available" } else { "Missing" }, mut v)
+        }
+    }
+    section_title("h_host", "Source control providers", mut v)
+    v.col("c_host", ui.Box { w: .Fill, style: card }) { mut v =>
+        v.row("gh", row_box()) { mut v =>
+            row_text("GitHub", or_dash(entry(info.clone(), 1u64)), mut v)
+            v.spacer("gap", .Fill, .Hug)
+            value_text("state", if entry(info.clone(), 2u64).len() > 0 { "Signed in as ${entry(info.clone(), 2u64)}" } else { "Run: gh auth login" }, mut v)
+        }
+    }
+    section_title("h_repo", "This project", mut v)
+    v.col("c_repo", ui.Box { w: .Fill, style: card }) { mut v =>
+        v.row("branch", row_box()) { mut v =>
+            row_text("Branch", workspace_label(active_workspace(s)), mut v)
+            v.spacer("gap", .Fill, .Hug)
+            value_text("state", or_dash(entry(info.clone(), 3u64)), mut v)
+        }
+        rule("r1", mut v)
+        v.row("remote", row_box()) { mut v =>
+            row_text("Remote", "origin", mut v)
+            v.spacer("gap", .Fill, .Hug)
+            value_text("state", or_dash(safe_remote(entry(info.clone(), 4u64))), mut v)
+        }
+        rule("r2", mut v)
+        v.row("prs", row_box()) { mut v =>
+            row_text("Pull requests", "Open pull requests for this project.", mut v)
+            v.spacer("gap", .Fill, .Hug)
+            choice("open", "View", false, Msg.OpenPrs, mut v)
+        }
+    }
+}
+
+test "usage rows add up and format" {
+    let rows = parse_usage("U\t2026-12-30\tclaude\tm1\t10\t20\t30\t40\t2500000\nL\tcodex\tWeekly limit\t55\tJan 05\nU\t2026-12-30\tcodex\tm2\t1500000\t0\t0\t0\t-1\n")
+    assert rows.len() == 2
+    assert totals(rows.clone(), "day").len() == 1
+    assert totals(rows.clone(), "day")[0].tokens == 1500100u64
+    assert totals(rows.clone(), "day")[0].micros == 2500000u64
+    assert !rows[1].priced
+    assert compact_count(1500100u64) == "1.5M"
+    assert money(2500000u64) == "$$2.50"
+    assert money(12034000000u64) == "$$12,034"
+    assert parse_limits("L\tcodex\tWeekly limit\t55\tJan 05\n")[0].used == 55u64
+}
+
+test "issues parse without pull request fields" {
+    let rows = parse_pulls("[{\"number\":3,\"title\":\"Bug\",\"author\":{\"login\":\"a\"},\"url\":\"https://example.test/3\"}]")
+    assert rows.len() == 1
+    assert merge_flag("Rebase") == "--rebase"
+    assert merge_flag("Squash") == "--squash"
+}
+
+test "pull requests parse from gh output" {
+    let rows = parse_pulls("[{\"number\":7,\"title\":\"Fix\",\"headRefName\":\"b\",\"author\":{\"login\":\"a\"},\"isDraft\":true,\"url\":\"https://example.test/7\"}]")
+    assert rows.len() == 1
+    assert rows[0].number == 7u64
+    assert rows[0].draft
+}
+
+test "credentials are removed from remote addresses" {
+    assert safe_remote("https://user:secret@example.test/o/r.git") == "https://example.test/o/r.git"
+    assert safe_remote("git@example.test:o/r.git") == "git@example.test:o/r.git"
+}

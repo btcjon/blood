@@ -1,0 +1,5 @@
+.blood/
+__pycache__/
+.DS_Store
+/claude_code_blood
+.blood-claude-session*

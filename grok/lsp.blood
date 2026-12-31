@@ -1,0 +1,42 @@
+namespace blood_pi
+
+// Language servers from lsp.json: the lsp tool, and diagnostics after edits.
+
+fn lsp_files(s: AppState) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    // Later files win, so plugins come first and the project last.
+    let all: Vec<str> = []
+    for dir in s.plugin_dirs { all.push("$dir/.lsp.json") }
+    all.push("${grok_home(s.home)}/lsp.json")
+    if !s.no_approve_project && folder_trusted(s.home, s.cwd) { all.push("${s.cwd}/.grok/lsp.json") }
+    let out: Vec<str> = []
+    for f in all { if file_exists(f) { out.push(f.clone()) } }
+    out
+}
+
+pub fn lsp_tool_enabled(s: AppState) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if lsp_files(s).is_empty() { return false }
+    if std.sys.Env.var_non_empty("GROK_LSP_TOOLS") is .Some(v) { return v == "1" || v == "true" }
+    for path in ["${grok_home(s.home)}/config.toml", "${state_dir(s.home)}/config.toml"] {
+        let entries = parse_toml(read_or_empty(path))
+        for e in entries {
+            if e.table == "features" && e.key == "lsp_tools" { return e.value == "true" }
+        }
+    }
+    false
+}
+
+pub fn lsp_request(s: AppState, request: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let files = lsp_files(s)
+    let argv: Vec<str> = ["/usr/bin/python3", helper_path("lsp.py"), "${std.sys.Process.pid()}", s.cwd.clone()]
+    for f in files { argv.push(f.clone()) }
+    let (ok, out) = run_helper(argv.view_of(), request)
+    (out, !ok)
+}
+
+// Problems the language server reports for a file that was just changed.
+pub fn diagnose_edit(s: AppState, result: ToolResult, path: str) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if result.is_error || path.is_empty() || lsp_files(s).is_empty() { return result.clone() }
+    let (text, failed) = lsp_request(s, "{\"operation\":\"diagnostics\",\"file\":${json_string(path)}}")
+    if failed || text.is_empty() { return result.clone() }
+    ToolResult { tool_call_id: result.tool_call_id.clone(), name: result.name.clone(), output: "${result.output}\n\n[language server]\n${truncate_text(text, 4000)}", is_error: false }
+}

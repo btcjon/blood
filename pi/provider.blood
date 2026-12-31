@@ -1,0 +1,583 @@
+namespace blood_pi
+
+pub fn is_known_provider(name: str, models_json: str = "") -> bool {
+    match name {
+        "codex" | "ollama" | "local" | "llama.cpp" | "azure-openai-responses" => true,
+        _ => is_catalog_provider(name) || !provider_config(models_json, name).is_empty(),
+    }
+}
+
+// The first provider with credentials, in pi's order; "" when there is none.
+fn first_configured_provider(agent_dir: str, models_json: str, home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for name in provider_preference() {
+        let found = if name == "azure-openai-responses" || name == "cloudflare-workers-ai" {
+            cloud_config(name, home).has_key
+        } else {
+            has_provider_auth(agent_dir, models_json, name, home)
+        }
+        if found { return name.clone() }
+    }
+    for name in custom_provider_ids(models_json) {
+        if has_provider_auth(agent_dir, models_json, name, home) { return name.clone() }
+    }
+    if !(std.sys.Env.var_non_empty("OLLAMA_HOST") ?? "").is_empty() { return "ollama" }
+    ""
+}
+
+fn provider_of_model(agent_dir: str, models_json: str, model: str, home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if model.is_empty() { return "" }
+    let specs = available_model_specs(agent_dir, models_json, home)
+    let first_partial = ""
+    for spec in specs {
+        let slash = spec.find("/") catch { NotFound { .. } => continue }
+        let id = spec[(slash + 1)..spec.len()].clone()
+        if id == model { return spec[0..slash].clone() }
+        if first_partial.is_empty() && ascii_lower(id).contains(ascii_lower(model)) { first_partial = spec[0..slash].clone() }
+    }
+    first_partial
+}
+
+pub fn detect_provider(
+    preferred_provider: str,
+    preferred_model: str,
+    preferred_base_url: str = "",
+    home: str = "",
+    preferred_codex_bin: str = "",
+    has_explicit_stream: bool = false,
+    offline: bool = false,
+    preferred_agent_dir: str = "",
+) -> ProviderStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let codex_bin = detect_codex_bin(preferred_codex_bin)
+    let has_codex = !codex_bin.is_empty()
+    let agent_dir = agent_dir_for(home, preferred_agent_dir)
+    let models_json = load_models_json(agent_dir)
+    let env_openai_base = std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? ""
+
+    let provider = preferred_provider.clone()
+    if provider.is_empty() {
+        if offline {
+            provider = "local"
+        } else if has_explicit_stream {
+            provider = "openai"
+        } else if preferred_base_url.is_empty() && env_openai_base.is_empty() && has_codex {
+            // Prefer official codex app-server subscription provider for bare invocation.
+            provider = "codex"
+        } else {
+            // A --model without a provider picks the configured provider that has it.
+            let found = provider_of_model(agent_dir, models_json, preferred_model, home)
+            if found.is_empty() { found = first_configured_provider(agent_dir, models_json, home) }
+            provider = if found.is_empty() { "local" } else { found }
+        }
+    }
+
+    let model = preferred_model.clone()
+    if model.is_empty() {
+        model = match provider {
+            "codex" => "",
+            "local" => "blood-local",
+            "ollama" => "llama3.2",
+            _ => {
+                let own = provider_model_ids(models_json, provider)
+                let preferred = provider_default_model(provider)
+                if !provider_config(models_json, provider).is_empty() && !is_catalog_provider(provider) && !own.is_empty() {
+                    own[0].clone()
+                } else if !preferred.is_empty() {
+                    preferred
+                } else if !own.is_empty() {
+                    own[0].clone()
+                } else {
+                    ""
+                }
+            }
+        }
+    } else if preferred_base_url.is_empty() {
+        model = resolve_model_id(models_json, provider, model)
+    }
+
+    let api_key = ""
+    let has_key = false
+    let key_var = ""
+    let default_base = ""
+    match provider {
+        "codex" => {
+            api_key = "codex"
+            has_key = has_codex
+            default_base = "codex"
+        }
+        "local" => ()
+        "ollama" => {
+            let host = std.sys.Env.var_non_empty("OLLAMA_HOST") ?? ""
+            api_key = "ollama"
+            has_key = true
+            key_var = "OLLAMA_HOST"
+            default_base = if host.is_empty() { "http://localhost:11434" } else { host }
+        }
+        "llama.cpp" => {
+            let found = provider_auth(agent_dir, models_json, provider)
+            api_key = if found.key.is_empty() { "llama.cpp" } else { found.key }
+            has_key = true
+            key_var = "LLAMA_API_KEY"
+            default_base = llama_server_url(std.sys.Env.var_non_empty("LLAMA_BASE_URL") ?? "")
+        }
+        "azure" | "azure-openai-responses" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" | "amazon-bedrock" => {
+            let c = cloud_config(provider, home)
+            // An explicit --base-url supplies the endpoint, so a key alone is enough.
+            api_key = c.api_key.clone()
+            has_key = c.has_key || (!c.api_key.is_empty() && !preferred_base_url.is_empty())
+            key_var = c.key_var.clone()
+            default_base = c.base_url.clone()
+        }
+        _ => {
+            let found = provider_auth(agent_dir, models_json, provider)
+            api_key = found.key.clone()
+            has_key = !api_key.is_empty()
+            let names = provider_env_names(provider)
+            for name in names.split(",") { key_var = name.clone() }
+            default_base = model_info(models_json, provider, model).base_url
+        }
+    }
+
+    let base_url = if !preferred_base_url.is_empty() {
+        preferred_base_url.clone()
+    } else {
+        default_base
+    }
+
+    if provider == "azure" || provider == "azure-openai-responses" {
+        model = azure_deployment(model, std.sys.Env.var_non_empty("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") ?? "")
+    }
+
+    ProviderStatus {
+        provider,
+        model,
+        api_key,
+        base_url,
+        has_api_key: has_key,
+        key_env_var: key_var,
+        codex_bin,
+    }
+}
+
+pub fn is_valid_thinking_level(level: str) -> bool {
+    let low = ascii_lower(level.trim())
+    low == "off" || low == "minimal" || low == "low" || low == "medium"
+        || low == "high" || low == "xhigh" || low == "max"
+}
+
+// Splits optional trailing `:<thinking>` shorthand (e.g. `codex/gpt-6.2-sol:high`)
+// without disturbing non-thinking colon tags (e.g. `ollama/qwen3-coder:7b`).
+pub fn split_model_thinking_suffix(spec: str) -> (str, str) {
+    let t = spec.trim()
+    let last_colon: u64 = t.len()
+    for i in 0..t.len() {
+        if t.byte(i) == 58 {
+            last_colon = i
+        }
+    }
+    if last_colon >= t.len() || last_colon == 0 || last_colon + 1 >= t.len() {
+        return (t, "")
+    }
+    let base = t[0..last_colon].trim()
+    let suffix = ascii_lower(t[(last_colon + 1)..t.len()].trim())
+    if !base.is_empty() && is_valid_thinking_level(suffix) {
+        (base, suffix)
+    } else {
+        (t, "")
+    }
+}
+
+pub fn parse_model_spec(spec: str, current_provider: str) -> (str, str) {
+    let t = spec.trim()
+    let idx = t.find("/") catch { NotFound { .. } => return (current_provider.clone(), t) }
+    let prov = t[0..idx].trim()
+    let mdl = t[(idx + 1)..t.len()].trim()
+    if prov.is_empty() {
+        (current_provider.clone(), mdl)
+    } else {
+        (prov, mdl)
+    }
+}
+
+pub fn resolve_effective_provider_model(
+    cli_provider: str,
+    cli_model: str,
+    settings_provider: str,
+    settings_model: str,
+) -> (str, str) {
+    let cp = cli_provider.trim()
+    let cm = cli_model.trim()
+    let sp = settings_provider.trim()
+    let sm = settings_model.trim()
+    let cp_low = ascii_lower(cp)
+    let sp_low = ascii_lower(sp)
+
+    let eff_provider = if !cp.is_empty() { cp.clone() } else { sp.clone() }
+
+    if !cm.is_empty() {
+        if cp.is_empty() && cm.contains("/") {
+            return parse_model_spec(cm, eff_provider)
+        }
+        return (eff_provider, cm)
+    }
+
+    if sm.is_empty() {
+        return (eff_provider, "")
+    }
+    if cp.is_empty() {
+        return (eff_provider, sm)
+    }
+    if !sp.is_empty() && sp_low == cp_low {
+        return (eff_provider, sm)
+    }
+    if sp.is_empty() {
+        let prefix = "$cp_low/"
+        if ascii_lower(sm).starts_with(prefix) && sm.len() > prefix.len() {
+            return (eff_provider, sm[prefix.len()..sm.len()].trim())
+        }
+    }
+    // Explicit CLI provider differs from settings provider (or settings model has unknown owner):
+    // do not inherit an incompatible default model.
+    (eff_provider, "")
+}
+
+pub fn estimate_tokens(text: str) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    (text.len() + 3) / 4
+}
+
+pub fn anthropic_thinking_budget(effort: str) -> u64 {
+    match ascii_lower(effort.trim()) {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 4096,
+        "high" => 8192,
+        "xhigh" => 12288,
+        "max" => 16384,
+        _ => 0,
+    }
+}
+
+pub fn gemini_thinking_budget(effort: str) -> i64 {
+    match ascii_lower(effort.trim()) {
+        "off" => 0,
+        "minimal" => 512,
+        "low" => 1024,
+        "medium" => 4096,
+        "high" => 8192,
+        "xhigh" => 12288,
+        "max" => 16384,
+        _ => -1,
+    }
+}
+
+pub fn parse_anthropic_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from Anthropic: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let msg = json_str_field(err_obj, "message")
+        if msg.is_empty() {
+            msg = err_obj.encode()
+        }
+        return ProviderReply {
+            text: "Anthropic API error: $msg",
+            is_error: true,
+        }
+    }
+    let text = ""
+    let thinking = ""
+    let calls: Vec<ToolCall> = []
+    if doc.get_view("content") is .Some(arr) {
+        for i in 0..arr.len() {
+            let .Some(block) = arr.at_view(i) else { continue }
+            let kind = json_str_field(block, "type")
+            if kind == "text" {
+                let t = json_str_field(block, "text")
+                if !text.is_empty() && !t.is_empty() {
+                    text.push("\n")
+                }
+                text.push(t)
+            } else if kind == "thinking" {
+                let th = json_str_field(block, "thinking")
+                if !thinking.is_empty() && !th.is_empty() {
+                    thinking.push("\n")
+                }
+                thinking.push(th)
+            } else if kind == "tool_use" {
+                let id = json_str_field(block, "id")
+                let name = json_str_field(block, "name")
+                if block.get_view("input") is .Some(inp) {
+                    calls.push(tool_call_from_json(id, name, inp.clone()))
+                } else {
+                    calls.push(ToolCall { id, name })
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    let cread: u64 = 0
+    let cwrite: u64 = 0
+    if doc.get_view("usage") is .Some(u) {
+        tin = json_u64_field(u, "input_tokens")
+        tout = json_u64_field(u, "output_tokens")
+        cread = json_u64_field(u, "cache_read_input_tokens")
+        cwrite = json_u64_field(u, "cache_creation_input_tokens")
+    }
+    ProviderReply {
+        cache_read: cread,
+        cache_write: cwrite,
+        thinking,
+        text,
+        tool_calls: calls,
+        tokens_in: tin,
+        tokens_out: tout,
+        stop_reason: json_str_field(doc, "stop_reason"),
+    }
+}
+
+// A base URL may already name its API version (".../v1", ".../paas/v4").
+pub fn chat_url(base: str) -> str {
+    let trimmed = base.clone()
+    while trimmed.ends_with("/") { trimmed = trimmed[0..(trimmed.len() - 1)].clone() }
+    let digits: u64 = 0
+    while digits < trimmed.len() {
+        let c = trimmed.byte(trimmed.len() - 1 - digits)
+        if c < 48 || c > 57 { break }
+        digits += 1
+    }
+    let versioned = digits > 0 && trimmed.len() >= digits + 2 && trimmed[(trimmed.len() - digits - 2)..(trimmed.len() - digits)] == "/v"
+    if versioned { "$trimmed/chat/completions" } else { "$trimmed/v1/chat/completions" }
+}
+
+// The status and the upstream reason, which routers put beside a vague message.
+// The status also tells the retry logic that a 429 or 503 is worth another try.
+fn error_detail(e: std.json.Value) -> str {
+    let out = ""
+    let code = json_u64_field(e, "code")
+    if code > 0 { out.push(" (HTTP $code)") }
+    if e.get_view("metadata") is .Some(m) {
+        let raw = json_str_field(m, "raw")
+        if !raw.is_empty() { out.push(": ${truncate_text(raw, 200)}") }
+    }
+    out
+}
+
+fn error_body_message(raw: str) -> str {
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    if doc.get_view("error") is .Some(e) { return "${json_str_field(e, "message")}${error_detail(e.to_owned())}" }
+    json_str_field(doc, "message")
+}
+
+// A response with nothing in it is usually an error body that was not a stream.
+pub fn explain_empty_reply(reply: ProviderReply, raw: str) -> ProviderReply {
+    if reply.is_error || !reply.text.is_empty() || !reply.tool_calls.is_empty() || !reply.thinking.is_empty() { return reply.clone() }
+    if raw.trim().is_empty() || raw.contains("data:") { return reply.clone() }
+    let message = ""
+    message = error_body_message(raw)
+    if message.is_empty() { message = truncate_text(raw.trim(), 300) }
+    ProviderReply { text: "API error: $message", is_error: true }
+}
+
+pub fn parse_openai_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from OpenAI: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let msg = json_str_field(err_obj, "message")
+        if msg.is_empty() {
+            msg = err_obj.encode()
+        }
+        msg = "$msg${error_detail(err_obj.to_owned())}"
+        return ProviderReply {
+            text: "OpenAI API error: $msg",
+            is_error: true,
+        }
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let stop_reason = ""
+    if doc.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            stop_reason = json_str_field(c0, "finish_reason")
+            if c0.get_view("message") is .Some(msg) {
+                text = json_str_field(msg, "content")
+                if msg.get_view("tool_calls") is .Some(tcs) {
+                    for i in 0..tcs.len() {
+                        let .Some(tc_val) = tcs.at_view(i) else { continue }
+                        let id = json_str_field(tc_val, "id")
+                        if tc_val.get_view("function") is .Some(fn_val) {
+                            let name = json_str_field(fn_val, "name")
+                            let args_str = json_str_field(fn_val, "arguments")
+                            let args_val = std.json.Value.parse(args_str) catch {
+                                std.json.Bad { .. } => std.json.Value.Null
+                            }
+                            calls.push(tool_call_from_json(id, name, args_val))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    let cread: u64 = 0
+    if doc.get_view("usage") is .Some(u) {
+        let (fresh, read, _) = openai_prompt_usage(u.to_owned())
+        tin = fresh
+        cread = read
+        tout = json_u64_field(u, "completion_tokens")
+    }
+    ProviderReply {
+        cache_read: cread,
+        text,
+        tool_calls: calls,
+        tokens_in: tin,
+        tokens_out: tout,
+        stop_reason,
+    }
+}
+
+pub fn parse_gemini_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from Gemini: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let msg = json_str_field(err_obj, "message")
+        if msg.is_empty() {
+            msg = err_obj.encode()
+        }
+        return ProviderReply {
+            text: "Gemini API error: $msg",
+            is_error: true,
+        }
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let stop_reason = ""
+    if doc.get_view("candidates") is .Some(cands) {
+        if cands.at_view(0) is .Some(c0) {
+            stop_reason = json_str_field(c0, "finishReason")
+            if c0.get_view("content") is .Some(content) {
+                if content.get_view("parts") is .Some(parts) {
+                    for i in 0..parts.len() {
+                        let .Some(pt) = parts.at_view(i) else { continue }
+                        if pt.get_view("text") is .Some(tv) {
+                            let t = tv.as_str() ?? ""
+                            if !text.is_empty() && !t.is_empty() {
+                                text.push("\n")
+                            }
+                            text.push(t)
+                        }
+                        if pt.get_view("functionCall") is .Some(fc) {
+                            let name = json_str_field(fc, "name")
+                            let id = "gem-call-$i"
+                            if fc.get_view("args") is .Some(args_val) {
+                                calls.push(tool_call_from_json(id, name, args_val.clone()))
+                            } else {
+                                calls.push(ToolCall { id, name })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    if doc.get_view("usageMetadata") is .Some(u) {
+        tin = json_u64_field(u, "promptTokenCount")
+        tout = json_u64_field(u, "candidatesTokenCount")
+    }
+    ProviderReply {
+        text,
+        tool_calls: calls,
+        tokens_in: tin,
+        tokens_out: tout,
+        stop_reason,
+    }
+}
+
+pub fn parse_local_tool_intent(prompt: str) -> Option<ToolCall> {
+    let t = prompt.trim()
+    let parts = split_first_word(t)
+    let verb = ascii_lower(parts.0)
+    let rest = parts.1.trim()
+    match verb {
+        "read" | "cat" => {
+            if rest.is_empty() { return .None }
+            .Some(ToolCall { id: "local-read", name: "read", path: rest })
+        }
+        "bash" | "run" | "sh" | "exec" => {
+            if rest.is_empty() { return .None }
+            .Some(ToolCall { id: "local-bash", name: "bash", command: rest })
+        }
+        "ls" => {
+            .Some(ToolCall { id: "local-ls", name: "ls", path: rest })
+        }
+        "find" => {
+            .Some(ToolCall { id: "local-find", name: "find", pattern: rest })
+        }
+        "grep" => {
+            let gp = split_first_word(rest)
+            if gp.0.is_empty() { return .None }
+            let target = if gp.1.is_empty() { "." } else { gp.1 }
+            .Some(ToolCall { id: "local-grep", name: "grep", pattern: gp.0, path: target })
+        }
+        "pwd" => {
+            .Some(ToolCall { id: "local-bash", name: "bash", command: "pwd" })
+        }
+        _ => {
+            if t.starts_with("!") && t.len() > 1 {
+                let cmd = t[1..t.len()].trim()
+                if !cmd.is_empty() {
+                    return .Some(ToolCall { id: "local-bash", name: "bash", command: cmd })
+                }
+            }
+            .None
+        }
+    }
+}
+
+pub fn run_local_turn(prompt: str, s: AppState) -> ProviderReply {
+    let tin = estimate_tokens(prompt)
+    let intent = parse_local_tool_intent(prompt)
+    if intent is .Some(tc) {
+        let calls: Vec<ToolCall> = [tc.clone()]
+        return ProviderReply {
+            thinking: "Dispatching local tool '${tc.name}' directly inside the Blood runtime.",
+            text: "Running `${tool_summary(tc)}`...",
+            tool_calls: calls,
+            tokens_in: tin,
+            tokens_out: 18,
+            stop_reason: "tool_use",
+        }
+    }
+    let reply = "Pi (${s.provider}/${s.model}) received: \"$prompt\"\n\n"
+    reply.push("Running in local mode (no API key required). Direct commands:\n")
+    reply.push("  read <path>           inspect a file with line numbers\n")
+    reply.push("  ls [dir]              list directory contents\n")
+    reply.push("  find <pattern>        find files matching pattern\n")
+    reply.push("  grep <pat> <file>     search text in a file\n")
+    reply.push("  !<command>            run any shell command via bash\n")
+    reply.push("  /help                 show all slash commands\n")
+    reply.push("\nSet ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or ~/.pi/agent/auth.json for live streaming tool-calling.")
+    ProviderReply {
+        thinking: "No external API key active; responding with local Blood engine.",
+        text: reply,
+        tokens_in: tin,
+        tokens_out: estimate_tokens(reply),
+        stop_reason: "end_turn",
+    }
+}

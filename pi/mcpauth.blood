@@ -1,0 +1,343 @@
+namespace blood_pi
+
+// OAuth sign-in for remote MCP servers: discovery, client registration, PKCE,
+// a loopback redirect, and tokens kept in mcp-auth.json as pi keys them.
+
+pub fn uses_oauth(server: McpServer) -> bool {
+    if server.url.is_empty() || !server.auth_provider.is_empty() { return false }
+    for h in server.headers {
+        if ascii_lower(h).starts_with("authorization:") { return false }
+    }
+    true
+}
+
+pub fn provider_token(agent_dir: str, provider: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    stored_key(agent_dir, provider)
+}
+
+// The URL as JavaScript's URL prints it: a bare origin gets a slash.
+fn url_form(url: str) -> str {
+    let at = url.find("://") catch { NotFound { .. } => return url.clone() }
+    if url[(at + 3)..url.len()].contains("/") { url.clone() } else { "$url/" }
+}
+
+fn auth_key(server: McpServer) -> str {
+    "mcp__${server.name.replace("-", "_")}|${url_form(server.url)}"
+}
+
+fn auth_file(agent_dir: str) -> str {
+    std.path.join(agent_dir, "mcp-auth.json")
+}
+
+fn auth_states(agent_dir: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(auth_file(agent_dir)) catch { std.sys.IoError { .. } | std.Malformed { .. } => "{}" }
+}
+
+fn server_state(agent_dir: str, server: McpServer) -> std.json.Value needs { std.sys.Fs } {
+    let doc = std.json.Value.parse(auth_states(agent_dir)) catch { std.json.Bad { .. } => return std.json.Value.Null }
+    match doc.get_view(auth_key(server)) {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn nested(v: std.json.Value, key: str, field: str) -> str {
+    match v.get_view(key) {
+        .Some(inner) => json_str_field(inner, field),
+        .None => "",
+    }
+}
+
+// The file is private before any token is written to it.
+fn save_states(agent_dir: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.Fs.make_dir_all(agent_dir) catch { std.sys.IoError { .. } => () }
+    let path = auth_file(agent_dir)
+    let cmd = std.sys.command("sh")
+    for a in ["-c", "umask 077 && : >> \"$$1\" && chmod 600 \"$$1\"", "sh"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, path.clone())
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    if !(res.status is .Code(0)) { return false }
+    let _ = std.sys.write_text(path, "$text\n") catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn stored_token(agent_dir: str, server: McpServer) -> str needs { std.sys.Fs } {
+    nested(server_state(agent_dir, server), "tokens", "access_token")
+}
+
+pub fn forget_token(agent_dir: str, server: McpServer) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if server_state(agent_dir, server) is .Null { return false }
+    save_states(agent_dir, json_with_member(auth_states(agent_dir), auth_key(server), ""))
+}
+
+pub fn remember_challenge(server: McpServer, challenge: str) needs { StdioProcSys } {
+    let k = str_bytes_raw("challenge ${server.name}")
+    let v = str_bytes_raw(challenge)
+    let _ = StdioProcSys.bc_kv_set(k.view_of(), v.view_of())
+}
+
+pub fn url_encode(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b / 16).to_u64()))
+            out.push_byte(hex.byte((b % 16).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+fn hex_value(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { 0 }
+}
+
+fn url_decode(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 37 && i + 2 < text.len() {
+            out.push_byte(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
+            i += 3
+        } else {
+            out.push_byte(if b == 43 { 32u8 } else { b })
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn query_param(url: str, name: str) -> str {
+    let at = url.find("?") catch { NotFound { .. } => return "" }
+    for pair in url[(at + 1)..url.len()].clone().split("&") {
+        if pair.starts_with("$name=") { return url_decode(pair[(name.len() + 1)..pair.len()].clone()) }
+    }
+    ""
+}
+
+fn quoted(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+// GET, or POST when a body is given; returns (status, body).
+fn web(url: str, kind: str, body: str) -> (u64, str) needs { std.sys.Process, std.sys.Fs } {
+    let config = "url = \"${quoted(url)}\"\nheader = \"Accept: application/json\"\n"
+    if !kind.is_empty() {
+        config.push("header = \"Content-Type: $kind\"\ndata-raw = \"${quoted(body)}\"\n")
+    }
+    let (status, _, _, text) = split_http(run_curl(config, 30))
+    (status, text)
+}
+
+fn get_json(url: str) -> Option<std.json.Value> needs { std.sys.Process, std.sys.Fs } {
+    let (status, body) = web(url, "", "")
+    if status != 200 { return .None }
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+// (origin, path) of a URL.
+fn split_url(url: str) -> (str, str) {
+    let at = url.find("://") catch { NotFound { .. } => return (url.clone(), "") }
+    let slash = url.find_from("/", at + 3) catch { NotFound { .. } => return (url.clone(), "") }
+    let path = url[slash..url.len()].clone()
+    while path.ends_with("/") { path = path[0..(path.len() - 1)].clone() }
+    (url[0..slash].clone(), path)
+}
+
+fn first_string(v: std.json.Value, key: str) -> str {
+    let list = json_str_array_field(v, key)
+    if list.is_empty() { "" } else { list[0].clone() }
+}
+
+fn challenge_value(challenge: str, name: str) -> str {
+    let at = challenge.find("$name=\"") catch { NotFound { .. } => return "" }
+    let from = at + name.len() + 2
+    let end = challenge.find_from("\"", from) catch { NotFound { .. } => return "" }
+    challenge[from..end].clone()
+}
+
+struct Endpoints {
+    authorize: str,
+    token: str,
+    register: str,
+    scope: str,
+}
+
+fn discover(server: McpServer, settings: std.json.Value, challenge: str) -> Result<Endpoints, str> needs { std.sys.Process, std.sys.Fs } {
+    let (origin, path) = split_url(server.url)
+    let scope = challenge_value(challenge, "scope")
+    let issuer = origin.clone()
+    let candidates: Vec<str> = []
+    let advertised = challenge_value(challenge, "resource_metadata")
+    if !advertised.is_empty() { candidates.push(advertised) }
+    candidates.push("$origin/.well-known/oauth-protected-resource$path")
+    candidates.push("$origin/.well-known/oauth-protected-resource")
+    for url in candidates {
+        if get_json(url) is .Some(doc) {
+            let found = first_string(doc, "authorization_servers")
+            if !found.is_empty() { issuer = found }
+            if scope.is_empty() { scope = std.text.join(json_str_array_field(doc, "scopes_supported"), " ") }
+            break
+        }
+    }
+    let configured = json_str_field(settings, "authServerMetadataUrl")
+    let metadata = std.json.Value.Null
+    if !configured.is_empty() {
+        if !configured.starts_with("https://") && !is_loopback_url(configured) {
+            return .Err("authServerMetadataUrl must use https")
+        }
+        match get_json(configured) {
+            .Some(doc) => metadata = doc.clone(),
+            .None => return .Err("could not read $configured"),
+        }
+    } else {
+        let (base, sub) = split_url(issuer)
+        for url in ["$base/.well-known/oauth-authorization-server$sub", "$base/.well-known/openid-configuration$sub", "$base$sub/.well-known/openid-configuration"] {
+            if get_json(url) is .Some(doc) {
+                let named = json_str_field(doc, "issuer")
+                if !named.is_empty() && named != issuer && named != "$issuer/" && "$named/" != issuer {
+                    return .Err("authorization server metadata names issuer $named, expected $issuer")
+                }
+                metadata = doc.clone()
+                break
+            }
+        }
+    }
+    let authorize = json_str_field(metadata, "authorization_endpoint")
+    let token = json_str_field(metadata, "token_endpoint")
+    let register = json_str_field(metadata, "registration_endpoint")
+    if authorize.is_empty() {
+        let (base, _) = split_url(issuer)
+        authorize = "$base/authorize"
+        token = "$base/token"
+        register = "$base/register"
+    }
+    let wanted = json_str_field(settings, "scope")
+    if !wanted.is_empty() { scope = if scope.is_empty() || scope == wanted { wanted } else { "$wanted $scope" } }
+    .Ok(Endpoints { authorize, token, register, scope })
+}
+
+fn shell_text(script: str, arg: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    for a in ["-c", script.clone(), "sh"] { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.arg(mut cmd, arg.clone())
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    res.stdout.trim()
+}
+
+fn save_tokens(agent_dir: str, server: McpServer, reply: str, client: str, token_url: str, old_refresh: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let v = std.json.Value.parse(reply) catch { std.json.Bad { .. } => return false }
+    if json_str_field(v, "access_token").is_empty() { return false }
+    let tokens = reply.clone()
+    if json_str_field(v, "refresh_token").is_empty() && !old_refresh.is_empty() {
+        tokens = json_with_member(reply, "refresh_token", json_string(old_refresh))
+    }
+    let compact = std.json.encode<std.json.Value>(std.json.Value.parse(tokens) catch { std.json.Bad { .. } => return false })
+    let entry = "{\"tokens\":$compact,\"client\":$client,\"tokenEndpoint\":${json_string(token_url)}}"
+    save_states(agent_dir, json_with_member(auth_states(agent_dir), auth_key(server), entry))
+}
+
+pub fn refresh_token(agent_dir: str, server: McpServer) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let state = server_state(agent_dir, server)
+    let refresh = nested(state, "tokens", "refresh_token")
+    let token_url = json_str_field(state, "tokenEndpoint")
+    if refresh.is_empty() || token_url.is_empty() { return false }
+    let id = nested(state, "client", "client_id")
+    let secret = nested(state, "client", "client_secret")
+    let form = "grant_type=refresh_token&refresh_token=${url_encode(refresh)}&client_id=${url_encode(id)}&resource=${url_encode(server.url)}"
+    if !secret.is_empty() { form.push("&client_secret=${url_encode(secret)}") }
+    let (status, body) = web(token_url, "application/x-www-form-urlencoded", form)
+    if status != 200 { return false }
+    let client = match state.get_view("client") {
+        .Some(c) => std.json.encode<std.json.Value>(c.to_owned()),
+        .None => "{}",
+    }
+    save_tokens(agent_dir, server, body, client, token_url, refresh)
+}
+
+fn open_browser(url: str) needs { std.sys.Process, std.sys.Env } {
+    let browser = std.sys.Env.var_non_empty("BROWSER") ?? "open"
+    let _ = shell_text("\"${browser.replace("\"", "")}\" \"$$1\" >/dev/null 2>&1 &", url)
+}
+
+// Run the browser sign-in; `announce` is shown before waiting.
+pub fn sign_in(agent_dir: str, server: McpServer, timeout_s: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, StdioProcSys } {
+    let settings = std.json.Value.parse(if server.oauth.is_empty() { "{}" } else { server.oauth.clone() }) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let k = str_bytes_raw("challenge ${server.name}")
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let n = StdioProcSys.bc_kv_get(k.view_of(), mut buf.items.slice_mut(0u64, 8192u64))
+    let challenge = if n > 0i64 { decode_utf8_bytes_lossy(buf[0u64..n.to_u64()]) } else { "" }
+    let ends = match discover(server, settings, challenge) {
+        .Ok(e) => Endpoints { authorize: e.authorize.clone(), token: e.token.clone(), register: e.register.clone(), scope: e.scope.clone() },
+        .Err(why) => return .Err(why.clone()),
+    }
+    let port: Vec<i32> = [0i32]
+    let fd = StdioProcSys.bc_listen(json_u64_field(settings, "callbackPort").to_i64(), mut port.slice_mut(0u64, 1u64))
+    if fd < 0i64 { return .Err("could not listen for the redirect (port in use?)") }
+    let listener = fd.to_i32()
+    defer { let _ = StdioProcSys.bc_close_fd(listener) }
+    let redirect = json_str_field(settings, "callbackUrl")
+    if redirect.is_empty() {
+        redirect = "http://127.0.0.1:${port[0]}/callback"
+    } else if !is_loopback_url(redirect) {
+        return .Err("oauth.callbackUrl must use http on localhost, 127.0.0.1, or [::1]")
+    }
+    let client_id = json_str_field(settings, "clientId")
+    let secret = expand_env_refs(json_str_field(settings, "clientSecret"))
+    let state_now = server_state(agent_dir, server)
+    if client_id.is_empty() && nested(state_now, "client", "redirect_uri") == redirect {
+        client_id = nested(state_now, "client", "client_id")
+        secret = nested(state_now, "client", "client_secret")
+    }
+    if client_id.is_empty() {
+        if ends.register.is_empty() { return .Err("the authorization server has no client registration; set oauth.clientId") }
+        let name = json_str_field(settings, "clientName")
+        if name.is_empty() { name = "pi" }
+        let body = "{\"client_name\":${json_string(name)},\"redirect_uris\":[${json_string(redirect)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+        let (status, reply) = web(ends.register, "application/json", body)
+        if status != 200 && status != 201 { return .Err("client registration failed (HTTP $status)") }
+        let v = std.json.Value.parse(reply) catch { std.json.Bad { .. } => return .Err("client registration sent invalid JSON") }
+        client_id = json_str_field(v, "client_id")
+        secret = json_str_field(v, "client_secret")
+        if client_id.is_empty() { return .Err("client registration returned no client_id") }
+    }
+    let verifier = shell_text("openssl rand -hex 32", "")
+    let nonce = shell_text("openssl rand -hex 16", "")
+    let digest = shell_text("printf %s \"$$1\" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '='", verifier)
+    if verifier.is_empty() || nonce.is_empty() || digest.is_empty() { return .Err("openssl is needed to sign in") }
+    let joiner = if ends.authorize.contains("?") { "&" } else { "?" }
+    let url = "${ends.authorize}${joiner}response_type=code&client_id=${url_encode(client_id)}&redirect_uri=${url_encode(redirect)}&code_challenge=$digest&code_challenge_method=S256&state=$nonce&resource=${url_encode(server.url)}"
+    if !ends.scope.is_empty() { url.push("&scope=${url_encode(ends.scope)}") }
+    say("Sign in to MCP server \"${server.name}\" in your browser:\n$url")
+    open_browser(url)
+    let got: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    let response = ""
+    let waited: u64 = 0
+    while waited < timeout_s * 10 && response.is_empty() {
+        let len = StdioProcSys.bc_await_redirect(listener, 100i64, mut got.items.slice_mut(0u64, 8192u64))
+        waited += 1
+        if len <= 0i64 { continue }
+        let target = decode_utf8_bytes_lossy(got[0u64..len.to_u64()])
+        // Browsers also ask for things like /favicon.ico.
+        if target.contains("code=") || target.contains("error=") { response = target }
+    }
+    if response.is_empty() {
+        return .Err("cancelled or not completed within $timeout_s seconds")
+    }
+    let failure = query_param(response, "error")
+    if !failure.is_empty() { return .Err("$failure ${query_param(response, "error_description")}".trim()) }
+    if query_param(response, "state") != nonce { return .Err("the redirect has the wrong state") }
+    let form = "grant_type=authorization_code&code=${url_encode(query_param(response, "code"))}&redirect_uri=${url_encode(redirect)}&client_id=${url_encode(client_id)}&code_verifier=$verifier&resource=${url_encode(server.url)}"
+    if !secret.is_empty() { form.push("&client_secret=${url_encode(secret)}") }
+    let (status, body) = web(ends.token, "application/x-www-form-urlencoded", form)
+    if status != 200 { return .Err("the token request failed (HTTP $status)") }
+    let client = "{\"client_id\":${json_string(client_id)},\"client_secret\":${json_string(secret)},\"redirect_uri\":${json_string(redirect)}}"
+    if !save_tokens(agent_dir, server, body, client, ends.token, "") { return .Err("the token reply could not be saved") }
+    .Ok("Signed in to MCP server \"${server.name}\"")
+}

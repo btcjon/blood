@@ -1,0 +1,78 @@
+namespace providers
+
+test "registry looks up capabilities by instance id" {
+    let reg = ProviderRegistry.with_defaults()
+    let caps = reg.capabilities_for("inst-claude-default")?
+    assert caps.streaming
+    assert reg.can_handoff("inst-codex-default")?
+    assert reg.instances.len() == 8
+}
+
+test "missing provider returns NotFound" {
+    let reg = ProviderRegistry.new()
+    let found = try {
+        let _ = reg.capabilities_for("missing")?
+        true
+    } catch {
+        ProviderError.NotFound => false
+        _ => false
+    }
+    assert !found
+}
+
+test "build_handoff_context keeps recent messages" {
+    let msgs = [
+        contracts.ThreadMessage {
+            seq: 1
+            thread_id: "t1"
+            role: .User
+            provider_instance_id: "inst-claude-default"
+            content: "first"
+        },
+        contracts.ThreadMessage {
+            seq: 2
+            thread_id: "t1"
+            role: .Assistant
+            provider_instance_id: "inst-claude-default"
+            content: "second"
+        },
+        contracts.ThreadMessage {
+            seq: 3
+            thread_id: "t1"
+            role: .User
+            provider_instance_id: "inst-codex-default"
+            content: "third"
+        },
+    ]
+    let ctx = build_handoff_context(msgs, 2)
+    assert !ctx.contains("first")
+    assert ctx.contains("[ASSISTANT] second")
+    assert ctx.contains("[USER] third")
+    assert permission_flag(.FullAuto) == "bypassPermissions / full-auto"
+    let cmd = format_turn_command("claude", "/repo", .Ask, "hi")
+    assert cmd.contains("'--permission-mode' 'manual'")
+    assert cmd.contains("'--permission-prompts' 'none'")
+    assert !cmd.contains("ask")
+}
+
+test "the detached turn command puts its PATH additions in the provider's environment" {
+    provide { std.sys.Host } {
+        let line = format_turn_command_for("inst-pi-default", "/usr/bin/env", "/tmp", .Ask, "hi")
+        // Swap the provider invocation for a probe that prints PATH from a child process.
+        let cut = try {
+            std.text.split_once(line, "'/usr/bin/env'")?
+        } catch {
+            std.NotFound { .. } => { assert false; return }
+        }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args.push("-c")
+        cmd.args.push("PATH=/usr/bin:/bin; ${cut.before}/usr/bin/env")
+        let out = std.sys.Process.run(cmd)?
+        assert out.stdout.contains("PATH=/opt/homebrew/bin:")
+    }
+}
+
+test "a known instance id decides the transport even if the path mentions another CLI" {
+    assert transport_for("inst-codex-default", "/Users/x/.claude/bin/codex") == .Codex
+    assert transport_for("", "/usr/local/bin/claude") == .Claude
+}

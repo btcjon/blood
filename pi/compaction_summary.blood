@@ -1,0 +1,162 @@
+namespace blood_pi
+
+// pi's compaction: where to cut, what to send the model, and the file lists.
+
+pub const SUMMARIZATION_PROMPT: str = "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+
+pub const UPDATE_SUMMARIZATION_PROMPT: str = "The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.\n\nUpdate the existing structured summary with new information. RULES:\n- PRESERVE all existing information from the previous summary\n- ADD new progress, decisions, and context from the new messages\n- UPDATE the Progress section: move items from \"In Progress\" to \"Done\" when completed\n- UPDATE \"Next Steps\" based on what was accomplished\n- PRESERVE exact file paths, function names, and error messages\n- If something is no longer relevant, you may remove it\n\nUse this EXACT format:\n\n## Goal\n[Preserve existing goals, add new ones if the task expanded]\n\n## Constraints & Preferences\n- [Preserve existing, add new ones discovered]\n\n## Progress\n### Done\n- [x] [Include previously done items AND newly completed items]\n\n### In Progress\n- [ ] [Current work - update based on progress]\n\n### Blocked\n- [Current blockers - remove if resolved]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale] (preserve all previous, add new)\n\n## Next Steps\n1. [Update based on current state]\n\n## Critical Context\n- [Preserve important context, add new if needed]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+
+pub const TURN_PREFIX_PROMPT: str = "The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.\n\nCreate a concise checkpoint of the user's request and the progress shown above. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.\n\n## Original Request\n[What did the user ask for?]\n\n## Progress So Far\n- [Key decisions and work completed in these messages]\n\n## Context Needed to Continue\n- [Information from these messages needed to understand the later work]\n\nOnly summarize information explicitly present above. Do not infer or recreate later messages."
+
+pub struct CompactionCut {
+    // Index of the first message kept; `start` when there is nothing to summarize.
+    pub first_kept: u64,
+    // For a turn split in two, the index where that turn began.
+    pub turn_start: u64,
+    pub split: bool,
+}
+
+// Keep about `keep_tokens` of recent messages. Cuts fall on user or assistant
+// messages, never between a tool call and its result.
+pub fn find_cut_point(path: [Message], start: u64, keep_tokens: u64) -> CompactionCut {
+    let cuts: Vec<u64> = []
+    for i in start..path.len() {
+        if path[i].role == .User || path[i].role == .Assistant { cuts.push(i) }
+    }
+    if cuts.is_empty() { return CompactionCut { first_kept: start, turn_start: start, split: false } }
+    let cut = cuts[0]
+    let kept: u64 = 0
+    let i = path.len()
+    while i > start {
+        i -= 1
+        let tokens = estimate_message_tokens(path[i])
+        if tokens == 0 { continue }
+        kept += tokens
+        if kept >= keep_tokens {
+            cut = cuts[cuts.len() - 1]
+            for c in cuts {
+                if c >= i {
+                    cut = c
+                    break
+                }
+            }
+            break
+        }
+    }
+    let at = cut
+    // Local notes just before the cut travel with what follows them.
+    while cut > start && path[cut - 1].role == .System { cut -= 1 }
+    if path[at].role == .User { return CompactionCut { first_kept: cut, turn_start: cut, split: false } }
+    let turn = at
+    while turn > start {
+        turn -= 1
+        if path[turn].role == .User { return CompactionCut { first_kept: cut, turn_start: turn, split: true } }
+    }
+    CompactionCut { first_kept: cut, turn_start: cut, split: false }
+}
+
+pub fn truncate_for_summary(text: str) -> str {
+    if text.len() <= 2000 { return text.clone() }
+    let end: u64 = 2000
+    // Not inside a UTF-8 character.
+    while end > 0 && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    "${text[0..end]}\n\n[... ${text.len() - end} more characters truncated]"
+}
+
+fn call_text(tc: ToolCall) -> str {
+    let args = tool_args_json_str(tc)
+    let doc = std.json.Value.parse(args) catch { std.json.Bad { .. } => return "${tc.name}()" }
+    let pairs: Vec<str> = []
+    for name in object_keys(doc.clone()) {
+        if doc.get_view(name) is .Some(v) { pairs.push("$name=${v.encode()}") }
+    }
+    "${tc.name}(${std.text.join(pairs, ", ")})"
+}
+
+pub fn serialize_conversation(path: [Message], from: u64, to: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..to {
+        let m = path[i]
+        match m.role {
+            .User => {
+                if !m.content.is_empty() { parts.push("[User]: ${m.content}") }
+            }
+            .Assistant => {
+                if !m.content.is_empty() { parts.push("[Assistant]: ${m.content}") }
+                let calls: Vec<str> = []
+                for tc in m.tool_calls { calls.push(call_text(tc)) }
+                if !calls.is_empty() { parts.push("[Assistant tool calls]: ${std.text.join(calls, "; ")}") }
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    if !tr.output.is_empty() { parts.push("[Tool result]: ${truncate_for_summary(tr.output)}") }
+                }
+            }
+            .System => ()
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+fn detail_list(object: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Value.parse(json_member(object, key)) catch { std.json.Bad { .. } => return out }
+    for i in 0..doc.len() {
+        let .Some(v) = doc.at_view(i) else { continue }
+        if v.as_str() is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+fn insert_sorted(mut list: Vec<str>, value: str) {
+    if list.contains(value) { return }
+    list.push(value.clone())
+    let i = list.len() - 1
+    while i > 0 && str_less(list[i], list[i - 1]) {
+        let above = list[i - 1].clone()
+        list[i - 1] = list[i].clone()
+        list[i] = above
+        i -= 1
+    }
+}
+
+pub struct FileLists {
+    pub read: Vec<str>,
+    pub modified: Vec<str>,
+}
+
+// Files the summarized messages read or changed, plus the previous compaction's.
+pub fn file_lists(path: [Message], from: u64, to: u64, previous: str) -> FileLists {
+    let details = json_member(previous, "details")
+    let seen: Vec<str> = []
+    let modified: Vec<str> = []
+    for f in detail_list(details, "readFiles") { insert_sorted(mut seen, f) }
+    for f in detail_list(details, "modifiedFiles") { insert_sorted(mut modified, f) }
+    for i in from..to {
+        for tc in path[i].tool_calls {
+            if tc.path.is_empty() { continue }
+            if tc.name == "read" { insert_sorted(mut seen, tc.path) }
+            if tc.name == "write" || tc.name == "edit" { insert_sorted(mut modified, tc.path) }
+        }
+    }
+    let read: Vec<str> = []
+    for f in seen {
+        if !modified.contains(f) { read.push(f.clone()) }
+    }
+    FileLists { read: read, modified: modified }
+}
+
+pub fn file_lists_text(files: FileLists) -> str {
+    let out = ""
+    if !files.read.is_empty() { out.push("\n\n<read-files>\n${std.text.join(files.read.clone(), "\n")}\n</read-files>") }
+    if !files.modified.is_empty() { out.push("\n\n<modified-files>\n${std.text.join(files.modified.clone(), "\n")}\n</modified-files>") }
+    out
+}
+
+pub fn file_lists_json(files: FileLists) -> str {
+    let read: Vec<str> = []
+    for f in files.read { read.push(json_string(f.clone())) }
+    let modified: Vec<str> = []
+    for f in files.modified { modified.push(json_string(f.clone())) }
+    "{\"readFiles\":[${std.text.join(read, ",")}],\"modifiedFiles\":[${std.text.join(modified, ",")}]}"
+}

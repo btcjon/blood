@@ -1,0 +1,12 @@
+{
+  "name": "fixture-rebuild",
+  "viewport_width": 1280,
+  "viewport_height": 800,
+  "primary_color": "#2563eb",
+  "bg_color": "#f8fafc",
+  "font_family": "Inter",
+  "base_font_px": 15,
+  "spacing_unit_px": 8,
+  "header_height_px": 60,
+  "column_count": 2
+}

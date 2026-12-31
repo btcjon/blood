@@ -1,0 +1,124 @@
+// Model list and streamed replies from the public Responses API.
+
+pub fn list_models(token: str) -> Vec<str> needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env
+} fails { AuthError } {
+    let api = endpoints().api
+    let reply = fetch("$api/models", token, "", "")?
+    if reply.status != 200u16 {
+        let status = reply.status
+        fail AuthError.Bad { message: "model list failed ($status)" }
+    }
+    let doc = parse_json(reply.body)?
+    let names: Vec<str> = []
+    if doc.get_view("models") is .Some(models) {
+        let i: u64 = 0u64
+        while true {
+            let item: Option<std.json.Value> = try { .Some(models.at(i)?) } catch { std.NotFound { .. } => .None }
+            match item {
+                .Some(m) => {
+                    if json_str(m, "visibility") == "list" { names.push(json_str(m, "slug")) }
+                }
+                .None => break,
+            }
+            i += 1u64
+        }
+    }
+    names
+}
+
+pub struct Turn {
+    text: str
+    input_tokens: u64
+    output_tokens: u64
+}
+
+/// `store: false` and `stream: true` are required on this route.
+pub fn turn_request(model: str, prompt: str) -> str {
+    let m = quote(model)
+    let p = quote(prompt)
+    "{\"model\":$m,\"input\":[{\"role\":\"user\",\"content\":$p}],\"store\":false,\"stream\":true}"
+}
+
+/// Prints text as it arrives. Success needs `response.completed`.
+pub fn stream_reply(token: str, request: str) -> Turn needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio
+} fails { AuthError } {
+    let api = endpoints().api
+    let stream = open_request("$api/responses", token, "application/json", request)?
+    let status = http.HttpStream.status(stream)
+    let pending: Vec<u8> = []
+    let body: Vec<u8> = []
+    let text = ""
+    let input_tokens: u64 = 0u64
+    let output_tokens: u64 = 0u64
+    let completed = false
+    let failure = ""
+    while !completed && failure.is_empty() {
+        let chunk = http.HttpStream.next_chunk(mut stream) catch {
+            e => {
+                failure = "stream failed: ${std.text.show(e)}"
+                Option<Vec<u8>>.None
+            }
+        }
+        let data = match chunk {
+            .Some(d) => d,
+            .None => break,
+        }
+        for b in data {
+            if status != 200u16 {
+                if body.len() < 65536u64 { body.push(b) }
+                continue
+            }
+            if b != 10u8 {
+                if pending.len() > 8_000_000u64 {
+                    failure = "stream line is too long"
+                    break
+                }
+                pending.push(b)
+                continue
+            }
+            let line = std.text.from_utf8_lossy(pending.view_of())
+            pending = []
+            if !line.starts_with("data:") { continue }
+            let event = parse_json(std.text.trim(line[5u64..line.len()])) catch {
+                _ => {
+                    failure = "the server sent invalid JSON"
+                    std.json.Value.Null
+                }
+            }
+            let kind = json_str(event, "type")
+            if kind == "response.output_text.delta" {
+                let delta = json_str(event, "delta")
+                text.push(delta)
+                let out = std.bytes.of_str(delta)
+                std.sys.Stdio.write_out(out.view_of()) catch { _ => {} }
+            } else if kind == "response.completed" {
+                completed = true
+                if event.get_view("response") is .Some(response) {
+                    if response.get_view("usage") is .Some(usage) {
+                        input_tokens = json_u64(usage, "input_tokens")
+                        output_tokens = json_u64(usage, "output_tokens")
+                    }
+                }
+            } else if kind == "response.failed" || kind == "response.incomplete" || kind == "error" {
+                failure = event.encode()
+                if event.get_view("response") is .Some(response) {
+                    if response.get_view("error") is .Some(error) {
+                        failure = "${json_str(error, "code")} ${json_str(error, "message")}"
+                    } else {
+                        failure = kind
+                    }
+                }
+            }
+        }
+    }
+    http.HttpStream.close(move stream)
+    if status != 200u16 {
+        let detail = std.text.from_utf8_lossy(body.view_of())
+        fail AuthError.Bad { message: "request refused ($status): $detail" }
+    }
+    if !failure.is_empty() { fail AuthError.Bad { message: failure } }
+    if !completed { fail AuthError.Bad { message: "the stream ended without response.completed" } }
+    Turn { text: text, input_tokens: input_tokens, output_tokens: output_tokens }
+}

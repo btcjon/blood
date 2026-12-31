@@ -1,0 +1,795 @@
+namespace orchestrator
+
+@derive(Copy, Eq, Show)
+pub enum OrchestratorError {
+    ThreadAlreadyExists
+    ThreadNotFound
+    EmptyMessage
+    WorktreeShared
+    PersistenceFailed
+    InvalidThreadId
+}
+
+/// Durable EventSink + persisted projection store implementing T3 Code's core boundary:
+/// events, projections, command receipts, messages, steps, and outbox effects commit
+/// together with zero external I/O inside the decision/commit path.
+pub struct EventSink {
+    pub next_seq: u64 = 1
+    pub next_effect_id: u64 = 1
+    pub env_settings: contracts.EnvironmentSettings
+    pub project_settings: Vec<contracts.ProjectSettings> = Vec.new()
+    pub events: Vec<contracts.DomainEvent> = Vec.new()
+    pub projections: Vec<contracts.ThreadProjection> = Vec.new()
+    pub messages: Vec<contracts.ThreadMessage> = Vec.new()
+    pub steps: Vec<contracts.ProjectedStep> = Vec.new()
+    pub receipts: Vec<contracts.CommandReceipt> = Vec.new()
+    pub outbox: Vec<contracts.OutboxEffect> = Vec.new()
+}
+
+pub fn EventSink.new(environment_id: str = "local") -> EventSink {
+    EventSink {
+        env_settings: contracts.EnvironmentSettings { environment_id: environment_id.clone() }
+    }
+}
+
+pub fn EventSink.snapshot(s: EventSink) -> contracts.OrchestratorSnapshot {
+    contracts.OrchestratorSnapshot {
+        next_seq: s.next_seq
+        next_effect_id: s.next_effect_id
+        env_settings: s.env_settings.clone()
+        project_settings: s.project_settings.clone()
+        events: s.events.clone()
+        projections: s.projections.clone()
+        messages: s.messages.clone()
+        steps: s.steps.clone()
+        receipts: s.receipts.clone()
+        outbox: s.outbox.clone()
+    }
+}
+
+pub fn EventSink.from_snapshot(move snap: contracts.OrchestratorSnapshot) -> EventSink {
+    EventSink {
+        next_seq: snap.next_seq
+        next_effect_id: snap.next_effect_id
+        env_settings: snap.env_settings
+        project_settings: snap.project_settings
+        events: snap.events
+        projections: snap.projections
+        messages: snap.messages
+        steps: snap.steps
+        receipts: snap.receipts
+        outbox: snap.outbox
+    }
+}
+
+/// Persists an atomic JSON snapshot to `<state_dir>/state.json` using temp-write + rename.
+/// Readers never observe a partial/truncated file.
+pub fn EventSink.save_to_dir(s: EventSink, state_dir: str) -> () needs { std.sys.Fs } fails { OrchestratorError } {
+    let encoded = contracts.encode_snapshot(s.snapshot())
+    let raw_bytes = std.bytes.of_str(encoded)
+    let final_path = std.path.join(state_dir, "state.json")
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.write_atomic(final_path, raw_bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+}
+
+/// Runs a read-modify-write transaction against `<state_dir>/state.json` guarded by an
+/// exclusive OS `flock` on `<state_dir>/state.lock`. Guarantees serializability across
+/// simultaneous CLI, HTTP, TUI, and desktop processes and auto-releases on crash.
+pub fn with_state_tx<R>(
+    state_dir: str,
+    mutate: (mut EventSink) -> std.Result<R, OrchestratorError>,
+) -> R needs { std.sys.Fs } fails { OrchestratorError } {
+    let lock_path = std.path.join(state_dir, "state.lock")
+    let lock = try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.lock_path(lock_path, .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+    let res: std.Result<R, OrchestratorError> = try {
+        let loaded = EventSink.load_from_dir(state_dir)?
+        match mutate(mut loaded) {
+            .Ok(val) => {
+                loaded.save_to_dir(state_dir)?
+                .Ok(move val)
+            }
+            .Err(e) => .Err(e)
+        }
+    } catch {
+        e => .Err(e)
+    }
+    std.sys.Fs.Lock.release(move lock)
+    match move res {
+        .Ok(val) => val
+        .Err(e) => fail e
+    }
+}
+
+/// Reloads the latest persisted snapshot from disk under an exclusive process lock,
+/// applies `cmd` idempotently, and atomically commits via rename.
+pub fn apply_and_persist(
+    state_dir: str,
+    move cmd: contracts.ThreadCommand,
+) -> contracts.CommandReceipt needs { std.sys.Fs } fails { OrchestratorError } {
+    let lock_path = std.path.join(state_dir, "state.lock")
+    let res: std.Result<contracts.CommandReceipt, OrchestratorError> = try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.with_lock(lock_path, .Exclusive, { =>
+            try {
+                let sink = EventSink.load_from_dir(state_dir)?
+                let receipt = sink.handle(cmd.clone())?
+                sink.save_to_dir(state_dir)?
+                .Ok(move receipt)
+            } catch {
+                e => .Err(e)
+            }
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+    match move res {
+        .Ok(val) => val
+        .Err(e) => fail e
+    }
+}
+
+/// Loads a previously persisted snapshot from `<state_dir>/state.json`.
+pub fn EventSink.load_from_dir(state_dir: str) -> EventSink needs { std.sys.Fs } fails { OrchestratorError } {
+    let final_path = std.path.join(state_dir, "state.json")
+    let exists = try {
+        std.sys.Fs.exists(final_path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+    if !exists {
+        return EventSink.new("local")
+    }
+    let raw = try {
+        std.sys.Fs.read_text(final_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail .PersistenceFailed
+    }
+    let snap = try {
+        contracts.decode_snapshot(raw)?
+    } catch {
+        std.json.Bad { .. } => fail .PersistenceFailed
+    }
+    EventSink.from_snapshot(move snap)
+}
+
+pub fn EventSink.find_receipt(s: EventSink, command_id: str) -> Option<contracts.CommandReceipt> {
+    for r in s.receipts {
+        if r.command_id == command_id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+pub fn EventSink.find_thread(s: EventSink, thread_id: str) -> Option<contracts.ThreadProjection> {
+    for p in s.projections {
+        if p.thread_id == thread_id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn EventSink.events_since(s: EventSink, since_seq: u64) -> Vec<contracts.DomainEvent> {
+    let out: Vec<contracts.DomainEvent> = Vec.new()
+    for ev in s.events {
+        if ev.seq() > since_seq {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+pub fn EventSink.messages_for(s: EventSink, thread_id: str) -> Vec<contracts.ThreadMessage> {
+    let out: Vec<contracts.ThreadMessage> = Vec.new()
+    for m in s.messages {
+        if m.thread_id == thread_id {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// Serializes a command, decides events from current projection state, and commits
+/// event + projection + receipt + outbox effect atomically without external I/O.
+pub fn EventSink.handle(
+    mut s: EventSink,
+    move cmd: contracts.ThreadCommand,
+) -> contracts.CommandReceipt fails { OrchestratorError } {
+    let cmd_id = cmd.command_id()
+    if s.find_receipt(cmd_id.clone()) is .Some(existing) {
+        return existing
+    }
+
+    let seq = s.next_seq
+    let eff_id = s.next_effect_id
+
+    match move cmd {
+        .CreateThread {
+            command_id,
+            thread_id,
+            workspace_path,
+            provider_instance_id,
+            permission_mode,
+        } => {
+            if !is_valid_thread_id(thread_id.clone()) {
+                fail .InvalidThreadId
+            }
+            if s.find_thread(thread_id.clone()) is .Some(_) {
+                fail .ThreadAlreadyExists
+            }
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.ThreadCreated {
+                seq
+                thread_id: thread_id.clone()
+                workspace_path: workspace_path.clone()
+                provider_instance_id: provider_instance_id.clone()
+                permission_mode
+            }
+            let proj = contracts.ThreadProjection {
+                thread_id: thread_id.clone()
+                workspace_path
+                provider_instance_id
+                permission_mode
+                status: .Idle
+                message_count: 0
+                last_seq: seq
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.projections.push(move proj)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .SendUserMessage { command_id, thread_id, body } => {
+            if body.trim().len() == 0 {
+                fail .EmptyMessage
+            }
+            let provider_id = ""
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    // An archived thread stays archived until it is explicitly restored.
+                    if p.status != .Archived {
+                        p.status = .Running
+                    }
+                    p.message_count = p.message_count + 1
+                    p.last_seq = seq
+                    provider_id = p.provider_instance_id.clone()
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            s.next_effect_id = eff_id + 1
+            let msg = contracts.ThreadMessage {
+                seq
+                thread_id: thread_id.clone()
+                role: .User
+                provider_instance_id: provider_id
+                content: body.clone()
+            }
+            let ev = contracts.DomainEvent.UserMessageRecorded {
+                seq
+                thread_id: thread_id.clone()
+                body: body.clone()
+            }
+            let eff = contracts.OutboxEffect {
+                effect_id: eff_id
+                thread_id: thread_id.clone()
+                lane: .ProviderCall
+                action: "provider.run_turn"
+                payload: body
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.messages.push(move msg)
+            s.events.push(move ev)
+            s.outbox.push(move eff)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .RecordAssistantMessage { command_id, thread_id, provider_instance_id, body } => {
+            if body.len() == 0 {
+                fail .EmptyMessage
+            }
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    if p.status != .Archived {
+                        p.status = .Idle
+                    }
+                    p.message_count = p.message_count + 1
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            // The recorded reply satisfies the thread's queued provider turns.
+            for eff in mut s.outbox {
+                if eff.thread_id == thread_id && eff.lane == .ProviderCall && !eff.retired {
+                    eff.completed = true
+                }
+            }
+            let msg = contracts.ThreadMessage {
+                seq
+                thread_id: thread_id.clone()
+                role: .Assistant
+                provider_instance_id: provider_instance_id.clone()
+                content: body.clone()
+            }
+            let ev = contracts.DomainEvent.AssistantMessageRecorded {
+                seq
+                thread_id: thread_id.clone()
+                provider_instance_id
+                body
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.messages.push(move msg)
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .RecordStep { command_id, thread_id, step_id, kind, summary, inline_work_output } => {
+            if s.find_thread(thread_id.clone()) is .None {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            let st = contracts.ProjectedStep {
+                step_id: step_id.clone()
+                thread_id: thread_id.clone()
+                seq
+                kind: kind.clone()
+                summary
+                inline_work_output
+            }
+            let ev = contracts.DomainEvent.StepRecorded {
+                seq
+                thread_id: thread_id.clone()
+                step_id
+                kind
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.steps.push(move st)
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .StopThread { command_id, thread_id } => {
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    if p.status != .Archived {
+                        p.status = .Stopping
+                    }
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            s.next_effect_id = eff_id + 1
+            let ev = contracts.DomainEvent.StopRequested {
+                seq
+                thread_id: thread_id.clone()
+            }
+            // Control lane runs independently of hung ProviderCall workers.
+            let eff = contracts.OutboxEffect {
+                effect_id: eff_id
+                thread_id: thread_id.clone()
+                lane: .Control
+                action: "provider.stop"
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.outbox.push(move eff)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .SwitchProvider { command_id, thread_id, provider_instance_id } => {
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    p.provider_instance_id = provider_instance_id.clone()
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.ProviderSwitched {
+                seq
+                thread_id: thread_id.clone()
+                provider_instance_id
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .AttachWorkspace { command_id, thread_id, workspace_path } => {
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    p.workspace_path = workspace_path.clone()
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.WorkspaceAttached {
+                seq
+                thread_id: thread_id.clone()
+                workspace_path
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .SetPermissionMode { command_id, thread_id, permission_mode } => {
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    p.permission_mode = permission_mode
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.PermissionModeChanged {
+                seq
+                thread_id: thread_id.clone()
+                permission_mode
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .ArchiveThread { command_id, thread_id } => {
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    p.status = .Archived
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.ThreadArchived {
+                seq
+                thread_id: thread_id.clone()
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .UnarchiveThread { command_id, thread_id } => {
+            let updated = false
+            for p in mut s.projections {
+                if p.thread_id == thread_id {
+                    if p.status == .Archived {
+                        p.status = .Idle
+                    }
+                    p.last_seq = seq
+                    updated = true
+                }
+            }
+            if !updated {
+                fail .ThreadNotFound
+            }
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.ThreadUnarchived {
+                seq
+                thread_id: thread_id.clone()
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .DeleteThread { command_id, thread_id } => {
+            let kept: Vec<contracts.ThreadProjection> = Vec.new()
+            let found = false
+            for p in s.projections {
+                if p.thread_id == thread_id { found = true } else { kept.push(p.clone()) }
+            }
+            if !found {
+                fail .ThreadNotFound
+            }
+            s.projections = kept
+            let messages: Vec<contracts.ThreadMessage> = Vec.new()
+            for m in s.messages {
+                if m.thread_id != thread_id { messages.push(m.clone()) }
+            }
+            s.messages = messages
+            let steps: Vec<contracts.ProjectedStep> = Vec.new()
+            for step in s.steps {
+                if step.thread_id != thread_id { steps.push(step.clone()) }
+            }
+            s.steps = steps
+            s.next_seq = seq + 1
+            let ev = contracts.DomainEvent.ThreadDeleted {
+                seq
+                thread_id: thread_id.clone()
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .RewindThread { command_id, thread_id, target_seq } => {
+            let .Some(proj) = s.find_thread(thread_id.clone()) else {
+                fail .ThreadNotFound
+            }
+            try {
+                git_ops.ensure_worktree_exclusive(thread_id.clone(), proj.workspace_path, s.projections.view_of())?
+            } catch {
+                git_ops.GitError.WorktreeSharedByAnotherThread | git_ops.GitError.WorkspaceMissing | git_ops.GitError.CommandFailed | git_ops.GitError.CliUnavailable => {
+                    fail .WorktreeShared
+                }
+            }
+            s.next_seq = seq + 1
+            s.next_effect_id = eff_id + 1
+            let ev = contracts.DomainEvent.ThreadRewound {
+                seq
+                thread_id: thread_id.clone()
+                target_seq
+            }
+            let eff = contracts.OutboxEffect {
+                effect_id: eff_id
+                thread_id: thread_id.clone()
+                lane: .Checkpoint
+                action: "checkpoint.restore"
+                payload: "$target_seq"
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.outbox.push(move eff)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .UpdateEnvironmentSettings { command_id, settings } => {
+            s.next_seq = seq + 1
+            let env_id = settings.environment_id.clone()
+            s.env_settings = settings
+            let ev = contracts.DomainEvent.EnvironmentSettingsUpdated {
+                seq
+                environment_id: env_id.clone()
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id: env_id
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+
+        .UpdateProjectSettings { command_id, settings } => {
+            s.next_seq = seq + 1
+            let path = settings.project_path.clone()
+            let replaced = false
+            for ps in mut s.project_settings {
+                if ps.project_path == path {
+                    ps.provider_instance_id = settings.provider_instance_id.clone()
+                    ps.permission_mode = settings.permission_mode
+                    replaced = true
+                }
+            }
+            if !replaced {
+                s.project_settings.push(move settings)
+            }
+            let ev = contracts.DomainEvent.ProjectSettingsUpdated {
+                seq
+                project_path: path.clone()
+            }
+            let receipt = contracts.CommandReceipt {
+                command_id
+                thread_id: path
+                committed_seq: seq
+            }
+            s.events.push(move ev)
+            s.receipts.push(receipt.clone())
+            receipt
+        }
+    }
+}
+
+/// Thread ids name files and git branches, so only a safe portable alphabet is accepted.
+pub fn is_valid_thread_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 || id.starts_with(".") || id.starts_with("-") || id.contains("..") {
+        return false
+    }
+    for b in std.bytes.of_str(id) {
+        // a-z, A-Z, 0-9, '-', '_', '.'
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// First unused `thr-N` id at or after the next sequence number.
+pub fn EventSink.next_thread_id(s: EventSink) -> str {
+    let n = s.next_seq
+    loop {
+        let id = "thr-$n"
+        if s.find_thread(id.clone()) is .None {
+            return id
+        }
+        n = n + 1
+    }
+}
+
+/// Marks a stop as carried out once the caller has actually ended the provider process.
+pub fn EventSink.settle_stopped(mut s: EventSink, thread_id: str) {
+    for p in mut s.projections {
+        if p.thread_id == thread_id && p.status != .Archived {
+            p.status = .Idle
+        }
+    }
+    for eff in mut s.outbox {
+        if eff.thread_id == thread_id && !eff.retired {
+            if eff.lane == .Control {
+                eff.completed = true
+            } else if eff.lane == .ProviderCall && !eff.completed {
+                eff.retired = true
+            }
+        }
+    }
+}
+
+/// Retires pending provider-bound effects on crash recovery rather than replaying lost processes.
+pub fn EventSink.retire_lost_provider_effects(mut s: EventSink) -> u64 {
+    let retired: u64 = 0
+    for eff in mut s.outbox {
+        if eff.lane == .ProviderCall && !eff.completed && !eff.retired {
+            eff.retired = true
+            retired = retired + 1
+        }
+    }
+    retired
+}
+
+/// Runs pending effects for a single lane (`ProviderCall`, `Control`, or `Checkpoint`).
+/// Separate lanes ensure a hung ProviderCall never blocks Stop/Cleanup.
+pub fn EventSink.drain_lane(mut s: EventSink, lane: contracts.EffectLane) -> u64 {
+    let done: u64 = 0
+    for eff in mut s.outbox {
+        if eff.lane == lane && !eff.completed && !eff.retired {
+            eff.completed = true
+            done = done + 1
+        }
+    }
+    done
+}
+
+/// Retains only the bounded replay window (`env_settings.max_retained_events`).
+/// Projections remain the source of truth after compaction.
+pub fn EventSink.compact_event_log(mut s: EventSink) -> u64 {
+    let max_keep = s.env_settings.max_retained_events
+    let total = s.events.len()
+    if total <= max_keep {
+        return 0
+    }
+    let drop_count = total - max_keep
+    s.events = s.events.slice(drop_count, total)
+    drop_count
+}
+
+/// Background step retention (matching `deleteOldToolCalls`): deletes old tool/reasoning steps
+/// unless flagged `inline_work_output`, without emitting an event. Messages are never touched.
+pub fn EventSink.prune_old_steps(mut s: EventSink, keep_last: u64) -> u64 {
+    if !s.env_settings.delete_old_tool_calls {
+        return 0
+    }
+    let total = s.steps.len()
+    if total <= keep_last {
+        return 0
+    }
+    let cutoff = total - keep_last
+    let kept: Vec<contracts.ProjectedStep> = Vec.new()
+    let pruned: u64 = 0
+    for i in 0..total {
+        let st = s.steps[i].clone()
+        if i >= cutoff || st.inline_work_output {
+            kept.push(move st)
+        } else {
+            pruned = pruned + 1
+        }
+    }
+    s.steps = kept
+    pruned
+}

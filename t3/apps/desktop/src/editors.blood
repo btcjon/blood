@@ -1,0 +1,55 @@
+namespace t3_desktop
+
+// Which editor "Open in editor" uses. Only installed ones are offered.
+
+fn editor_names() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for name in ["Cursor", "Visual Studio Code", "Windsurf", "Zed", "Sublime Text", "Nova", "BBEdit", "Xcode", "IntelliJ IDEA", "PyCharm", "WebStorm"] { out.push(name.clone()) }
+    out
+}
+
+pub fn installed_editors() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let names = editor_names()
+    for i in 0..names.len() {
+        if exists_quiet("/Applications/${names[i]}.app") { out.push(names[i].clone()) }
+    }
+    out.push("Finder")
+    out
+}
+
+pub fn next_editor(installed: Vec<str>, current: str) -> str {
+    for i in 0..installed.len() {
+        if installed[i] == current { return installed[(i + 1) % installed.len()].clone() }
+    }
+    if installed.len() > 0 { installed[0].clone() } else { "Finder" }
+}
+
+/// The saved choice, or the first installed editor.
+pub fn chosen_editor(state_dir: str) -> str needs { std.sys.Fs } {
+    let installed = installed_editors()
+    let saved = read_text_quiet(std.path.join(state_dir, "editor")).trim().clone()
+    if has_item(installed.clone(), saved.clone()) { saved } else { installed[0].clone() }
+}
+
+fn open_with(editor: str, path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args.push("-a")
+    cmd.args.push(editor.clone())
+    cmd.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+test "the editor choice walks the installed list and wraps" {
+    let list: Vec<str> = Vec.new()
+    list.push("Cursor")
+    list.push("Finder")
+    assert next_editor(list.clone(), "Cursor") == "Finder"
+    assert next_editor(list.clone(), "Finder") == "Cursor"
+    assert next_editor(list, "") == "Cursor"
+}

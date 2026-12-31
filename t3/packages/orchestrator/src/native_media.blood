@@ -1,0 +1,333 @@
+namespace orchestrator
+
+@derive(Eq, Show)
+pub struct NativeMediaResult {
+    pub ok: bool = false
+    pub content: str = ""
+    pub error: str = ""
+    pub stderr_output: str = ""
+}
+
+pub fn resolve_helper_bin(name: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("/opt/blood/t3/dist/Blood T3.app/Contents/MacOS/$name")
+    candidates.push("/opt/blood/t3/dist/$name")
+    candidates.push("dist/Blood T3.app/Contents/MacOS/$name")
+    candidates.push("dist/$name")
+    for c in candidates {
+        let ok = try {
+            std.sys.Fs.exists(c.clone())?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return c.clone()
+        }
+    }
+    name.clone()
+}
+
+fn run_media_argv(program: str, args: [str]) -> NativeMediaResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        cmd.args.push(a.clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        NativeMediaResult {
+            ok: true
+            content: out.stdout.trim_end()
+            error: ""
+            stderr_output: out.stderr.trim_end()
+        }
+    } catch {
+        std.sys.IoError { .. } => NativeMediaResult {
+            ok: false
+            content: ""
+            error: "failed to spawn $program"
+            stderr_output: ""
+        }
+        std.sys.Nonzero { output } => NativeMediaResult {
+            ok: false
+            content: output.stdout.trim_end()
+            error: if output.stderr.trim().len() > 0 { output.stderr.trim() } else { "$program exited nonzero" }
+            stderr_output: output.stderr.trim_end()
+        }
+    }
+}
+
+/// Appends transcribed dictation text to a composer draft without auto-sending,
+/// inserting a single space when joining non-empty draft and transcript text.
+pub fn append_dictation_draft(existing_draft: str, transcript: str) -> str {
+    let t = transcript.trim()
+    if t.len() == 0 {
+        return existing_draft.clone()
+    }
+    let d = existing_draft.trim_end()
+    if d.len() == 0 {
+        t
+    } else {
+        "$d $t"
+    }
+}
+
+/// Checks native macOS Speech.framework & microphone readiness without prompting.
+pub fn voice_check(locale: str) -> NativeMediaResult needs { std.sys.Fs, std.sys.Process } {
+    let bin = resolve_helper_bin("blood-t3-voice")
+    let loc = if locale.trim().len() > 0 { locale.trim() } else { "en-US" }
+    run_media_argv(bin, ["--check", loc])
+}
+
+/// Transcribes a local audio file on-device via macOS Speech.framework.
+pub fn voice_transcribe_file(audio_path: str, locale: str) -> NativeMediaResult needs { std.sys.Fs, std.sys.Process } {
+    let bin = resolve_helper_bin("blood-t3-voice")
+    let loc = if locale.trim().len() > 0 { locale.trim() } else { "en-US" }
+    run_media_argv(bin, ["--transcribe-file", audio_path.trim(), loc])
+}
+
+/// Records live microphone input for `seconds` (clamped 1..30 by helper) and transcribes via Speech.framework.
+pub fn voice_record_dictation(seconds: u64, locale: str) -> NativeMediaResult needs { std.sys.Fs, std.sys.Process } {
+    let bin = resolve_helper_bin("blood-t3-voice")
+    let loc = if locale.trim().len() > 0 { locale.trim() } else { "en-US" }
+    let secs_str = "$seconds"
+    run_media_argv(bin, ["--record-seconds", secs_str, loc])
+}
+
+pub fn is_audio_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path.trim())
+    lower.ends_with(".wav")
+        || lower.ends_with(".m4a")
+        || lower.ends_with(".caf")
+        || lower.ends_with(".aiff")
+        || lower.ends_with(".mp3")
+}
+
+fn bound_preview_text(text: str, max_lines: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let truncated = false
+    for line in text.lines() {
+        if count >= max_lines {
+            truncated = true
+            break
+        }
+        if count > 0 {
+            out = "$out\n"
+        }
+        out = "$out$line"
+        count = count + 1
+    }
+    if truncated {
+        "$out\n... (preview truncated after $max_lines lines; use Quick Look for full view)"
+    } else {
+        out
+    }
+}
+
+/// Resolves `raw_path` relative to `workspace_path` when it is not absolute.
+pub fn resolve_doc_path(workspace_path: str, raw_path: str) -> str {
+    let p = raw_path.trim()
+    if p.len() == 0 {
+        return std.path.join(workspace_path, "README.md")
+    }
+    if p.starts_with("/") {
+        p
+    } else {
+        std.path.join(workspace_path, p)
+    }
+}
+
+pub fn preview_backend_label(file_path: str) -> str {
+    let lower = std.text.ascii_lower_str(file_path.trim())
+    if lower.ends_with(".pdf") { return "PDFKit" }
+    if lower.ends_with(".docx")
+        || lower.ends_with(".doc")
+        || lower.ends_with(".rtf")
+        || lower.ends_with(".odt")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".webarchive")
+    {
+        return "textutil"
+    }
+    if lower.ends_with(".epub")
+        || lower.ends_with(".xlsx")
+        || lower.ends_with(".pptx")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+    {
+        return "Quick Look"
+    }
+    "UTF-8 text"
+}
+
+fn contains_nul_byte(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    for i in 0..b.len() {
+        let ch = try { b.get(i)? } catch { std.NotFound => 1u8 }
+        if ch == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Previews a document locally using native macOS PDFKit (`blood-t3-docpreview`),
+/// `textutil` (`.docx`/`.doc`/`.rtf`/`.odt`/`.html`), or UTF-8 text reading (`.md`/code/text).
+pub fn preview_document(file_path: str) -> NativeMediaResult needs { std.sys.Fs, std.sys.Process } {
+    let path = file_path.trim()
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return NativeMediaResult {
+            ok: false
+            error: "document not found: $path"
+        }
+    }
+    let lower = std.text.ascii_lower_str(path.clone())
+    if lower.ends_with(".pdf") {
+        let bin = resolve_helper_bin("blood-t3-docpreview")
+        return run_media_argv(bin, ["--pdf-text", path, "3"])
+    }
+    if lower.ends_with(".docx")
+        || lower.ends_with(".doc")
+        || lower.ends_with(".rtf")
+        || lower.ends_with(".odt")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".webarchive")
+    {
+        let res = run_media_argv("/usr/bin/textutil", ["-convert", "txt", "-stdout", path])
+        if res.ok {
+            return NativeMediaResult {
+                ok: true
+                content: bound_preview_text(res.content, 80)
+                error: ""
+                stderr_output: res.stderr_output
+            }
+        }
+        return res
+    }
+    if lower.ends_with(".epub")
+        || lower.ends_with(".xlsx")
+        || lower.ends_with(".pptx")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+    {
+        return NativeMediaResult {
+            ok: true
+            content: "Binary/rich document ready for native Quick Look: $path\nClick 'Quick Look' (or run: blood-t3 quicklook \"$path\") to open the macOS preview panel."
+            error: ""
+            stderr_output: ""
+        }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            return NativeMediaResult {
+                ok: false
+                error: "failed to read document: $path"
+            }
+        }
+        std.Malformed { .. } => {
+            return NativeMediaResult {
+                ok: true
+                content: "Non-UTF-8 file: $path\nClick 'Quick Look' to preview with macOS Quick Look."
+            }
+        }
+    }
+    if contains_nul_byte(text.clone()) {
+        return NativeMediaResult {
+            ok: false
+            content: ""
+            error: "binary file detected (contains NUL bytes): $path — use Quick Look"
+            stderr_output: ""
+        }
+    }
+    NativeMediaResult {
+        ok: true
+        content: bound_preview_text(text, 80)
+        error: ""
+        stderr_output: ""
+    }
+}
+
+/// Launches the native macOS Quick Look preview window (`qlmanage -p`) for any supported file.
+pub fn open_quick_look(file_path: str) -> NativeMediaResult needs { std.sys.Fs, std.sys.Process } {
+    let path = file_path.trim()
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return NativeMediaResult {
+            ok: false
+            error: "document not found: $path"
+        }
+    }
+    run_media_argv("/usr/bin/qlmanage", ["-p", path])
+}
+
+test "native_media handles dictation spacing, voice check, markdown/rtf preview, and missing files" {
+    provide { std.sys.Host } {
+        assert append_dictation_draft("", "run the tests") == "run the tests"
+        assert append_dictation_draft("Please", "run the tests") == "Please run the tests"
+        assert append_dictation_draft("Already typed", "   ") == "Already typed"
+        assert is_audio_path("/tmp/note.m4a")
+        assert !is_audio_path("/tmp/README.md")
+        assert resolve_doc_path("/repo", "docs/spec.md") == "/repo/docs/spec.md"
+        assert resolve_doc_path("/repo", "/abs/file.pdf") == "/abs/file.pdf"
+
+        let dir = "/tmp/blood-t3-native-media-test"
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let md_path = std.path.join(dir, "sample.md")
+        std.sys.Fs.write_atomic(md_path.clone(), std.bytes.of_str("# Hello Preview\nLine two\n").view_of())?
+        let md_res = preview_document(md_path)
+        assert md_res.ok
+        assert md_res.content.contains("Hello Preview")
+
+        let rtf_path = std.path.join(dir, "sample.rtf")
+        let rtf_src = "{\\rtf1\\ansi Hello from RTF preview!}"
+        std.sys.Fs.write_atomic(rtf_path.clone(), std.bytes.of_str(rtf_src).view_of())?
+        let rtf_res = preview_document(rtf_path)
+        assert rtf_res.ok
+        assert rtf_res.content.contains("Hello from RTF preview!")
+
+        let missing = preview_document("/tmp/blood-t3-does-not-exist-xyz.md")
+        assert !missing.ok
+        assert missing.error.contains("not found")
+
+        let bin_path = std.path.join(dir, "sample.bin")
+        let nul_bytes = std.bytes.Bytes.new()
+        nul_bytes.push_byte(65u8)
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_byte(66u8)
+        std.sys.Fs.write_atomic(bin_path.clone(), nul_bytes.view_of())?
+        let bin_res = preview_document(bin_path)
+        assert !bin_res.ok
+        assert bin_res.error.contains("binary file")
+        assert preview_backend_label("spec.pdf") == "PDFKit"
+        assert preview_backend_label("doc.docx") == "textutil"
+        assert preview_backend_label("img.png") == "Quick Look"
+        assert preview_backend_label("notes.md") == "UTF-8 text"
+
+        let vc = voice_check("en-US")
+        assert vc.ok
+        assert vc.content.contains("\"locale\":\"en-US\"")
+        assert vc.content.contains("\"speechAuth\"")
+    }
+}

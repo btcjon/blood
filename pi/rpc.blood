@@ -1,0 +1,891 @@
+namespace blood_pi
+
+// pi's RPC mode: JSONL commands on stdin, responses and events on stdout.
+
+pub struct RpcIo {
+    pub buf: Vec<u8> = [],
+    pub eof: bool = false,
+    // Commands read but not yet handled.
+    pub pending: Vec<str> = [],
+}
+
+fn rpc_read_lines(mut io: RpcIo, timeout_ms: i32) -> Vec<str> needs { StdioProcSys } {
+    if !io.eof {
+        match read_tty_poll(timeout_ms) {
+            .Data { bytes } => {
+                for b in bytes { io.buf.push(b) }
+            }
+            .Timeout => (),
+            .Eof => io.eof = true,
+        }
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..io.buf.len() {
+        if io.buf[i] == 10u8 {
+            out.push(decode_utf8_bytes_lossy(io.buf.view_of()[start..i]).trim().clone())
+            start = i + 1
+        }
+    }
+    let rest: Vec<u8> = []
+    for i in start..io.buf.len() { rest.push(io.buf[i]) }
+    if io.eof && !rest.is_empty() {
+        out.push(decode_utf8_bytes_lossy(rest.view_of()).trim().clone())
+        rest = []
+    }
+    io.buf = rest
+    out
+}
+
+fn q(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+fn str_list(items: [str]) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push(q(x)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn emit(line: str) needs { std.sys.Stdio } {
+    let _ = write_stdout("$line\n") catch { std.sys.IoError { .. } => () }
+}
+
+fn reply(id: str, cmd: str, data: str) needs { std.sys.Stdio } {
+    let head = if id.is_empty() { "{" } else { "{\"id\":${q(id)}," }
+    let tail = if data.is_empty() { "" } else { ",\"data\":$data" }
+    emit("$head\"type\":\"response\",\"command\":${q(cmd)},\"success\":true$tail}")
+}
+
+fn refuse(id: str, cmd: str, why: str) needs { std.sys.Stdio } {
+    let head = if id.is_empty() { "{" } else { "{\"id\":${q(id)}," }
+    emit("$head\"type\":\"response\",\"command\":${q(cmd)},\"success\":false,\"error\":${q(why)}}")
+}
+
+// The "message" object pi would persist for this message.
+fn rpc_message_json(s: AppState, m: Message) -> str {
+    if m.role == .User && m.images.is_empty() && m.bash.is_none() {
+        return "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(m.content)}}],\"timestamp\":${s.clock_ms}}"
+    }
+    let calls: Vec<str> = []
+    if m.tool_result is .Some(tr) { calls.push(tr.tool_call_id.clone()) }
+    let line = entry_line(s, m, "", calls.view_of())
+    let marker = ",\"message\":"
+    let at = line.find(marker) catch { NotFound { .. } => return "{\"role\":\"system\",\"content\":${q(m.content)}}" }
+    line[(at + marker.len())..(line.len() - 1)].clone()
+}
+
+fn active_path(s: AppState) -> Vec<Message> {
+    branch_path(s.messages.view_of(), s.branch_head)
+}
+
+fn messages_json(s: AppState) -> str {
+    let out: Vec<str> = []
+    for m in active_path(s) { out.push(rpc_message_json(s, m)) }
+    if !out.is_empty() {
+        let all: Vec<str> = [system_message_json(s)]
+        for x in out { all.push(x.clone()) }
+        out = all
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn save_rpc(s: AppState) needs { std.sys.Fs } {
+    if s.no_session || s.session_file.is_empty() { return }
+    let _ = save_session(s.session_file, s) catch { std.sys.IoError { .. } => () }
+}
+
+// Entry lines (no header), from the session file plus anything not saved yet.
+fn entry_lines(s: AppState) -> Vec<str> needs { std.sys.Fs } {
+    let old = if s.no_session || s.session_file.is_empty() {
+        ""
+    } else {
+        std.sys.Fs.read_text(s.session_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    }
+    let kept = if is_pi_session(old) { old } else { "" }
+    let out: Vec<str> = []
+    let first = true
+    for line in append_pi_session(kept, s).split("\n") {
+        if line.trim().is_empty() { continue }
+        if !first { out.push(line.clone()) }
+        first = false
+    }
+    out
+}
+
+fn entry_field(line: str, key: str) -> str {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return "" }
+    json_str_field(v, key)
+}
+
+fn tree_node(lines: [str], at: u64) -> str {
+    let id = entry_field(lines[at], "id")
+    let kids: Vec<str> = []
+    for i in (at + 1)..lines.len() {
+        if entry_field(lines[i], "parentId") == id { kids.push(tree_node(lines, i)) }
+    }
+    "{\"entry\":${lines[at]},\"children\":[${std.text.join(kids, ",")}]}"
+}
+
+fn user_entries(s: AppState) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for m in active_path(s) {
+        if m.role == .User { out.push(m.clone()) }
+    }
+    out
+}
+
+fn start_new_session(mut s: AppState, name: str) needs { std.sys.Fs, std.sys.Process } {
+    refresh_clock(mut s)
+    s.session_id = name.clone()
+    s.entry_nonce.push("n")
+    if !s.no_session {
+        s.session_file = default_session_path(s.home, s.cwd, s.session_id, s.session_dir, s.clock_iso)
+    }
+}
+
+fn next_session_name(s: AppState, kind: str) -> str needs { std.sys.Fs } {
+    let n: u64 = 1
+    while n < 1000 {
+        let name = "${s.session_id}-$kind-$n"
+        let path = default_session_path(s.home, s.cwd, name, s.session_dir)
+        if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { return name }
+        n += 1
+    }
+    "${s.session_id}-$kind"
+}
+
+fn queue_json(s: AppState) -> str {
+    "{\"steering\":${str_list(s.steer_queue.view_of())},\"followUp\":${str_list(s.follow_queue.view_of())}}"
+}
+
+fn emit_queue(s: AppState) needs { std.sys.Stdio } {
+    emit("{\"type\":\"queue_update\",\"steering\":${str_list(s.steer_queue.view_of())},\"followUp\":${str_list(s.follow_queue.view_of())}}")
+}
+
+fn add_images(mut s: AppState, v: std.json.Value) {
+    let .Some(list) = v.get_view("images") else { return }
+    for i in 0..list.len() {
+        let .Some(img) = list.at_view(i) else { continue }
+        s.pending_images.push("${json_str_field(img, "mimeType")};${json_str_field(img, "data")}")
+    }
+}
+
+// Handle one command line. Returns the prompt to run, or "".
+fn rpc_command(line: str, mut s: AppState, running: bool) -> str needs { StdioProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let v = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => {
+            refuse("", "parse", "Failed to parse command: invalid json")
+            return ""
+        }
+    }
+    let id = json_str_field(v, "id")
+    let cmd = ascii_lower(json_str_field(v, "type"))
+    if cmd.is_empty() {
+        let head = if id.is_empty() { "{" } else { "{\"id\":${q(id)}," }
+        emit("$head\"type\":\"response\",\"success\":false,\"error\":\"Unknown command: undefined\"}")
+        return ""
+    }
+    let busy = ["new_session", "switch_session", "fork", "clone", "compact", "bash"]
+    for name in busy {
+        if running && cmd == name {
+            refuse(id, cmd, "Agent is busy; abort first")
+            return ""
+        }
+    }
+    match cmd {
+        "prompt" => {
+            let msg = json_str_field(v, "message")
+            if !running {
+                add_images(mut s, v)
+                reply(id, cmd, "{\"disposition\":\"started\"}")
+                return msg
+            }
+            match json_str_field(v, "streamingBehavior") {
+                "steer" => s.steer_queue.push(msg),
+                "followUp" => s.follow_queue.push(msg),
+                _ => {
+                    refuse(id, cmd, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp').")
+                    return ""
+                }
+            }
+            reply(id, cmd, "{\"disposition\":\"queued\"}")
+            emit_queue(s)
+        }
+        "steer" | "follow_up" => {
+            add_images(mut s, v)
+            if cmd == "steer" {
+                s.steer_queue.push(json_str_field(v, "message"))
+            } else {
+                s.follow_queue.push(json_str_field(v, "message"))
+            }
+            reply(id, cmd, "{\"disposition\":\"queued\"}")
+            emit_queue(s)
+        }
+        "abort" => {
+            s.abort_requested = running
+            reply(id, cmd, "")
+        }
+        "clear_queue" => {
+            reply(id, cmd, queue_json(s))
+            s.steer_queue = []
+            s.follow_queue = []
+        }
+        "new_session" => {
+            save_rpc(s)
+            let name = next_session_name(s, "new")
+            s.messages.clear()
+            s.branch_head = 0
+            s.next_id = 1
+            s.tokens_in = 0
+            s.tokens_out = 0
+            s.session_name = ""
+            s.codex_thread_id = ""
+            start_new_session(mut s, name)
+            reply(id, cmd, "{\"cancelled\":false}")
+        }
+        "get_state" => {
+            let steering = if s.steer_all { "all" } else { "one-at-a-time" }
+            let follow = if s.follow_all { "all" } else { "one-at-a-time" }
+            let level = if s.reasoning_effort.is_empty() { "off" } else { s.reasoning_effort.clone() }
+            let file = if s.session_file.is_empty() { "" } else { ",\"sessionFile\":${q(s.session_file)}" }
+            let named = if s.session_name.is_empty() { "" } else { ",\"sessionName\":${q(s.session_name)}" }
+            let data = "{\"model\":${model_json(s, s.provider, s.model)},\"thinkingLevel\":${q(level)},\"isStreaming\":$running,\"isCompacting\":false,\"steeringMode\":\"$steering\",\"followUpMode\":\"$follow\"$file,\"sessionId\":${q(s.session_id)}$named,\"autoCompactionEnabled\":${s.compaction_enabled},\"messageCount\":${s.messages.len()},\"pendingMessageCount\":${s.steer_queue.len() + s.follow_queue.len()},\"provider\":${q(s.provider)},\"effort\":${q(s.reasoning_effort)},\"branchHead\":${s.branch_head},\"tokensIn\":${s.tokens_in},\"tokensOut\":${s.tokens_out},\"codexThreadId\":${q(s.codex_thread_id)}}"
+            reply(id, cmd, data)
+        }
+        "get_messages" => reply(id, cmd, "{\"messages\":${messages_json(s)}}"),
+        "set_model" => {
+            let mspec = if v.get_view("modelId") is .Some(_) { json_str_field(v, "modelId") } else { json_str_field(v, "model") }
+            let pspec = json_str_field(v, "provider")
+            if mspec.is_empty() {
+                refuse(id, cmd, "Model not found")
+                return ""
+            }
+            let prev = s.provider.clone()
+            let (base, thinking) = split_model_thinking_suffix(mspec)
+            let (prov, mdl) = if !pspec.is_empty() { (pspec.clone(), base.clone()) } else { parse_model_spec(base, s.provider) }
+            if !is_known_model(s, prov, mdl) {
+                refuse(id, cmd, "Model not found: $prov/$mdl")
+                return ""
+            }
+            s.known_models.push("${s.provider}/${s.model}")
+            s.provider = prov
+            s.model = mdl
+            if !thinking.is_empty() { s.reasoning_effort = thinking }
+            if s.provider == "codex" && ascii_lower(s.model.trim()) == "default" { s.model = "" }
+            if ascii_lower(prev) != ascii_lower(s.provider) {
+                s.codex_thread_id = ""
+                s.codex_fork_from = ""
+                s.codex_account = ""
+            }
+            save_rpc(s)
+            reply(id, cmd, model_json(s, s.provider, s.model))
+        }
+        "cycle_model" => {
+            let spec = next_model_spec(s)
+            if spec.is_empty() || spec == "${s.provider}/${s.model}" {
+                reply(id, cmd, "null")
+            } else {
+                let _ = dispatch_slash(.Model { spec }, mut s)
+                reply(id, cmd, "{\"model\":${model_json(s, s.provider, s.model)},\"thinkingLevel\":${q(s.reasoning_effort)},\"isScoped\":${!s.scoped_models.is_empty()}}")
+            }
+        }
+        "get_available_models" => {
+            let out: Vec<str> = []
+            for spec in filter_models(model_specs(s).view_of(), s.scoped_models.view_of()) {
+                let (prov, mdl) = parse_model_spec(spec, s.provider)
+                out.push(model_json(s, prov, mdl))
+            }
+            reply(id, cmd, "{\"models\":[${std.text.join(out, ",")}]}")
+        }
+        "set_thinking_level" => {
+            let asked = json_str_field(v, "level")
+            if !is_thinking_level(asked) {
+                refuse(id, cmd, "Unsupported thinking level: $asked")
+                return ""
+            }
+            change_thinking(mut s, clamp_thinking(s.provider, s.model, asked))
+            reply(id, cmd, "")
+        }
+        "cycle_thinking_level" => {
+            let level = next_thinking_level(s)
+            if level.is_empty() {
+                reply(id, cmd, "null")
+            } else {
+                change_thinking(mut s, level.clone())
+                reply(id, cmd, "{\"level\":${q(level)}}")
+            }
+        }
+        "get_available_thinking_levels" => {
+            reply(id, cmd, "{\"levels\":${str_list(thinking_levels_for_provider(s.provider, s.model).view_of())}}")
+        }
+        "set_steering_mode" | "set_follow_up_mode" => {
+            let mode = json_str_field(v, "mode")
+            if mode != "all" && mode != "one-at-a-time" {
+                refuse(id, cmd, "mode must be all or one-at-a-time")
+                return ""
+            }
+            if cmd == "set_steering_mode" { s.steer_all = mode == "all" } else { s.follow_all = mode == "all" }
+            reply(id, cmd, "")
+        }
+        "compact" => rpc_compact(id, cmd, json_str_field(v, "customInstructions"), mut s),
+        "set_auto_compaction" => {
+            s.compaction_enabled = json_bool_field(v, "enabled") ?? true
+            reply(id, cmd, "")
+        }
+        "set_auto_retry" => {
+            let on = json_bool_field(v, "enabled") ?? true
+            if on && s.retry_max == 0 { s.retry_max = 3 }
+            if !on { s.retry_max = 0 }
+            reply(id, cmd, "")
+        }
+        "abort_retry" => {
+            s.abort_retry_requested = true
+            reply(id, cmd, "")
+        }
+        // Without a command running there is nothing to abort.
+        "abort_bash" => reply(id, cmd, ""),
+        "get_session_stats" => {
+            let users: u64 = 0
+            let assistants: u64 = 0
+            let calls: u64 = 0
+            let results: u64 = 0
+            for m in s.messages {
+                match m.role {
+                    .User => users += 1,
+                    .Assistant => {
+                        assistants += 1
+                        calls += m.tool_calls.len()
+                    }
+                    .Tool => results += 1,
+                    .System => (),
+                }
+            }
+            let used = estimate_context_tokens(s, active_path(s).view_of())
+            let window = context_window_for(s.provider, s.model, s.models_json)
+            reply(id, cmd, "{\"sessionFile\":${q(s.session_file)},\"sessionId\":${q(s.session_id)},\"userMessages\":$users,\"assistantMessages\":$assistants,\"toolCalls\":$calls,\"toolResults\":$results,\"totalMessages\":${s.messages.len()},\"tokens\":{\"input\":${s.tokens_in},\"output\":${s.tokens_out},\"cacheRead\":${s.cache_read},\"cacheWrite\":${s.cache_write},\"total\":${s.tokens_in + s.tokens_out + s.cache_read + s.cache_write}},\"cost\":${dollars_text(s.cost)},\"contextUsage\":{\"tokens\":$used,\"contextWindow\":$window,\"percent\":${percent_json(used, window)}}}")
+        }
+        "export_html" => {
+            let asked = json_str_field(v, "outputPath")
+            let path = if asked.is_empty() { "blood-pi-session-${s.session_id}.html" } else { asked }
+            match export_session_to_path(path, s) {
+                .Ok(_) => reply(id, cmd, "{\"path\":${q(resolve_path(s.cwd, path))}}"),
+                .Err(why) => refuse(id, cmd, why),
+            }
+        }
+        "switch_session" => {
+            save_rpc(s)
+            let path = resolve_path(s.cwd, json_str_field(v, "sessionPath"))
+            if load_session(path, mut s) {
+                s.session_file = path
+                reply(id, cmd, "{\"cancelled\":false}")
+            } else {
+                refuse(id, cmd, "could not load session $path")
+            }
+        }
+        "fork" => {
+            let entry = json_str_field(v, "entryId")
+            if !entry.is_empty() {
+                for m in user_entries(s) {
+                    if entry_id_of(s, m) == entry {
+                        save_rpc(s)
+                        let name = next_session_name(s, "fork")
+                        s.branch_head = m.parent_id
+                        s.codex_thread_id = ""
+                        start_new_session(mut s, name)
+                        save_rpc(s)
+                        reply(id, cmd, "{\"text\":${q(m.content)},\"cancelled\":false}")
+                        return ""
+                    }
+                }
+                refuse(id, cmd, "Invalid entry ID for forking")
+                return ""
+            }
+            // Older blood-pi form: move the branch head to a numeric message id.
+            let target: u64 = if v.get_view("messageId") is .Some(mv) { mv.as_u64() ?? 0u64 } else { 0u64 }
+            if fork_to(mut s, target) {
+                save_rpc(s)
+                reply(id, cmd, "{\"branchHead\":${s.branch_head}}")
+            } else {
+                refuse(id, cmd, "no message #$target")
+            }
+        }
+        "clone" => {
+            save_rpc(s)
+            let name = next_session_name(s, "clone")
+            start_new_session(mut s, name)
+            save_rpc(s)
+            reply(id, cmd, "{\"cancelled\":false}")
+        }
+        "get_fork_messages" => {
+            let out: Vec<str> = []
+            for m in user_entries(s) { out.push("{\"entryId\":${q(entry_id_of(s, m))},\"text\":${q(m.content)}}") }
+            reply(id, cmd, "{\"messages\":[${std.text.join(out, ",")}]}")
+        }
+        "get_entries" => {
+            let lines = entry_lines(s)
+            let since = json_str_field(v, "since")
+            let from: u64 = 0
+            if !since.is_empty() {
+                let found = false
+                for i in 0..lines.len() {
+                    if entry_field(lines[i], "id") == since {
+                        from = i + 1
+                        found = true
+                    }
+                }
+                if !found {
+                    refuse(id, cmd, "Entry not found: $since")
+                    return ""
+                }
+            }
+            let out: Vec<str> = []
+            for i in from..lines.len() { out.push(lines[i].clone()) }
+            let leaf = if lines.is_empty() { "null" } else { q(entry_field(lines[lines.len() - 1], "id")) }
+            reply(id, cmd, "{\"entries\":[${std.text.join(out, ",")}],\"leafId\":$leaf}")
+        }
+        "get_tree" => {
+            let lines = entry_lines(s)
+            let roots: Vec<str> = []
+            for i in 0..lines.len() {
+                if entry_field(lines[i], "parentId").is_empty() { roots.push(tree_node(lines.view_of(), i)) }
+            }
+            let leaf = if lines.is_empty() { "null" } else { q(entry_field(lines[lines.len() - 1], "id")) }
+            reply(id, cmd, "{\"tree\":[${std.text.join(roots, ",")}],\"leafId\":$leaf}")
+        }
+        "get_last_assistant_text" => {
+            let text = last_assistant_text(s)
+            reply(id, cmd, "{\"text\":${if text.is_empty() { "null" } else { q(text) }}}")
+        }
+        "set_session_name" => {
+            let name = json_str_field(v, "name").trim().clone()
+            if name.is_empty() {
+                refuse(id, cmd, "Session name cannot be empty")
+                return ""
+            }
+            s.session_name = name.clone()
+            save_rpc(s)
+            emit("{\"type\":\"session_info_changed\",\"name\":${q(name)}}")
+            reply(id, cmd, "")
+        }
+        "get_commands" => {
+            let out: Vec<str> = []
+            // As pi: what a prompt can invoke, without the built-in slash commands.
+            ensure_extensions(mut s)
+            for name in s.ext_commands { out.push("{\"name\":${q(name)},\"source\":\"extension\"}") }
+            for tpl in s.prompt_templates {
+                out.push("{\"name\":${q(tpl.name)},\"description\":${q(tpl.description)},\"source\":\"prompt\",\"sourceInfo\":{\"path\":${q(tpl.path)}}}")
+            }
+            for sk in s.skills {
+                out.push("{\"name\":${q("skill:${sk.name}")},\"description\":${q(sk.description)},\"source\":\"skill\",\"sourceInfo\":{\"path\":${q(sk.path)}}}")
+            }
+            reply(id, cmd, "{\"commands\":[${std.text.join(out, ",")}]}")
+        }
+        "quit" | "exit" => {
+            s.running = false
+            reply(id, "quit", "")
+        }
+        _ => refuse(id, cmd, "Unknown command: $cmd"),
+    }
+    ""
+}
+
+fn message_event(kind: str, s: AppState, m: Message) needs { std.sys.Stdio } {
+    emit("{\"type\":\"$kind\",\"message\":${rpc_message_json(s, m)}}")
+}
+
+fn last_message(s: AppState) -> Message {
+    let path = active_path(s)
+    path[path.len() - 1].clone()
+}
+
+fn emit_new_messages(s: AppState, from: u64) needs { std.sys.Stdio } {
+    for i in from..s.messages.len() {
+        let m = s.messages[i]
+        message_event("message_start", s, m)
+        message_event("message_end", s, m)
+    }
+}
+
+fn add_rpc_user(mut s: AppState, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    add_queued_user_message(mut s, text)
+    let m = last_message(s)
+    message_event("message_start", s, m)
+    message_event("message_end", s, m)
+}
+
+fn change_thinking(mut s: AppState, level: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let shown = if s.reasoning_effort.is_empty() { "off" } else { s.reasoning_effort.clone() }
+    if level == shown { return }
+    s.reasoning_effort = level.clone()
+    save_rpc(s)
+    emit("{\"type\":\"thinking_level_changed\",\"level\":${q(level)}}")
+}
+
+fn rpc_compact(id: str, cmd: str, instructions: str, mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    emit("{\"type\":\"compaction_start\",\"reason\":\"manual\"}")
+    let before = estimate_context_tokens(s, active_path(s).view_of())
+    let dropped: u64 = 0
+    let why = ""
+    if can_summarize_with_model(s) {
+        match compact_with_model(mut s, true, instructions) {
+            .Ok(n) => dropped = n,
+            .Err(e) => why = e,
+        }
+    } else {
+        dropped = compact_active_branch(mut s, 4)
+    }
+    if why.is_empty() && dropped == 0 { why = "Nothing to compact (session too small)" }
+    if !why.is_empty() {
+        emit("{\"type\":\"compaction_end\",\"reason\":\"manual\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":${q("Compaction failed: $why")}}")
+        refuse(id, cmd, why)
+        return
+    }
+    save_rpc(s)
+    let path = active_path(s)
+    let summary = if path.is_empty() { "" } else { path[0].content.clone() }
+    let kept = if path.len() > 1 { entry_id_of(s, path[1]) } else { "" }
+    let result = "{\"summary\":${q(summary)},\"firstKeptEntryId\":${q(kept)},\"tokensBefore\":$before,\"estimatedTokensAfter\":${estimate_context_tokens(s, path.view_of())},\"droppedCount\":$dropped,\"messageCount\":${s.messages.len()}}"
+    emit("{\"type\":\"compaction_end\",\"reason\":\"manual\",\"result\":$result,\"aborted\":false,\"willRetry\":false}")
+    reply(id, cmd, result)
+}
+
+fn auto_compact_with_events(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let head = s.branch_head
+    maybe_auto_compact(mut s)
+    if s.branch_head == head { return }
+    let path = active_path(s)
+    let summary = if path.is_empty() { "" } else { path[0].content.clone() }
+    emit("{\"type\":\"compaction_start\",\"reason\":\"threshold\"}")
+    emit("{\"type\":\"compaction_end\",\"reason\":\"threshold\",\"result\":{\"summary\":${q(summary)}},\"aborted\":false,\"willRetry\":false}")
+}
+
+fn run_rpc_tool(tc: ToolCall, mut s: AppState) -> str needs { std.sys.Env, StdioProcSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = tool_args_json_str(tc)
+    let head = "\"toolCallId\":${q(tc.id)},\"toolName\":${q(tc.name)}"
+    emit("{\"type\":\"tool_execution_start\",$head,\"args\":$args}")
+    let allowed = is_tool_enabled(s, tc.name) && (!tool_needs_approval(tc.name) || s.approval_policy == .AllowAll || is_session_approved(s, tc.name))
+    let res = if allowed {
+        run_tool(s, tc)
+    } else {
+        ToolResult { tool_call_id: tc.id.clone(), name: tc.name.clone(), output: "denied by approval policy: ${tc.name} (start with --approval allow)", is_error: true }
+    }
+    let content = "{\"content\":[{\"type\":\"text\",\"text\":${q(res.output)}}]}"
+    emit("{\"type\":\"tool_execution_update\",$head,\"args\":$args,\"partialResult\":$content}")
+    emit("{\"type\":\"tool_execution_end\",$head,\"result\":$content,\"isError\":${res.is_error}}")
+    let at = s.add_message(.Tool, res.output.clone(), "", .None, [], .Some(res))
+    let m = s.messages[find_message_index(s.messages.view_of(), at) ?? (s.messages.len() - 1)].clone()
+    message_event("message_start", s, m)
+    message_event("message_end", s, m)
+    rpc_message_json(s, m)
+}
+
+// Wait before a retry while still serving commands. False when aborted.
+fn rpc_retry_wait(mut s: AppState, mut io: RpcIo, delay_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, StdioProcSys } {
+    let waited: u64 = 0
+    while waited < delay_ms {
+        if io.eof {
+            retry_wait(delay_ms - waited)
+            break
+        }
+        for line in rpc_read_lines(mut io, 100i32) {
+            if !line.is_empty() { let _ = rpc_command(line, mut s, true) }
+        }
+        if s.abort_requested || s.abort_retry_requested { return false }
+        waited += 100
+    }
+    true
+}
+
+// The agent loop for API providers, reading commands while the reply streams.
+fn rpc_stream_run(mut s: AppState, mut io: RpcIo) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks, StdioProcSys } {
+    let turn: u64 = 0
+    let attempt: u64 = 0
+    let compacted_for_overflow = false
+    let first = true
+    while turn < s.max_turns && s.running {
+        turn += 1
+        auto_compact_with_events(mut s)
+        // A failed reply stays in the session but is not sent back to the model.
+        let active: Vec<Message> = []
+        for m in active_path(s) {
+            if !(m.stop_reason == "error" && m.content.is_empty() && m.tool_calls.is_empty()) { active.push(m.clone()) }
+        }
+        if !first { emit("{\"type\":\"turn_start\"}") }
+        first = false
+        let msg_id = s.add_message(.Assistant, "")
+        let idx = find_message_index(s.messages.view_of(), msg_id) ?? (s.messages.len() - 1)
+        s.messages[idx].stop_reason = "pending"
+        message_event("message_start", s, s.messages[idx])
+        s.messages[idx].stop_reason = ""
+        let in_text = false
+        let in_thinking = false
+
+        let cancel = std.sync.Atomic.new(false)
+        let ch = std.sync.Channel.new(256)
+        let sink = ch.sink()
+        let worker = AppState.new(s.cwd.clone(), s.provider.clone(), s.model.clone())
+        worker.api_key = s.api_key.clone()
+        worker.base_url = s.base_url.clone()
+        worker.stream_cmd = s.stream_cmd.clone()
+        worker.system_prompt = s.system_prompt.clone()
+        worker.has_api_key = s.has_api_key
+        worker.offline = s.offline
+        worker.reasoning_effort = s.reasoning_effort.clone()
+        worker.mcp_tools = s.mcp_tools.clone()
+        worker.mcp_servers_live = s.mcp_servers_live.clone()
+        worker.mcp_auto_codemode = s.mcp_auto_codemode
+        worker.ext_ready = s.ext_ready
+        worker.ext_gate = s.ext_gate
+        worker.ext_argv = s.ext_argv.clone()
+        copy_request_fields(s, mut worker)
+        copy_tool_fields(s, mut worker)
+
+        let finished: Option<ProviderReply> = .None
+        scope {
+            let task = fork { stream_provider_with_cancel(worker, active.view_of(), cancel, sink) }
+            let done = false
+            while !done {
+                while true {
+                    match ch.try_recv() {
+                        .Ok(msg) => {
+                            match msg {
+                                .Chunk { text, thinking } => {
+                                    let zero = stream_usage_json(0, 0)
+                                    if !thinking.is_empty() {
+                                        if !in_thinking { update_event(zero, "\"type\":\"thinking_start\",\"contentIndex\":0") }
+                                        in_thinking = true
+                                        s.messages[idx].thinking.push(thinking)
+                                        update_event(zero, "\"type\":\"thinking_delta\",\"contentIndex\":0,\"delta\":${q(thinking)}")
+                                    }
+                                    if !text.is_empty() {
+                                        let at: u64 = if s.messages[idx].thinking.is_empty() { 0 } else { 1 }
+                                        if !in_text { update_event(zero, "\"type\":\"text_start\",\"contentIndex\":$at") }
+                                        in_text = true
+                                        s.messages[idx].content.push(text)
+                                        update_event(zero, "\"type\":\"text_delta\",\"contentIndex\":$at,\"delta\":${q(text)}")
+                                    }
+                                }
+                                .Finished { reply } => {
+                                    finished = .Some(reply.clone())
+                                    done = true
+                                    break
+                                }
+                            }
+                        }
+                        .Err(.Empty) | .Err(.Closed) => break,
+                    }
+                }
+                if done { break }
+                if io.eof {
+                    // Input is closed: just wait for the reply.
+                    retry_wait(20)
+                } else {
+                    for line in rpc_read_lines(mut io, 20i32) {
+                        if !line.is_empty() { let _ = rpc_command(line, mut s, true) }
+                    }
+                }
+                if s.abort_requested { cancel.store(true, .Release) }
+            }
+            let joined = std.tasks.Task.join_ok(move task)
+            if finished.is_none() { finished = .Some(joined) }
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move ch)
+
+        let .Some(answer) = finished else { break }
+        if s.abort_requested || answer.stop_reason == "cancelled" {
+            s.messages[idx].stop_reason = "aborted"
+            s.messages[idx].error_message = "Request was aborted"
+            message_event("message_end", s, s.messages[idx])
+            emit("{\"type\":\"turn_end\",\"message\":${rpc_message_json(s, s.messages[idx])},\"toolResults\":[]}")
+            break
+        }
+        if answer.is_error && attempt < s.retry_max && is_transient_error(answer.text) {
+            attempt += 1
+            let delay = retry_delay_for(s.retry_delay_ms, attempt, s.retry_max_delay_ms)
+            s.branch_head = s.messages[idx].parent_id
+            emit("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":${s.retry_max},\"delayMs\":$delay,\"errorMessage\":${q(answer.text)}}")
+            if !rpc_retry_wait(mut s, mut io, delay) {
+                emit("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":$attempt}")
+                break
+            }
+            turn -= 1
+            continue
+        }
+        if attempt > 0 {
+            emit("{\"type\":\"auto_retry_end\",\"success\":${!answer.is_error},\"attempt\":$attempt}")
+            attempt = 0
+        }
+        if answer.is_error && !compacted_for_overflow && is_context_overflow(answer.text) {
+            compacted_for_overflow = true
+            s.branch_head = s.messages[idx].parent_id
+            if compact_for_overflow(mut s, answer.text) {
+                turn -= 1
+                continue
+            }
+            s.branch_head = msg_id
+        }
+        if answer.is_error {
+            s.messages[idx].stop_reason = "error"
+            s.messages[idx].error_message = answer.text.clone()
+            message_event("message_end", s, s.messages[idx])
+            emit("{\"type\":\"turn_end\",\"message\":${rpc_message_json(s, s.messages[idx])},\"toolResults\":[]}")
+            s.run_failed = true
+            break
+        }
+        s.messages[idx].content = answer.text.clone()
+        s.messages[idx].thinking = answer.thinking.clone()
+        s.messages[idx].tool_calls = answer.tool_calls.clone()
+        s.messages[idx].tool_call = if !answer.tool_calls.is_empty() { .Some(answer.tool_calls[0].clone()) } else { .None }
+        s.messages[idx].tokens_in = answer.tokens_in
+        s.messages[idx].tokens_out = answer.tokens_out
+        s.tokens_in += answer.tokens_in
+        s.tokens_out += answer.tokens_out
+        record_reply(mut s, idx, answer)
+        let usage = stream_usage_json(answer.tokens_in, answer.tokens_out)
+        let at: u64 = 0
+        if !answer.thinking.is_empty() {
+            update_event(usage, "\"type\":\"thinking_end\",\"contentIndex\":0,\"content\":${q(answer.thinking)}")
+            at = 1
+        }
+        if !answer.text.is_empty() {
+            if !in_text { update_event(usage, "\"type\":\"text_start\",\"contentIndex\":$at") }
+            update_event(usage, "\"type\":\"text_end\",\"contentIndex\":$at,\"content\":${q(answer.text)}")
+            at += 1
+        }
+        for tc in answer.tool_calls {
+            let args = tool_args_json_str(tc)
+            update_event(usage, "\"type\":\"toolcall_start\",\"contentIndex\":$at,\"id\":${q(tc.id)},\"toolName\":${q(tc.name)}")
+            update_event(usage, "\"type\":\"toolcall_delta\",\"contentIndex\":$at,\"delta\":${q(args)}")
+            update_event(usage, "\"type\":\"toolcall_end\",\"contentIndex\":$at,\"toolCall\":{\"type\":\"toolCall\",\"id\":${q(tc.id)},\"name\":${q(tc.name)},\"arguments\":$args}")
+            at += 1
+        }
+        message_event("message_end", s, s.messages[idx])
+        let results: Vec<str> = []
+        for tc in answer.tool_calls { results.push(run_rpc_tool(tc, mut s)) }
+        emit("{\"type\":\"turn_end\",\"message\":${rpc_message_json(s, s.messages[idx])},\"toolResults\":[${std.text.join(results, ",")}]}")
+        save_rpc(s)
+        let next = if !s.steer_queue.is_empty() {
+            true
+        } else {
+            answer.tool_calls.is_empty() && !s.follow_queue.is_empty()
+        }
+        if next {
+            let steering = !s.steer_queue.is_empty()
+            let all = if steering { s.steer_all } else { s.follow_all }
+            while true {
+                let text = if steering { take_queued(mut s.steer_queue) } else { take_queued(mut s.follow_queue) }
+                if text.is_empty() { break }
+                add_rpc_user(mut s, text)
+                if !all { break }
+            }
+            emit_queue(s)
+            turn = 0
+            continue
+        }
+        if answer.tool_calls.is_empty() { break }
+    }
+    if !s.run_failed && !s.abort_requested { maybe_auto_compact(mut s) }
+}
+
+fn rpc_run(prompt: str, mut s: AppState, mut cs: CodexSession, mut io: RpcIo) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, StdioProcSys } {
+    s.abort_requested = false
+    s.abort_retry_requested = false
+    refresh_clock(mut s)
+    prepare_turn(mut s)
+    emit("{\"type\":\"agent_start\"}")
+    let before = s.messages.len()
+    let streams = !pi_hosts_extensions(s) && !(s.provider == "codex" && !s.offline && s.stream_cmd.is_empty()) && ((s.has_api_key && !s.offline) || !s.stream_cmd.is_empty())
+    let text = prompt.clone()
+    if maybe_expand_template_or_skill(text, s) is .Some(expanded) { text = expanded }
+    let opening = s.messages.is_empty()
+    if streams && parse_slash_command(text) is .None {
+        emit("{\"type\":\"turn_start\"}")
+        if opening {
+            emit("{\"type\":\"message_start\",\"message\":${system_message_json(s)}}")
+            emit("{\"type\":\"message_end\",\"message\":${system_message_json(s)}}")
+        }
+        add_rpc_user(mut s, text)
+        rpc_stream_run(mut s, mut io)
+    } else {
+        if pi_hosts_extensions(s) {
+            match pi_host_run_prompt_with_state(detect_pi_host_bin(s.home), s, prompt) {
+                .Ok(out) => {
+                    let _ = s.add_message(.User, prompt)
+                    let _ = s.add_message(.Assistant, out)
+                }
+                .Err(why) => {
+                    s.run_failed = true
+                    let _ = s.add_message(.System, why)
+                }
+            }
+        } else if s.provider == "codex" && !s.offline && s.stream_cmd.is_empty() {
+            if run_codex_turn_non_tty(prompt, mut s, mut cs) is .Err(why) {
+                s.run_failed = true
+                std.sys.Stdio.eprintln(why)
+                let _ = s.add_message(.System, why)
+            }
+        } else {
+            let _ = process_input(prompt, mut s)
+        }
+        emit_new_messages(s, before)
+    }
+    save_rpc(s)
+    let added: Vec<str> = []
+    if opening && s.messages.len() > before { added.push(system_message_json(s)) }
+    for i in before..s.messages.len() { added.push(rpc_message_json(s, s.messages[i])) }
+    emit("{\"type\":\"agent_end\",\"messages\":[${std.text.join(added, ",")}],\"willRetry\":false}")
+    emit("{\"type\":\"agent_settled\",\"aborted\":${s.abort_requested}}")
+    s.abort_requested = false
+}
+
+pub fn run_rpc_loop(mut s: AppState, session_path: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, StdioProcSys } fails { std.sys.IoError } {
+    let cs = CodexSession.new_empty()
+    defer { codex_shutdown(mut cs) }
+    s.session_file = session_path.clone()
+    let io = RpcIo {}
+    s.known_models.push("${s.provider}/${s.model}")
+    while s.running {
+        for line in rpc_read_lines(mut io, 100i32) { io.pending.push(line.clone()) }
+        while s.running && !io.pending.is_empty() {
+            let line = take_queued(mut io.pending)
+            if line.is_empty() {
+                continue
+            }
+            if rpc_bash_request(line) is .Some((id, command, exclude)) {
+                run_rpc_bash(id, command, exclude, mut s, mut io)
+                continue
+            }
+            let prompt = rpc_command(line, mut s, false)
+            if !prompt.is_empty() { rpc_run(prompt, mut s, mut cs, mut io) }
+            // Messages queued while idle or during the run go next.
+            while s.running && !s.abort_requested && (!s.steer_queue.is_empty() || !s.follow_queue.is_empty()) && !prompt.is_empty() {
+                let queued = if !s.steer_queue.is_empty() { take_queued(mut s.steer_queue) } else { take_queued(mut s.follow_queue) }
+                rpc_run(queued, mut s, mut cs, mut io)
+            }
+        }
+        if io.eof && io.buf.is_empty() && io.pending.is_empty() { break }
+    }
+    0
+}
+
+fn rpc_bash_request(line: str) -> Option<(str, str, bool)> {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    if json_str_field(v, "type") != "bash" { return .None }
+    .Some((json_str_field(v, "id"), json_str_field(v, "command"), json_bool_field(v, "excludeFromContext") ?? false))
+}
+
+// `--mode json`: pi's event stream, after a session header. A failed request is
+// reported in the events, so the exit code stays 0 as in pi.
+pub fn run_json_events(mut s: AppState, prompts: [str], session_path: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, StdioProcSys } {
+    let cs = CodexSession.new_empty()
+    defer { codex_shutdown(mut cs) }
+    s.session_file = if s.no_session { "" } else { session_path.clone() }
+    let io = RpcIo {}
+    io.eof = true
+    refresh_clock(mut s)
+    emit("{\"type\":\"session\",\"version\":3,\"id\":${q(s.session_id)},\"timestamp\":${q(s.clock_iso)},\"cwd\":${q(s.cwd)}}")
+    for prompt in prompts { rpc_run(prompt, mut s, mut cs, mut io) }
+    0
+}

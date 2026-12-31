@@ -1,0 +1,76 @@
+namespace t3_desktop
+
+// The conversation as Markdown, long-message folding and the worktree list.
+
+fn transcript_markdown(texts: Vec<str>, mine: Vec<bool>) -> str {
+    let out = ""
+    for i in 0..texts.len() {
+        let who = if mine[i] { "You" } else { "Assistant" }
+        out = "$out## $who\n\n${texts[i]}\n\n"
+    }
+    out
+}
+
+/// The first lines of a long message; short ones come back whole.
+fn folded(text: str, keep: u64) -> str {
+    let out = ""
+    let n = 0u64
+    for line in text.lines() {
+        if n == keep { return "$out…" }
+        out = "$out${line.clone()}\n"
+        n = n + 1
+    }
+    text.clone()
+}
+
+/// Rows of `git worktree list` after the main checkout: "path  hash [branch]".
+fn extra_worktrees(listing: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let first = true
+    for line in listing.lines() {
+        if !first && line.trim().len() > 0 { out.push(line.trim().clone()) }
+        first = false
+    }
+    out
+}
+
+/// The path of a row "path hash [branch]": everything before the commit hash. Paths may hold spaces.
+fn worktree_path_of(row: str) -> str {
+    let words: Vec<str> = Vec.new()
+    for word in row.split(" ") { words.push(word.clone()) }
+    let hash = words.len()
+    for i in 1..words.len() {
+        if words[i].starts_with("[") || words[i].starts_with("(") {
+            let back = i - 1
+            while back > 0 && words[back].len() == 0 { back = back - 1 }
+            hash = back
+            break
+        }
+    }
+    let path = ""
+    for i in 0..hash {
+        path = if i == 0 { words[0].clone() } else { "$path ${words[i]}" }
+    }
+    path.trim().clone()
+}
+
+fn worktree_note_of(row: str) -> str {
+    let path = worktree_path_of(row.clone())
+    row[path.len()..row.len()].trim().clone()
+}
+
+test "long messages fold and worktree rows split" {
+    assert folded("a\nb\nc", 2u64) == "a\nb\n…"
+    assert folded("a", 2u64) == "a"
+    let rows = extra_worktrees("/repo  abc [main]\n/repo/wt  def [x]\n")
+    assert rows.len() == 1u64
+    assert worktree_path_of(rows[0].clone()) == "/repo/wt"
+    assert worktree_path_of("/my repo/wt 1a2b [x]") == "/my repo/wt"
+    assert worktree_note_of("/a/b   1a2b (detached HEAD)") == "1a2b (detached HEAD)"
+}
+
+fn folded_lines(text: str) -> u64 {
+    let n = 0u64
+    for _ in text.lines() { n = n + 1 }
+    n
+}

@@ -1,0 +1,269 @@
+namespace blood_pi
+
+// curl transport. Keys, headers and URLs go to curl through a config on stdin so
+// they never show in the process list; the payload goes through a private file.
+
+// A private file holding the request body. "" when it cannot be made.
+pub fn write_request_file(payload: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "umask 077 && mktemp \"$${TMPDIR:-/tmp}/blood_pi_req.XXXXXX\"")
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    let path = res.stdout.trim().clone()
+    if path.is_empty() { return "" }
+    std.sys.write_text(path, payload) catch { std.sys.IoError { .. } => return "" }
+    path
+}
+
+pub fn remove_request_file(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+}
+
+fn config_quote(value: str) -> str {
+    "\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")}\""
+}
+
+pub fn curl_config(url: str, headers: [str]) -> str {
+    let out = "url = ${config_quote(url)}\n"
+    for h in headers {
+        out.push("header = ${config_quote(h)}\n")
+    }
+    out
+}
+
+// How long one read waits. Idle time is counted in these slices.
+const READ_SLICE_NS: u64 = 25_000_000
+
+fn curl_command(payload_file: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "-N", "--no-buffer", "--connect-timeout", "30"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in ["-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "@$payload_file")
+    cmd
+}
+
+// Run a streaming child, forwarding text as it arrives. `input` is written to
+// its stdin, and `sink` receives chunks and the final reply.
+pub fn run_stream_child(
+    kind: str,
+    cmd: std.sys.Command,
+    input: str,
+    cancel_flag: std.sync.Atomic<bool>,
+    sink: std.sync.Sink<StreamMsg>,
+    emit_stdout: bool,
+    tmp_to_remove: str,
+    // Give up after this long without data; 0 means never.
+    idle_secs: u64,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind: io, .. } => {
+            remove_request_file(tmp_to_remove)
+            return ProviderReply { text: "error spawning stream process: ${io.message()}", is_error: true }
+        }
+    }
+    if !input.is_empty() {
+        let _ = child.write_all(std.bytes.of_str(input).view_of()) catch { std.sys.IoError { .. } => () }
+    }
+    child.close_stdin()
+
+    let st = StreamState.new(kind)
+    let head = ""
+    let buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    // Bytes of a character split across two reads wait here.
+    let pending = std.bytes.Bytes.new()
+    // curl's own --speed-time does not fire while it waits for the reply to start.
+    let idle: u64 = 0
+    while true {
+        if idle_secs > 0 && idle >= idle_secs * (1_000_000_000 / READ_SLICE_NS) {
+            child.abort()
+            remove_request_file(tmp_to_remove)
+            return ProviderReply { text: "request timed out: no data for ${idle_secs}s", is_error: true }
+        }
+        if cancel_flag.load(.Acquire) {
+            cancel_stream(mut st)
+            child.abort()
+            remove_request_file(tmp_to_remove)
+            return finalize_stream(mut st)
+        }
+        buf.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut buf, READ_SLICE_NS)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0 { break }
+                idle = 0
+                pending.push_bytes(buf.view_of())
+                let chunk = take_complete_lines(mut pending)
+                if !chunk.is_empty() {
+                    if head.len() < 4000 { head.push(chunk) }
+                    let events = feed_sse_chunk(mut st, chunk)
+                    for ev in events {
+                        match ev {
+                            .TextDelta { text } => {
+                                if emit_stdout {
+                                    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => () }
+                                }
+                                let _ = sink.try_send(StreamMsg.Chunk { text: text.clone(), thinking: "" })
+                            }
+                            .ThinkingDelta { text } => {
+                                let _ = sink.try_send(StreamMsg.Chunk { text: "", thinking: text.clone() })
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                if st.cancelled || st.done { break }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.TimedOut {
+                    idle += 1
+                    continue
+                }
+                break
+            }
+        }
+    }
+    if !st.done && !pending.is_empty() {
+        let tail = pending.to_str() catch { std.Malformed { .. } => "" }
+        if head.len() < 4000 { head.push(tail) }
+        let _ = feed_sse_chunk(mut st, tail)
+    }
+
+    let _ = child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+    let exit_res = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    remove_request_file(tmp_to_remove)
+
+    let finished = st.done
+    let reply = finalize_stream(mut st)
+    if !reply.is_error && !st.cancelled && !finished && !(exit_res is .Code(0)) && reply.tool_calls.is_empty() {
+        let stderr_str = err_buf.to_str() catch { std.Malformed { .. } => "" }
+        return ProviderReply { text: "curl failed: ${stderr_str.trim()}", is_error: true }
+    }
+    explain_empty_reply(reply, head)
+}
+
+// Everything up to the last newline, leaving the rest for the next read.
+fn take_complete_lines(mut pending: std.bytes.Bytes) -> str {
+    let view = pending.view_of()
+    let end = view.len()
+    while end > 0 && view[end - 1] != 10u8 { end -= 1 }
+    if end == 0 { return "" }
+    let done = std.bytes.Bytes.new()
+    done.push_bytes(view[0..end])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(view[end..view.len()])
+    pending = rest
+    done.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// One provider request from a prepared state.
+pub fn send_provider_request(
+    s: AppState,
+    active: [Message],
+    cancel_flag: std.sync.Atomic<bool>,
+    sink: std.sync.Sink<StreamMsg>,
+    emit_stdout: bool,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let req = match build_request(s, active) {
+        .Ok(r) => r,
+        .Err(why) => return ProviderReply { text: why, is_error: true },
+    }
+    let file = write_request_file(req.payload)
+    if file.is_empty() { return ProviderReply { text: "error writing request payload", is_error: true } }
+    let config = curl_config(req.url, req.headers.view_of())
+    run_stream_child(req.kind, curl_command(file), config, cancel_flag, sink, emit_stdout, file, s.req.idle_secs)
+}
+
+pub fn stream_provider_with_cancel(
+    s: AppState,
+    active: [Message],
+    cancel_flag: std.sync.Atomic<bool>,
+    sink: std.sync.Sink<StreamMsg>,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let reply = if !s.stream_cmd.is_empty() {
+        let prov = if s.provider.is_empty() || s.provider == "local" { "openai" } else { s.provider.clone() }
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, s.stream_cmd)
+        run_stream_child(prov, cmd, "", cancel_flag, sink, false, "", s.req.idle_secs)
+    } else if s.provider == "amazon-bedrock" {
+        call_bedrock(s, active, cancel_flag)
+    } else if s.provider == "local" || s.provider == "codex" {
+        ProviderReply { text: "No live provider configured.", is_error: true }
+    } else {
+        send_provider_request(s, active, cancel_flag, sink, false)
+    }
+    let _ = sink.try_send(StreamMsg.Finished { reply: reply.clone() })
+    reply
+}
+
+pub fn call_live_provider(
+    s: AppState,
+    active: [Message],
+    emit_stdout: bool = false,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if s.provider == "amazon-bedrock" {
+        let reply = call_bedrock(s, active, std.sync.Atomic.new(false))
+        if emit_stdout && !reply.is_error {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str(reply.text).view_of()) catch { std.sys.IoError { .. } => () }
+        }
+        return reply
+    }
+    if s.provider == "local" || s.provider == "codex" {
+        return ProviderReply { text: "No live provider configured.", is_error: true }
+    }
+    // Nobody reads these chunks; a full channel just drops them.
+    let ch = std.sync.Channel.new(1)
+    let sink = ch.sink()
+    let reply = send_provider_request(s, active, std.sync.Atomic.new(false), sink, emit_stdout)
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move ch)
+    reply
+}
+
+// Add a finished reply's replay data, cache usage and cost to its message.
+pub fn record_reply(mut s: AppState, message: u64, reply: ProviderReply) {
+    if message >= s.messages.len() { return }
+    let info = request_info(s)
+    let cost = usage_cost(info, reply.tokens_in, reply.tokens_out, reply.cache_read, reply.cache_write)
+    s.messages[message].cache_read = reply.cache_read
+    s.messages[message].cache_write = reply.cache_write
+    s.messages[message].cost = cost
+    s.messages[message].signature = reply.signature.clone()
+    s.cache_read += reply.cache_read
+    s.cache_write += reply.cache_write
+    s.cost += cost
+}
+
+// Keep reply data when a message is copied to a new chain.
+pub fn copy_reply_meta(mut s: AppState, from: Message) {
+    if s.messages.is_empty() { return }
+    let at = s.messages.len() - 1
+    s.messages[at].cache_read = from.cache_read
+    s.messages[at].cache_write = from.cache_write
+    s.messages[at].cost = from.cost
+    s.messages[at].signature = from.signature.clone()
+    if !from.origin.is_empty() { s.messages[at].origin = from.origin.clone() }
+    s.cache_read += from.cache_read
+    s.cache_write += from.cache_write
+    s.cost += from.cost
+}
+
+// The footer's token and cost summary.
+pub fn usage_label(s: AppState) -> str {
+    let out = "↑${s.tokens_in} ↓${s.tokens_out}"
+    if s.cache_read > 0 { out.push(" R${short_count(s.cache_read)}") }
+    if s.cache_write > 0 { out.push(" W${short_count(s.cache_write)}") }
+    out.push(" tok")
+    if s.cost > 0 { out.push(" ${cost_label(s.cost)}") }
+    out
+}

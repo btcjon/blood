@@ -1,0 +1,3080 @@
+namespace blood_pi
+
+pub const ALT_SCREEN_ON: str = "\x1b[?1049h"
+pub const ALT_SCREEN_OFF: str = "\x1b[?1049l"
+pub const CURSOR_HIDE: str = "\x1b[?25l"
+pub const CURSOR_SHOW: str = "\x1b[?25h"
+
+pub fn render_header(s: AppState, use_color: bool) -> str {
+    let p = active_palette(s)
+    let w = if s.term_width > 20 { s.term_width } else { 80 }
+    let out = ""
+    let title = style_text(" blood-grok ", "$BOLD${p.accent}", use_color)
+    let ver = style_text("v$PI_VERSION", p.muted, use_color)
+    let model_tag = style_text("${s.provider}/${codex_display_model(s.provider, s.model)}", p.user, use_color)
+    out.push("$title $ver  $model_tag\n")
+    out.push(rule_line(w, "─", p.border, use_color))
+    out.push("\n")
+    let ctx_label = if s.context_files.is_empty() {
+        "none"
+    } else {
+        std.text.join(s.context_files, ", ")
+    }
+    let active_t = active_tools_list(s)
+    let tools_label = if active_t.is_empty() {
+        "none"
+    } else {
+        std.text.join(active_t, ", ")
+    }
+    let meta = "cwd: ${s.cwd}  |  tools: $tools_label  |  context: $ctx_label"
+    out.push(style_text(truncate_text(meta, w), p.muted, use_color))
+    out.push("\n")
+    out
+}
+
+pub fn render_tool_output(res: ToolResult, p: Palette, use_color: bool, max_lines: u64 = 24) -> str {
+    let out = ""
+    let header_color = if res.is_error { p.err } else { p.ok }
+    let badge = if res.is_error { "✗" } else { "✓" }
+    out.push(style_text("  ╭─ $badge ${res.name}", header_color, use_color))
+    out.push("\n")
+    let lines = res.output.lines()
+    let shown = if lines.len() > max_lines { max_lines } else { lines.len() }
+    for i in 0..shown {
+        let line = lines[i]
+        let lc = if res.name == "edit" && line.starts_with("+ ") {
+            p.ok
+        } else if res.name == "edit" && line.starts_with("- ") {
+            p.err
+        } else if res.is_error {
+            p.err
+        } else {
+            p.muted
+        }
+        out.push(style_text("  │ ", p.border, use_color))
+        out.push(style_text(line, lc, use_color))
+        out.push("\n")
+    }
+    if lines.len() > max_lines {
+        out.push(style_text("  │ ", p.border, use_color))
+        out.push(style_text("... (${lines.len() - max_lines} more lines)", p.muted, use_color))
+        out.push("\n")
+    }
+    out.push(style_text("  ╰──", p.border, use_color))
+    out.push("\n")
+    out
+}
+
+pub fn render_message(m: Message, s: AppState, use_color: bool) -> str {
+    let p = active_palette(s)
+    let w = if s.term_width > 24 { s.term_width - 4 } else { 72 }
+    let out = ""
+    match m.role {
+        .User => {
+            out.push("\n")
+            out.push(style_text("› ", "$BOLD${p.user}", use_color))
+            let wrapped = wrap_text(m.content, w)
+            for i in 0..wrapped.len() {
+                if i > 0 {
+                    out.push("  ")
+                }
+                out.push(style_text(wrapped[i], p.user, use_color))
+                out.push("\n")
+            }
+        }
+        .Assistant => {
+            out.push("\n")
+            if s.show_thinking && !m.thinking.is_empty() {
+                let tw = wrap_text("thinking: ${m.thinking}", w)
+                for tl in tw {
+                    out.push(style_text("  $tl", "$DIM$ITALIC${p.muted}", use_color))
+                    out.push("\n")
+                }
+            }
+            if !m.content.is_empty() {
+                let wrapped = wrap_text(m.content, w)
+                for line in wrapped {
+                    out.push(style_text("  $line", p.assistant, use_color))
+                    out.push("\n")
+                }
+            }
+            for tc in m.tool_calls {
+                out.push(style_text("  ⚡ ${tool_summary(tc)}", p.tool, use_color))
+                out.push("\n")
+            }
+            if m.tool_calls.is_empty() && m.tool_call is .Some(tc) {
+                out.push(style_text("  ⚡ ${tool_summary(tc)}", p.tool, use_color))
+                out.push("\n")
+            }
+        }
+        .Tool => {
+            if m.tool_result is .Some(tr) {
+                out.push(render_tool_output(tr, p, use_color))
+            } else {
+                out.push(style_text("  ${m.content}", p.muted, use_color))
+                out.push("\n")
+            }
+        }
+        .System => {
+            out.push("\n")
+            for line in m.content.lines() {
+                out.push(style_text("  $line", p.warn, use_color))
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+pub fn render_footer(s: AppState, use_color: bool) -> str {
+    let p = active_palette(s)
+    let w = if s.term_width > 20 { s.term_width } else { 80 }
+    let out = ""
+    out.push(rule_line(w, "─", p.border, use_color))
+    out.push("\n")
+    let branch_part = if s.git_branch.is_empty() {
+        ""
+    } else {
+        " (${s.git_branch})"
+    }
+    let key_part = if s.offline {
+        "offline"
+    } else if s.provider == "codex" {
+        if !s.codex_account.is_empty() {
+            s.codex_account.clone()
+        } else {
+            "codex"
+        }
+    } else if s.has_api_key {
+        "live"
+    } else {
+        "local"
+    }
+    let scroll_part = if s.scroll_offset > 0 {
+        "  ↑scroll:${s.scroll_offset}"
+    } else {
+        ""
+    }
+    let left = "${s.cwd}$branch_part  ·  ${s.provider}/${codex_display_model(s.provider, s.model)} [$key_part]$scroll_part"
+    let right_full = "↑${s.tokens_in} ↓${s.tokens_out} tok  ·  ${s.status_text}"
+    let left_len = visible_len(left)
+    let right_len = visible_len(right_full)
+    let line = if left_len + right_len + 2 <= w {
+        let gap = repeat_str(" ", w - left_len - right_len)
+        "$left$gap$right_full"
+    } else {
+        // Always keep status_text visible; drop token summary first, then truncate left.
+        let right = if right_len + 6 <= w {
+            right_full
+        } else {
+            s.status_text.clone()
+        }
+        let rl = visible_len(right)
+        if rl >= w {
+            truncate_text(right, w)
+        } else if rl + 2 >= w {
+            let pad = repeat_str(" ", w - rl)
+            "$pad$right"
+        } else {
+            let avail = w - rl - 2
+            let left_cut = truncate_text(left, avail)
+            let lcl = visible_len(left_cut)
+            let gap = repeat_str(" ", w - lcl - rl)
+            "$left_cut$gap$right"
+        }
+    }
+    out.push(style_text(line, p.muted, use_color))
+    out.push("\n")
+    out
+}
+
+pub fn render_screen(s: AppState, use_color: bool) -> str {
+    let out = render_header(s, use_color)
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+    for m in active {
+        out.push(render_message(m, s, use_color))
+    }
+    out.push("\n")
+    out.push(render_footer(s, use_color))
+    out
+}
+
+pub fn slash_popup_active(s: AppState, editor: LineEditor) -> bool {
+    if s.slash_menu_dismissed {
+        return false
+    }
+    if s.status_text.starts_with("●") || s.status_text.starts_with("approval") {
+        return false
+    }
+    let t = editor.text
+    if !t.starts_with("/") || t.contains(" ") || t.contains("\n") {
+        return false
+    }
+    true
+}
+
+pub fn render_slash_popup(s: AppState, editor: LineEditor, p: Palette, cols: u64, use_color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !slash_popup_active(s, editor) {
+        return out
+    }
+    let items = filtered_slash_items(editor.text, s.skills.view_of(), s.prompt_templates.view_of())
+    if items.is_empty() {
+        return out
+    }
+    let max_show: u64 = 7
+    let total = items.len()
+    let sel = if s.slash_menu_idx < total { s.slash_menu_idx } else { 0 }
+    let start: u64 = if sel >= max_show { sel + 1 - max_show } else { 0 }
+    let end = std.num.min(start + max_show, total)
+    let hdr = truncate_text("  ┌─ commands (${sel + 1}/$total)  ↑/↓ select · Tab fill · Enter run · Esc hide", cols)
+    out.push(style_text(hdr, p.border, use_color))
+    for i in start..end {
+        let it = items[i]
+        let is_sel = i == sel
+        let marker = if is_sel { "› " } else { "  " }
+        let raw_line = "  │ $marker${it.cmd}  ${it.desc}"
+        let line = truncate_text(raw_line, cols)
+        if is_sel {
+            out.push(style_text(line, "$BOLD${p.accent}", use_color))
+        } else {
+            out.push(style_text(line, p.muted, use_color))
+        }
+    }
+    out
+}
+
+pub fn render_session_picker(s: AppState, p: Palette, cols: u64, use_color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.picker_open {
+        return out
+    }
+    if s.picker_items.is_empty() {
+        out.push(style_text("  ┌─ sessions (empty)  Esc close", p.border, use_color))
+        return out
+    }
+    let max_show: u64 = 7
+    let total = s.picker_items.len()
+    let sel = if s.picker_idx < total { s.picker_idx } else { 0 }
+    let start: u64 = if sel >= max_show { sel + 1 - max_show } else { 0 }
+    let end = std.num.min(start + max_show, total)
+    let hdr = truncate_text("  ┌─ pick session (${sel + 1}/$total)  ↑/↓ move · Enter resume · Esc cancel", cols)
+    out.push(style_text(hdr, p.border, use_color))
+    for i in start..end {
+        let info = s.picker_items[i]
+        let is_sel = i == sel
+        let marker = if is_sel { "› " } else { "  " }
+        let ntag = if !info.name.is_empty() { " [${info.name}]" } else { "" }
+        let raw_line = "  │ $marker${info.id}$ntag  (${info.model}, ${info.message_count} msgs)  ${info.preview}"
+        let line = truncate_text(raw_line, cols)
+        if is_sel {
+            out.push(style_text(line, "$BOLD${p.accent}", use_color))
+        } else {
+            out.push(style_text(line, p.muted, use_color))
+        }
+    }
+    out
+}
+
+pub fn collect_fork_user_msg_ids(s: AppState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    for m in path {
+        if m.role == .User {
+            out.push(m.id)
+        }
+    }
+    out
+}
+
+pub fn tree_preorder_entries(messages: [Message]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if messages.is_empty() {
+        return out
+    }
+    let stack: Vec<(u64, u64)> = []
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let pid = messages[i].parent_id
+        if pid == 0 || find_message_index(messages, pid).is_none() {
+            stack.push((i, 0u64))
+        }
+    }
+    while !stack.is_empty() {
+        let popped = stack.pop() catch { std.NotFound { .. } => break }
+        let (idx, depth) = popped
+        let mid = messages[idx].id
+        out.push((mid, depth))
+        let j = messages.len()
+        while j > 0 {
+            j -= 1
+            if messages[j].parent_id == mid && messages[j].id != mid {
+                stack.push((j, depth + 1u64))
+            }
+        }
+    }
+    out
+}
+
+pub fn fork_session_from_user_message(mut s: AppState, msg_id: u64) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let .Some(sel_idx) = find_message_index(s.messages.view_of(), msg_id) else {
+        return .Err("Message #$msg_id not found in session.")
+    }
+    let sel_msg = s.messages[sel_idx].clone()
+    if sel_msg.role != .User {
+        return .Err("Message #$msg_id is not a user message.")
+    }
+    let selected_text = sel_msg.content.clone()
+    let selected_turn_id = sel_msg.codex_turn_id.clone()
+    let fork_parent_id = sel_msg.parent_id
+
+    if s.provider == "codex" && !s.codex_thread_id.is_empty() && selected_turn_id.is_empty() {
+        return .Err("Cannot fork Codex session at message #$msg_id: no saved turn ID for this older message.")
+    }
+
+    let old_id = s.session_id.clone()
+    if !s.no_session && !old_id.is_empty() {
+        let parent_path = default_session_path(s.home, s.cwd, old_id, s.session_dir)
+        let _ = save_session(parent_path, s) catch { std.sys.IoError { .. } => () }
+    }
+
+    let base_new = "$old_id-fork-$msg_id"
+    let new_id = base_new.clone()
+    let suffix: u64 = 2
+    while suffix < 1000u64 {
+        let cand = default_session_path(s.home, s.cwd, new_id, s.session_dir)
+        let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            break
+        }
+        new_id = "$base_new-$suffix"
+        suffix += 1u64
+    }
+
+    let kept = branch_path(s.messages.view_of(), fork_parent_id)
+    let tin: u64 = 0
+    let tout: u64 = 0
+    for km in kept {
+        tin += km.tokens_in
+        tout += km.tokens_out
+    }
+
+    if s.provider == "codex" && !s.codex_thread_id.is_empty() {
+        s.codex_fork_from = s.codex_thread_id.clone()
+        s.codex_fork_before_turn_id = selected_turn_id
+        s.codex_thread_id = ""
+    }
+    s.session_id = new_id.clone()
+    s.messages = kept
+    s.branch_head = fork_parent_id
+    s.tokens_in = tin
+    s.tokens_out = tout
+    s.scroll_offset = 0
+    s.status_text = "forked $new_id"
+
+    if !s.no_session {
+        let new_path = default_session_path(s.home, s.cwd, new_id, s.session_dir)
+        let _ = save_session(new_path, s) catch { std.sys.IoError { .. } => () }
+    }
+    .Ok((selected_text, "Forked '$old_id' -> '$new_id' before message #$msg_id."))
+}
+
+pub fn render_fork_picker(s: AppState, p: Palette, cols: u64, use_color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.fork_picker_items.is_empty() {
+        out.push(style_text("  ┌─ fork from user message (empty)  Esc close", p.border, use_color))
+        return out
+    }
+    let max_show: u64 = 7
+    let total = s.fork_picker_items.len()
+    let sel = if s.fork_picker_idx < total { s.fork_picker_idx } else { 0 }
+    let start: u64 = if sel >= max_show { sel + 1 - max_show } else { 0 }
+    let end = std.num.min(start + max_show, total)
+    let hdr = truncate_text("  ┌─ fork from user message (${sel + 1}/$total)  ↑/↓ move · Enter fork · Esc cancel", cols)
+    out.push(style_text(hdr, p.border, use_color))
+    for i in start..end {
+        let mid = s.fork_picker_items[i]
+        let is_sel = i == sel
+        let marker = if is_sel { "› " } else { "  " }
+        let preview = match find_message_index(s.messages.view_of(), mid) {
+            .Some(idx) => {
+                let m = s.messages[idx]
+                let ttag = if !m.codex_turn_id.is_empty() { " [turn]" } else { "" }
+                "#${m.id}$ttag  ${truncate_text(m.content.replace("\n", " "), 50)}"
+            }
+            .None => "#$mid",
+        }
+        let line = truncate_text("  │ $marker$preview", cols)
+        if is_sel {
+            out.push(style_text(line, "$BOLD${p.accent}", use_color))
+        } else {
+            out.push(style_text(line, p.muted, use_color))
+        }
+    }
+    out
+}
+
+pub fn render_tree_picker(s: AppState, p: Palette, cols: u64, use_color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let entries = tree_preorder_entries(s.messages.view_of())
+    if entries.is_empty() {
+        out.push(style_text("  ┌─ session tree (empty)  Esc close", p.border, use_color))
+        return out
+    }
+    let max_show: u64 = 9
+    let total = entries.len()
+    let sel = if s.tree_picker_idx < total { s.tree_picker_idx } else { 0 }
+    let start: u64 = if sel >= max_show { sel + 1 - max_show } else { 0 }
+    let end = std.num.min(start + max_show, total)
+    let hdr = truncate_text("  ┌─ session tree (${sel + 1}/$total, head=#${s.branch_head})  ↑/↓ move · Enter jump · Esc cancel", cols)
+    out.push(style_text(hdr, p.border, use_color))
+    for i in start..end {
+        let (mid, depth) = entries[i]
+        let is_sel = i == sel
+        let marker = if is_sel { "› " } else { "  " }
+        let indent = repeat_str("  ", std.num.min(depth, 6u64))
+        let head_mark = if mid == s.branch_head { "*" } else { " " }
+        let label = match find_message_index(s.messages.view_of(), mid) {
+            .Some(idx) => {
+                let m = s.messages[idx]
+                "$head_mark$indent#${m.id} [${m.role}] ${truncate_text(m.content.replace("\n", " "), 42)}"
+            }
+            .None => "$head_mark$indent#$mid",
+        }
+        let line = truncate_text("  │ $marker$label", cols)
+        if is_sel {
+            out.push(style_text(line, "$BOLD${p.accent}", use_color))
+        } else if mid == s.branch_head {
+            out.push(style_text(line, p.ok, use_color))
+        } else {
+            out.push(style_text(line, p.muted, use_color))
+        }
+    }
+    out
+}
+
+pub fn thinking_levels_for_provider(provider: str, model: str = "") -> Vec<str> {
+    let p = ascii_lower(provider.trim())
+    let m = ascii_lower(model.trim())
+    if p == "codex" {
+        if m.contains("mini") {
+            return ["low", "medium", "high"]
+        }
+        return ["low", "medium", "high", "xhigh"]
+    }
+    if p == "anthropic" {
+        if m.contains("claude-3-5") || m.contains("claude-3-opus") || m.contains("claude-3-sonnet") {
+            return ["off"]
+        }
+        if m.contains("haiku") {
+            return ["off", "minimal", "low", "medium", "high"]
+        }
+        return ["off", "minimal", "low", "medium", "high", "max"]
+    }
+    if p == "openai" {
+        if m.contains("gpt-4o") || m.contains("gpt-4.1") || m.contains("gpt-4-turbo") {
+            return ["off"]
+        }
+        if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.contains("gpt-5") || m.contains("gpt-6") {
+            return ["low", "medium", "high", "xhigh"]
+        }
+        return ["off", "minimal", "low", "medium", "high", "xhigh"]
+    }
+    if p == "gemini" {
+        if m.contains("1.5") {
+            return ["off"]
+        }
+        if m.contains("pro") {
+            return ["minimal", "low", "medium", "high"]
+        }
+        return ["off", "minimal", "low", "medium", "high"]
+    }
+    if p == "deepseek" {
+        if m.contains("reasoner") || m.contains("r1") {
+            return ["low", "medium", "high"]
+        }
+        if m.contains("chat") {
+            return ["off"]
+        }
+    }
+    ["off", "minimal", "low", "medium", "high"]
+}
+
+pub fn filter_thinking_levels(levels: [str], query: str) -> Vec<str> {
+    let q = ascii_lower(query.trim())
+    let out: Vec<str> = []
+    for lv in levels {
+        if q.is_empty() || ascii_lower(lv).contains(q) {
+            out.push(lv.clone())
+        }
+    }
+    out
+}
+
+pub fn str_vec_contains(items: [str], target: str) -> bool {
+    for it in items {
+        if it == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn render_thinking_picker(s: AppState, p: Palette, cols: u64, use_color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let all_levels = thinking_levels_for_provider(s.provider, s.model)
+    let levels = filter_thinking_levels(all_levels.view_of(), s.thinking_picker_query)
+    let qpart = if s.thinking_picker_query.is_empty() {
+        ""
+    } else {
+        "  filter: '${s.thinking_picker_query}'"
+    }
+    let hdr = truncate_text("  ┌─ reasoning effort (${s.provider})$qpart  type to filter · ↑/↓ move · Enter select · Esc cancel", cols)
+    out.push(style_text(hdr, p.border, use_color))
+    if levels.is_empty() {
+        out.push(style_text("  │ (no matching levels)", p.muted, use_color))
+        return out
+    }
+    let sel = if s.thinking_picker_idx < levels.len() { s.thinking_picker_idx } else { 0 }
+    for i in 0..levels.len() {
+        let marker = if i == sel { "› " } else { "  " }
+        let line = truncate_text("  │ $marker${levels[i]}", cols)
+        if i == sel {
+            out.push(style_text(line, "$BOLD${p.accent}", use_color))
+        } else {
+            out.push(style_text(line, p.muted, use_color))
+        }
+    }
+    out
+}
+
+pub fn render_viewport_frame(s: AppState, editor: LineEditor, use_color: bool) -> str {
+    let p = active_palette(s)
+    let cols = if s.term_width >= 20 { s.term_width } else { 80 }
+    let rows = if s.term_height >= 10 { s.term_height } else { 24 }
+    let header_str = render_header(s, use_color)
+    let footer_str = render_footer(s, use_color)
+    let header_lines = header_str.lines()
+    let footer_lines = footer_str.lines()
+
+    // Prepare single-line or multiline draft with horizontal clamping around cursor.
+    let raw_draft_lines = editor.text.split("\n")
+    let draft_count = if raw_draft_lines.is_empty() { 1 } else { raw_draft_lines.len() }
+    let cur_byte = editor.text.floor_char_boundary(std.num.min(editor.cursor, editor.text.len()))
+    let before_cursor = editor.text[0..cur_byte].clone()
+    let cur_parts = before_cursor.split("\n")
+    let cur_line_idx = if cur_parts.len() > 0 { cur_parts.len() - 1 } else { 0 }
+    let cur_col_chars = if cur_parts.len() > 0 { visible_len(cur_parts[cur_parts.len() - 1]) } else { 0 }
+
+    let max_draft_rows: u64 = 4
+    let shown_draft_rows = std.num.min(draft_count, max_draft_rows)
+    let draft_start: u64 = if cur_line_idx >= shown_draft_rows {
+        cur_line_idx + 1 - shown_draft_rows
+    } else {
+        0
+    }
+    let draft_end = std.num.min(draft_start + shown_draft_rows, draft_count)
+
+    let body_raw = ""
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+    if active.is_empty() {
+        body_raw.push("\n")
+        body_raw.push(style_text("  Ready. Type a prompt, !<cmd> for bash, or /help for commands.", p.muted, use_color))
+        body_raw.push("\n")
+        body_raw.push(style_text("  Keys: ↑/↓ history · Tab autocomplete · Ctrl-J newline · PgUp/PgDn scroll · Ctrl-L redraw", p.muted, use_color))
+        body_raw.push("\n")
+    } else {
+        for m in active {
+            body_raw.push(render_message(m, s, use_color))
+        }
+    }
+    let body_lines = body_raw.lines()
+
+    let popup_lines = if s.thinking_picker_open {
+        render_thinking_picker(s, p, cols, use_color)
+    } else if s.fork_picker_open {
+        render_fork_picker(s, p, cols, use_color)
+    } else if s.tree_picker_open {
+        render_tree_picker(s, p, cols, use_color)
+    } else if s.picker_open {
+        render_session_picker(s, p, cols, use_color)
+    } else {
+        render_slash_popup(s, editor, p, cols, use_color)
+    }
+    let chrome = header_lines.len() + footer_lines.len() + shown_draft_rows + popup_lines.len()
+    let body_cap = if rows > chrome { rows - chrome } else { 3 }
+    let total = body_lines.len()
+    let max_scroll = if total > body_cap { total - body_cap } else { 0 }
+    let scroll = std.num.min(s.scroll_offset, max_scroll)
+    let end = total - scroll
+    let start = if end > body_cap { end - body_cap } else { 0 }
+
+    let frame = "$CURSOR_HIDE\x1b[H"
+    for hl in header_lines {
+        frame.push("$hl\x1b[K\r\n")
+    }
+    let drawn: u64 = 0
+    for i in start..end {
+        frame.push("${body_lines[i]}\x1b[K\r\n")
+        drawn += 1
+    }
+    while drawn < body_cap {
+        frame.push("\x1b[K\r\n")
+        drawn += 1
+    }
+    for pl in popup_lines {
+        frame.push("$pl\x1b[K\r\n")
+    }
+    for fl in footer_lines {
+        frame.push("$fl\x1b[K\r\n")
+    }
+
+    let text_cap = if cols > 6 { cols - 5 } else { 15 }
+    let cursor_screen_row = rows
+    let cursor_screen_col: u64 = 5
+    for di in draft_start..draft_end {
+        let prefix = if di == 0 {
+            style_text("π › ", "$BOLD${p.accent}", use_color)
+        } else {
+            style_text("  · ", p.muted, use_color)
+        }
+        let line_text = if di < raw_draft_lines.len() { raw_draft_lines[di].clone() } else { "" }
+        let slice_text = line_text.clone()
+        if di == cur_line_idx {
+            let line_vis = visible_len(line_text)
+            let h_start: u64 = if cur_col_chars >= text_cap {
+                cur_col_chars + 1 - text_cap
+            } else {
+                0
+            }
+            if h_start > 0 || line_vis > text_cap {
+                let b_idx: u64 = 0
+                let c_idx: u64 = 0
+                let start_b: u64 = 0
+                let end_b: u64 = line_text.len()
+                let found_end = false
+                while b_idx < line_text.len() {
+                    if c_idx == h_start {
+                        start_b = b_idx
+                    }
+                    if c_idx == h_start + text_cap {
+                        end_b = b_idx
+                        found_end = true
+                        break
+                    }
+                    let d = std.text.decode_char(line_text, b_idx)
+                    b_idx += d.len
+                    c_idx += 1
+                }
+                if !found_end {
+                    end_b = line_text.len()
+                }
+                slice_text = line_text[start_b..end_b].clone()
+            }
+            let row_offset = di - draft_start
+            cursor_screen_row = rows - shown_draft_rows + 1 + row_offset
+            let col_in_view = if cur_col_chars >= h_start { cur_col_chars - h_start } else { 0 }
+            cursor_screen_col = std.num.min(5 + col_in_view, cols)
+        } else if visible_len(line_text) > text_cap {
+            slice_text = truncate_text(line_text, text_cap)
+        }
+        frame.push("$prefix$slice_text\x1b[K")
+        if di + 1 < draft_end {
+            frame.push("\r\n")
+        }
+    }
+    frame.push("\x1b[${cursor_screen_row};${cursor_screen_col}H$CURSOR_SHOW")
+    frame
+}
+
+pub fn render_help() -> str {
+    let out = "Pi CLI (Blood) slash commands:\n"
+    out.push("  /help, /?            show this command reference\n")
+    out.push("  /model [prov/model]  show or switch active provider and model\n")
+    out.push("  /scoped-models [p]   view or set model glob filter patterns\n")
+    out.push("  /settings [k v]      view merged settings.json or update live\n")
+    out.push("  /tools               list active scoped tools\n")
+    out.push("  /approval [mode]     ask | allow | deny | reset session approvals\n")
+    out.push("  /context             list loaded project context files\n")
+    out.push("  /skills              list discovered skills (/skill:<name>)\n")
+    out.push("  /prompts             list discovered prompt templates (/<name>)\n")
+    out.push("  /reload              reload context files, skills, and templates\n")
+    out.push("  /session             show current session metadata and token totals\n")
+    out.push("  /sessions            list saved sessions for this directory\n")
+    out.push("  /resume <id>         load a saved session by id\n")
+    out.push("  /name, /rename <n>   set session display name\n")
+    out.push("  /clone               clone current session to a new id\n")
+    out.push("  /export <path>       export active branch (.html, .md, .jsonl)\n")
+    out.push("  /import <path>       import messages from a JSONL session file\n")
+    out.push("  /tree                open navigable session message tree selector\n")
+    out.push("  /fork [id]           open user-message fork selector (or move head to #<id>)\n")
+    out.push("  /undo                rewind active branch before last user turn\n")
+    out.push("  /compact             summarize older messages on the active branch\n")
+    out.push("  /clear, /new         start a fresh empty session branch\n")
+    out.push("  /thinking [level]    show or set reasoning effort\n")
+    out.push("  /show-thinking       toggle display of assistant thinking blocks\n")
+    out.push("  /cd <dir>            change working directory\n")
+    out.push("  /theme <name>        switch theme: dark, light, or nord\n")
+    out.push("  /login               show API key / auth.json configuration\n")
+    out.push("  /quit, /exit, /q     exit Pi\n")
+    out.push("\nDirect local commands:\n")
+    out.push("  !<cmd>               run shell command via bash\n")
+    out.push("  read <path>          inspect a file with line numbers\n")
+    out.push("  ls [dir] / find <p> / grep <pat> <file>\n")
+    out.push("  Ctrl-J               insert newline in draft\n")
+    out.push("  Enter / Alt+Enter    while a reply runs: steer now / send after it\n")
+    out.push("  Esc                  cancel the running reply\n")
+    out
+}
+
+pub fn render_tree(s: AppState) -> str {
+    if s.messages.is_empty() {
+        return "(session tree is empty)"
+    }
+    let out = "Session tree (${s.messages.len()} nodes, head=#${s.branch_head}):\n"
+    for m in s.messages {
+        let marker = if m.id == s.branch_head { "*" } else { " " }
+        let preview = truncate_text(m.content.replace("\n", " "), 52)
+        out.push("  $marker #${m.id} (parent #${m.parent_id}) [${m.role}] $preview\n")
+    }
+    out
+}
+
+pub fn handle_slash(cmd: SlashCmd, mut s: AppState) -> str needs { std.sys.Env, std.sys.Fs } {
+    match cmd {
+        .Help => render_help(),
+        .Model { spec } => {
+            if spec.is_empty() {
+                "Current model: ${s.provider}/${codex_display_model(s.provider, s.model)}"
+            } else {
+                let prev_prov = s.provider.clone()
+                let (base_spec, spec_thinking) = split_model_thinking_suffix(spec)
+                let (prov, mdl) = parse_model_spec(base_spec, s.provider)
+                s.provider = prov
+                s.model = if s.provider == "codex" && ascii_lower(mdl.trim()) == "default" { "" } else { mdl }
+                if !spec_thinking.is_empty() {
+                    s.reasoning_effort = spec_thinking
+                }
+                if ascii_lower(prev_prov) != ascii_lower(s.provider) {
+                    s.codex_thread_id = ""
+                    s.codex_fork_from = ""
+                    s.codex_account = ""
+                }
+                s.status_text = "model updated"
+                "Switched model to ${s.provider}/${codex_display_model(s.provider, s.model)}"
+            }
+        }
+        .Clear => {
+            s.messages.clear()
+            s.branch_head = 0
+            s.next_id = 1
+            s.entry_nonce.push("c")
+            s.tokens_in = 0
+            s.tokens_out = 0
+            s.codex_thread_id = ""
+            s.scroll_offset = 0
+            s.status_text = "cleared"
+            "Started a fresh session."
+        }
+        .Compact => compact_locally(mut s),
+        .Session => {
+            let mode_str = if s.offline {
+                "offline"
+            } else if s.provider == "codex" {
+                if !s.codex_account.is_empty() { s.codex_account.clone() } else { "codex sub" }
+            } else if s.has_api_key {
+                "live"
+            } else {
+                "local"
+            }
+            let th_part = if !s.codex_thread_id.is_empty() {
+                " | thread: ${s.codex_thread_id}"
+            } else {
+                ""
+            }
+            let name_part = if !s.session_name.is_empty() {
+                " (${s.session_name})"
+            } else {
+                ""
+            }
+            "Session: ${s.session_id}$name_part | model: ${s.provider}/${codex_display_model(s.provider, s.model)} ($mode_str)$th_part | messages: ${s.messages.len()} | head: #${s.branch_head} | tokens: ↑${s.tokens_in} ↓${s.tokens_out}"
+        }
+        .Sessions => {
+            let list = list_sessions(s.home, s.cwd, s.session_dir)
+            if list.is_empty() {
+                return "No saved sessions found for ${s.cwd}."
+            }
+            let out = "Saved sessions (${list.len()}):\n"
+            for info in list {
+                let ntag = if !info.name.is_empty() { " [${info.name}]" } else { "" }
+                out.push("  ${info.id}$ntag (${info.model}, ${info.message_count} msgs)  ${info.preview}\n")
+            }
+            out
+        }
+        .Resume { id } => {
+            if id.is_empty() {
+                return "Usage: /resume <session-id> (run /sessions to list)"
+            }
+            let path = default_session_path(s.home, s.cwd, id, s.session_dir)
+            if load_session(path, mut s) {
+                s.scroll_offset = 0
+                s.status_text = "resumed $id"
+                "Resumed session $id (${s.messages.len()} messages)."
+            } else {
+                "Session '$id' not found."
+            }
+        }
+        .Rename { name } => {
+            if name.trim().is_empty() {
+                if s.session_name.is_empty() {
+                    "Current session has no display name. Usage: /name <display name>"
+                } else {
+                    "Session name: ${s.session_name}"
+                }
+            } else {
+                s.session_name = name.trim().clone()
+                s.status_text = "renamed"
+                "Renamed session to '${s.session_name}'."
+            }
+        }
+        .Clone => {
+            let old_id = s.session_id.clone()
+            let new_id = "${old_id}-clone-${s.messages.len()}"
+            s.session_id = new_id.clone()
+            let path = default_session_path(s.home, s.cwd, new_id, s.session_dir)
+            if !s.no_session {
+                let _ = save_session(path, s) catch { std.sys.IoError { .. } => () }
+            }
+            s.status_text = "cloned"
+            "Cloned session '$old_id' -> '$new_id'."
+        }
+        .Export { path } => {
+            let target = if path.trim().is_empty() {
+                "${s.session_id}.html"
+            } else {
+                path.trim().clone()
+            }
+            match export_session_to_path(target, s) {
+                .Ok(msg) => {
+                    s.status_text = "exported"
+                    msg
+                }
+                .Err(em) => em,
+            }
+        }
+        .Tree => render_tree(s),
+        .Fork { msg_id } => {
+            if fork_to(mut s, msg_id) {
+                s.scroll_offset = 0
+                "Forked active branch head to #$msg_id."
+            } else {
+                "Message #$msg_id not found in session."
+            }
+        }
+        .Undo => {
+            if undo_last_turn(mut s) {
+                s.scroll_offset = 0
+                "Undid last turn (head=#${s.branch_head})."
+            } else {
+                "Nothing to undo."
+            }
+        }
+        .Tools => {
+            let active = active_tools_list(s)
+            let label = if active.is_empty() { "none" } else { std.text.join(active, ", ") }
+            let out = "Active tools (${active.len()}): $label\n"
+            out.push("  read, write, edit, bash (core)\n")
+            out.push("  ls, find, grep (read-only helpers)\n")
+            if !s.excluded_tools.is_empty() {
+                out.push("  excluded: ${std.text.join(s.excluded_tools, ", ")}\n")
+            }
+            if s.no_tools || s.no_builtin_tools {
+                out.push("  (built-in tools disabled by flag)\n")
+            }
+            if s.no_mcp {
+                out.push("  mcp: disabled (--no-mcp)\n")
+            }
+            if s.provider == "codex" {
+                out.push("  note: official codex app-server owns its own sandboxed tools; local --tools/--exclude-tools/--no-tools/--no-mcp flags apply to Blood Pi local/API tools or the -e Pi host only.\n")
+            }
+            if !s.extension_paths.is_empty() {
+                out.push("  note: unmodified Pi host runtime owns extension/tool execution on -e turns; local Blood Pi flags do not restrict host extension tools.\n")
+            }
+            out
+        }
+        .Settings { spec } => {
+            let trimmed_spec = spec.trim()
+            if trimmed_spec.is_empty() {
+                format_settings_summary(s)
+            } else {
+                let (key, val) = split_first_word(trimmed_spec)
+                let k = ascii_lower(key)
+                let v = val.trim()
+                if k == "default" || k == "blooddefault" {
+                    let path = blood_pi_settings_path(s.agent_dir)
+                    if v.is_empty() {
+                        if s.blood_default_provider.is_empty() && s.blood_default_model.is_empty() {
+                            "Blood Pi default: (unset; falls back to settings.json)\nConfig path: $path\nUsage: /settings default <provider|provider/model|clear>"
+                        } else {
+                            "Blood Pi default: ${s.blood_default_provider}/${codex_display_model(s.blood_default_provider, s.blood_default_model)}\nConfig path: $path\nUsage: /settings default <provider|provider/model|clear>"
+                        }
+                    } else {
+                        let lv = ascii_lower(v)
+                        if lv == "clear" || lv == "unset" || lv == "none" || lv == "reset" {
+                            match clear_blood_pi_defaults(s.agent_dir) {
+                                .Ok(p) => {
+                                    s.blood_default_provider = ""
+                                    s.blood_default_model = ""
+                                    "Cleared Blood Pi default ($p); generic settings.json will apply on next launch."
+                                }
+                                .Err(em) => em,
+                            }
+                        } else {
+                            let (prov, mdl) = if v.contains("/") {
+                                parse_model_spec(v, s.provider)
+                            } else {
+                                (v.clone(), "")
+                            }
+                            let norm_mdl = if ascii_lower(prov) == "codex" && ascii_lower(mdl.trim()) == "default" {
+                                ""
+                            } else {
+                                mdl.clone()
+                            }
+                            match save_blood_pi_defaults(s.agent_dir, prov, norm_mdl) {
+                                .Ok(p) => {
+                                    let prev_prov = s.provider.clone()
+                                    s.blood_default_provider = prov.clone()
+                                    s.blood_default_model = norm_mdl.clone()
+                                    s.provider = prov.clone()
+                                    s.model = norm_mdl.clone()
+                                    if ascii_lower(prev_prov) != ascii_lower(s.provider) {
+                                        s.codex_thread_id = ""
+                                        s.codex_fork_from = ""
+                                        s.codex_account = ""
+                                    }
+                                    "Saved Blood Pi default -> ${s.provider}/${codex_display_model(s.provider, s.model)} ($p)\nOfficial Pi settings.json was not modified."
+                                }
+                                .Err(em) => em,
+                            }
+                        }
+                    }
+                } else if v.is_empty() {
+                    "Usage: /settings <key> <value> (theme, approval, thinking, effort, model, provider, default)"
+                } else {
+                    match k {
+                        "theme" => match parse_theme(v) {
+                            .Some(th) => { s.theme = th; "Updated theme -> $th" }
+                            .None => "Invalid theme '$v'. Use dark, light, or nord."
+                        }
+                        "approval" => match parse_approval_policy(v) {
+                            .Some(pol) => { s.approval_policy = pol; "Updated approval -> $pol" }
+                            .None => "Invalid approval '$v'. Use ask, allow, or deny."
+                        }
+                        "thinking" => {
+                            let lv = ascii_lower(v)
+                            if lv == "true" || lv == "on" || lv == "1" {
+                                s.show_thinking = true
+                                "Updated showThinking -> true"
+                            } else if lv == "false" || lv == "off" || lv == "0" {
+                                s.show_thinking = false
+                                "Updated showThinking -> false"
+                            } else {
+                                "Invalid thinking value '$v'. Use on/off or true/false."
+                            }
+                        }
+                        "effort" | "defaultthinkinglevel" => {
+                            s.reasoning_effort = v.clone()
+                            "Updated reasoning effort -> $v"
+                        }
+                        "model" | "defaultmodel" => {
+                            let prev_prov = s.provider.clone()
+                            let (base_spec, spec_thinking) = split_model_thinking_suffix(v)
+                            let (prov, mdl) = parse_model_spec(base_spec, s.provider)
+                            s.provider = prov
+                            s.model = if s.provider == "codex" && ascii_lower(mdl.trim()) == "default" { "" } else { mdl }
+                            if !spec_thinking.is_empty() {
+                                s.reasoning_effort = spec_thinking
+                            }
+                            if ascii_lower(prev_prov) != ascii_lower(s.provider) {
+                                s.codex_thread_id = ""
+                                s.codex_fork_from = ""
+                                s.codex_account = ""
+                            }
+                            "Updated model -> ${s.provider}/${codex_display_model(s.provider, s.model)}"
+                        }
+                        "provider" | "defaultprovider" => {
+                            let prev_prov = s.provider.clone()
+                            s.provider = v.clone()
+                            if ascii_lower(prev_prov) != ascii_lower(s.provider) {
+                                s.codex_thread_id = ""
+                                s.codex_fork_from = ""
+                                s.codex_account = ""
+                                if ascii_lower(s.provider) == "codex" {
+                                    s.model = ""
+                                }
+                            }
+                            "Updated provider -> ${s.provider}/${codex_display_model(s.provider, s.model)}"
+                        }
+                        _ => "Unknown setting '$key'. Keys: theme, approval, thinking, effort, model, provider, default",
+                    }
+                }
+            }
+        }
+        .ScopedModels { spec } => {
+            let t = spec.trim()
+            if t.is_empty() {
+                let matches = filter_models(builtin_model_catalog().view_of(), s.scoped_models.view_of())
+                let pats = if s.scoped_models.is_empty() { "(all)" } else { std.text.join(s.scoped_models, ", ") }
+                "Scoped patterns: $pats\nMatching models (${matches.len()}):\n  ${std.text.join(matches, "\n  ")}"
+            } else if ascii_lower(t) == "clear" || t == "*" {
+                s.scoped_models.clear()
+                "Cleared scoped model filters."
+            } else {
+                s.scoped_models = split_csv_trimmed(t)
+                let matches = filter_models(builtin_model_catalog().view_of(), s.scoped_models.view_of())
+                "Scoped models updated (${matches.len()} matches): ${std.text.join(matches, ", ")}"
+            }
+        }
+        .Import { path } => {
+            if path.trim().is_empty() {
+                "Usage: /import <path.jsonl>"
+            } else {
+                match import_session_jsonl(path.trim(), mut s) {
+                    .Ok(cnt) => {
+                        s.scroll_offset = 0
+                        s.status_text = "imported $cnt"
+                        "Imported $cnt messages from '${path.trim()}'."
+                    }
+                    .Err(em) => em,
+                }
+            }
+        }
+        .Share { path } => {
+            let target = if path.trim().is_empty() {
+                "${s.session_id}-share.html"
+            } else {
+                path.trim().clone()
+            }
+            match export_session_to_path(target, s) {
+                .Ok(msg) => {
+                    s.status_text = "shared local"
+                    "$msg (local share snapshot; Blood Pi does not upload sessions automatically)"
+                }
+                .Err(em) => em,
+            }
+        }
+        .Approval { mode } => {
+            let m = ascii_lower(mode.trim())
+            if m.is_empty() {
+                let sess = if s.session_approved_tools.is_empty() {
+                    "none"
+                } else {
+                    std.text.join(s.session_approved_tools, ", ")
+                }
+                "Approval policy: ${s.approval_policy} | session-approved: $sess (options: ask, allow, deny, reset)"
+            } else if m == "reset" {
+                s.session_approved_tools.clear()
+                s.status_text = "approvals reset"
+                "Cleared all session-approved tools."
+            } else if parse_approval_policy(m) is .Some(pol) {
+                s.approval_policy = pol
+                s.status_text = "approval: $pol"
+                "Set approval policy to $pol."
+            } else {
+                "Unknown approval mode '$mode'. Use ask, allow, deny, or reset."
+            }
+        }
+        .Plan => {
+            set_plan_mode(mut s, !s.plan_mode)
+            if s.plan_mode { "Plan mode on: read-only until /plan again." } else { "Plan mode off." }
+        }
+        .Context => {
+            if s.context_files.is_empty() {
+                "No context files found (checked AGENTS.md, CLAUDE.md, .pi/AGENTS.md)."
+            } else {
+                "Loaded context files: ${std.text.join(s.context_files, ", ")}"
+            }
+        }
+        .Skills => format_skills_list(s.skills.view_of()),
+        .Prompts => format_prompts_list(s.prompt_templates.view_of()),
+        .Reload => {
+            let msg = reload_project_resources(mut s)
+            let st = load_merged_settings(s.agent_dir, s.cwd)
+            s.settings_sources = st.loaded_sources
+            if !st.packages.is_empty() { s.packages = st.packages }
+            if !st.mcp_servers.is_empty() { s.mcp_servers = st.mcp_servers }
+            if !st.enabled_models.is_empty() { s.scoped_models = st.enabled_models }
+            s.status_text = "reloaded"
+            msg
+        }
+        .UseSkill { name, args } => {
+            match expand_skill_prompt(s.skills.view_of(), name, args) {
+                .Some(exp) => exp,
+                .None => "Skill '$name' not found. Run /skills to list discovered skills.",
+            }
+        }
+        .Thinking { level } => {
+            let selected = ascii_lower(level.trim())
+            let allowed = thinking_levels_for_provider(s.provider, s.model)
+            let allowed_label = std.text.join(allowed, "|")
+            if selected.is_empty() {
+                let current = if s.reasoning_effort.is_empty() { "default" } else { s.reasoning_effort.clone() }
+                "Reasoning effort (${s.provider}): $current. Options: $allowed_label"
+            } else if str_vec_contains(allowed.view_of(), selected) {
+                s.reasoning_effort = selected.clone()
+                if s.provider == "codex" {
+                    "Reasoning effort set to $selected for the next Codex turn."
+                } else {
+                    "Reasoning effort set to $selected (${s.provider})."
+                }
+            } else {
+                let matches = filter_thinking_levels(allowed.view_of(), selected)
+                if matches.is_empty() {
+                    "Unsupported ${s.provider} reasoning effort '$selected'. Use $allowed_label."
+                } else {
+                    "No exact match for '$selected' on ${s.provider}. Matches: ${std.text.join(matches, ", ")}"
+                }
+            }
+        },
+        .ShowThinking => {
+            s.show_thinking = !s.show_thinking
+            if s.show_thinking { "Thinking blocks visible." } else { "Thinking blocks hidden." }
+        }
+        .Cd { path } => {
+            if path.is_empty() {
+                "cwd: ${s.cwd}"
+            } else {
+                let target = resolve_path(s.cwd, path)
+                let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+                if exists {
+                    s.cwd = target
+                    s.context_files = grok_rule_files(s.home, s.cwd, !s.no_approve_project)
+                    s.status_text = "cd ok"
+                    "Changed directory to ${s.cwd}"
+                } else {
+                    "Directory not found: $target"
+                }
+            }
+        }
+        .Login { .. } => login_help(),
+        .Theme { name } => {
+            if name.is_empty() {
+                "Current theme: ${s.theme} (options: dark, light, nord)"
+            } else if parse_theme(name) is .Some(t) {
+                s.theme = t
+                s.status_text = "theme: $t"
+                "Switched theme to $t."
+            } else {
+                "Unknown theme '$name'. Choose dark, light, or nord."
+            }
+        }
+        .Quit => {
+            s.running = false
+            s.status_text = "bye"
+            "Exiting Pi."
+        }
+        .Copy => "The clipboard is not available here.",
+        .Hotkeys => hotkeys_text(),
+        .Changelog => changelog_text(),
+        .Bug { text } => write_bug_report(s, text),
+        .Trust { mode } => save_trust(s, mode),
+        .Logout { provider } => logout_help(provider),
+        .Unknown { name, .. } => "Unknown command '/$name'. Type /help for available commands.",
+    }
+}
+
+pub fn maybe_expand_template_or_skill(trimmed: str, s: AppState) -> Option<str> {
+    if !trimmed.starts_with("/") {
+        return .None
+    }
+    let body = trimmed[1..trimmed.len()]
+    let parts = split_first_word(body)
+    let cmd = parts.0
+    let args = parts.1.trim()
+    if ascii_lower(cmd).starts_with("skill:") {
+        let sname = cmd[6..cmd.len()].trim()
+        return expand_skill_prompt(s.skills.view_of(), sname, args)
+    }
+    if expand_template_prompt(s.prompt_templates.view_of(), cmd, args) is .Some(text) { return .Some(text) }
+    // Custom commands and skills run by their own name, as in Grok.
+    if parse_slash_command(trimmed) is .Some(parsed) && parsed is .Unknown { .. } {
+        return expand_skill_prompt(s.skills.view_of(), cmd, args)
+    }
+    .None
+}
+
+fn grok_prompt_line(line: str, mut s: AppState) -> Option<str> {
+    if !line.starts_with("/") { return .None }
+    let parts = split_first_word(line[1..line.len()])
+    grok_prompt(parts.0, parts.1, mut s)
+}
+
+pub fn process_input(
+    input: str,
+    mut s: AppState,
+    stream_to_stdout: bool = false,
+) -> str needs { std.os.Libc, std.sys.Env, StdioProcSys, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    s.history.push(trimmed.clone())
+    s.scroll_offset = 0
+    refresh_clock(mut s)
+    if !s.verbatim && grok_prompt_line(trimmed, mut s) is .Some(prompt) {
+        trimmed = prompt
+    } else if !s.verbatim && maybe_expand_template_or_skill(trimmed, s) is .Some(expanded) {
+        trimmed = expanded
+    } else if !s.verbatim && parse_slash_command(trimmed) is .Some(cmd) {
+        let reply = dispatch_slash(cmd, mut s)
+        let _ = s.add_message(.System, reply)
+        return reply
+    }
+
+    prepare_turn(mut s)
+    let blocked = prompt_hooks(mut s, trimmed)
+    if !blocked.is_empty() {
+        s.run_failed = true
+        let _ = s.add_message(.System, "Prompt blocked by hook: $blocked")
+        return "Prompt blocked by hook: $blocked"
+    }
+    if attach_inline_images(mut s, trimmed) is .Err(why) {
+        let _ = s.add_message(.System, why)
+    }
+    let delivered = take_deliveries(s)
+    let _ = s.add_message(.User, if delivered.is_empty() { trimmed.clone() } else { "[Results from background work]\n$delivered$trimmed" })
+    s.stop_blocks = 0
+    let use_live = s.has_api_key && !s.offline
+    let final_out = ""
+    let turn: u64 = 0
+    while turn < s.max_turns {
+        turn += 1
+        if use_live { maybe_auto_compact(mut s) }
+        let active = branch_path(s.messages.view_of(), s.branch_head)
+        let reply = if use_live {
+            s.status_text = "● streaming"
+            call_with_retry(s, active.view_of(), stream_to_stdout)
+        } else {
+            run_local_turn(trimmed, s)
+        }
+        if reply.is_error {
+            s.status_text = "api error"
+            s.run_failed = true
+            failure_hooks(s, reply.text)
+            let _ = s.add_message(.System, reply.text)
+            final_out = reply.text
+            break
+        }
+        let first_call: Option<ToolCall> = if !reply.tool_calls.is_empty() {
+            .Some(reply.tool_calls[0].clone())
+        } else {
+            .None
+        }
+        let _ = s.add_message(
+            .Assistant,
+            reply.text,
+            reply.thinking,
+            first_call,
+            reply.tool_calls.clone(),
+            .None,
+            reply.tokens_in,
+            reply.tokens_out,
+        )
+        stream_reply(s, reply)
+        if !reply.text.is_empty() {
+            if !final_out.is_empty() {
+                final_out.push("\n")
+            }
+            final_out.push(reply.text)
+        }
+        if reply.tool_calls.is_empty() {
+            let go_on = stop_hooks(mut s, reply.text)
+            if go_on.is_empty() { go_on = goal_hook(mut s, reply.text) }
+            if !go_on.is_empty() && use_live {
+                let _ = s.add_message(.User, go_on)
+                continue
+            }
+            s.status_text = "ready"
+            capture_memory(s, trimmed, reply.text)
+            break
+        }
+        for asked in reply.tool_calls {
+            let tc = effective_call(s, asked)
+            let tr = if !is_tool_enabled(s, tc.name) && tc.name != "search_tool" {
+                ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    output: "tool '${tc.name}' is disabled by scoped tool policy",
+                    is_error: true,
+                }
+            } else if call_needs_approval(s, tc) && !extra_allows(s, tc) {
+                match s.approval_policy {
+                    .AllowAll => run_tool(s, tc),
+                    .DenyMutating => ToolResult {
+                        tool_call_id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        output: "denied by approval policy: ${tc.name} (pass --approval allow to enable)",
+                        is_error: true,
+                    },
+                    .Ask => if is_session_approved(s, tc.name) || (s.output_format == "acp" && acp_permission(s, tc)) {
+                        run_tool(s, tc)
+                    } else {
+                        ToolResult {
+                            tool_call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            output: "denied: approval required in non-interactive mode (pass --approval allow)",
+                            is_error: true,
+                        }
+                    },
+                }
+            } else {
+                run_tool(s, tc)
+            }
+            s.status_text = if tr.is_error { "tool error" } else { "ok" }
+            stream_tool_result(s, tr)
+            denial_hooks(s, tc, tr)
+            if !use_live {
+                if !final_out.is_empty() {
+                    final_out.push("\n")
+                }
+                final_out.push(tr.output)
+            }
+            let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+        }
+        if !use_live {
+            break
+        }
+    }
+    final_out
+}
+
+pub fn read_chunk_stdin(max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut buf, max_bytes)?
+    if n == 0 {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn read_line_stdin() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut buf)?
+    if n == 0 {
+        return .None
+    }
+    let s = buf.to_str() catch { std.Malformed { .. } => return .Some("") }
+    .Some(s)
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+pub fn refresh_winsize(mut s: AppState) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let ws_opt: Option<std.sys.Winsize> = try {
+        Option.Some(std.sys.Tty.winsize(fd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let _ = std.os.into_raw(move fd)
+    if ws_opt is .Some(ws) {
+        if ws.cols >= 20 { s.term_width = ws.cols.to_u64() }
+        if ws.rows >= 8 { s.term_height = ws.rows.to_u64() }
+    }
+}
+
+pub enum TtyRead {
+    Data { bytes: Vec<u8> },
+    Timeout,
+    Eof,
+}
+
+pub fn read_tty_poll(timeout_ms: i32) -> TtyRead needs { StdioProcSys } {
+    let buf: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 1024u64 {
+        buf.push(0u8)
+        k += 1u64
+    }
+    let n = StdioProcSys.bc_read_fd(0i32, mut buf.slice_mut(0u64, 1024u64), timeout_ms)
+    if n > 0i64 {
+        let out: Vec<u8> = []
+        let i: u64 = 0u64
+        let count = n.to_u64()
+        while i < count {
+            out.push(buf[i])
+            i += 1u64
+        }
+        return .Data { bytes: out }
+    }
+    if n == 0i64 {
+        return .Timeout
+    }
+    .Eof
+}
+
+pub fn stream_turn_in_tty(
+    input: str,
+    mut s: AppState,
+    mut editor: LineEditor,
+    use_color: bool,
+) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, StdioProcSys } fails { std.sys.IoError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    s.history.push(trimmed.clone())
+    s.scroll_offset = 0
+    refresh_clock(mut s)
+    if maybe_expand_template_or_skill(trimmed, s) is .Some(expanded) {
+        trimmed = expanded
+    } else if parse_slash_command(trimmed) is .Some(cmd) {
+        let reply = dispatch_slash(cmd, mut s)
+        let _ = s.add_message(.System, reply)
+        return
+    }
+
+    prepare_turn(mut s)
+    let blocked = prompt_hooks(mut s, trimmed)
+    if !blocked.is_empty() {
+        let _ = s.add_message(.System, "Prompt blocked by hook: $blocked")
+        return
+    }
+    if attach_inline_images(mut s, trimmed) is .Err(why) {
+        let _ = s.add_message(.System, why)
+    }
+    let delivered = take_deliveries(s)
+    let _ = s.add_message(.User, if delivered.is_empty() { trimmed.clone() } else { "[Results from background work]\n$delivered$trimmed" })
+    s.stop_blocks = 0
+    let use_stream_worker = (s.has_api_key && !s.offline) || !s.stream_cmd.is_empty()
+    if !use_stream_worker {
+        let _ = process_input_local_only(trimmed, mut s)
+        return
+    }
+
+    let turn: u64 = 0
+    let attempt: u64 = 0
+    while turn < s.max_turns && s.running {
+        turn += 1
+        maybe_auto_compact(mut s)
+        let active = branch_path(s.messages.view_of(), s.branch_head)
+        let stream_msg_id = s.add_message(.Assistant, "")
+        let msg_idx = find_message_index(s.messages.view_of(), stream_msg_id) ?? (s.messages.len() - 1)
+        s.status_text = "● streaming"
+        refresh_winsize(mut s)
+        write_stdout(render_viewport_frame(s, editor, use_color))?
+
+        let cancel_flag = std.sync.Atomic.new(false)
+        let ch = std.sync.Channel.new(256)
+        let worker_sink = ch.sink()
+        let worker_state = AppState.new(s.cwd.clone(), s.provider.clone(), s.model.clone())
+        worker_state.api_key = s.api_key.clone()
+        worker_state.base_url = s.base_url.clone()
+        worker_state.stream_cmd = s.stream_cmd.clone()
+        worker_state.system_prompt = s.system_prompt.clone()
+        worker_state.has_api_key = s.has_api_key
+        worker_state.offline = s.offline
+        worker_state.reasoning_effort = s.reasoning_effort.clone()
+        worker_state.mcp_tools = s.mcp_tools.clone()
+        worker_state.home = s.home.clone()
+        worker_state.ext_ready = s.ext_ready
+        worker_state.ext_gate = s.ext_gate
+        worker_state.ext_argv = s.ext_argv.clone()
+        let worker_active = active
+
+        let finished_reply: Option<ProviderReply> = .None
+        scope {
+            let task = fork {
+                stream_provider_with_cancel(worker_state, worker_active.view_of(), cancel_flag, worker_sink)
+            }
+
+            let in_buf = std.bytes.Bytes.new()
+            let done = false
+            while !done {
+                let dirty = false
+                while true {
+                    match ch.try_recv() {
+                        .Ok(msg) => {
+                            match msg {
+                                .Chunk { text, thinking } => {
+                                    if !text.is_empty() {
+                                        s.messages[msg_idx].content.push(text)
+                                        dirty = true
+                                    }
+                                    if !thinking.is_empty() {
+                                        s.messages[msg_idx].thinking.push(thinking)
+                                        dirty = true
+                                    }
+                                }
+                                .Finished { reply } => {
+                                    finished_reply = .Some(reply.clone())
+                                    done = true
+                                    break
+                                }
+                            }
+                        }
+                        .Err(.Empty) | .Err(.Closed) => break,
+                    }
+                }
+                if dirty {
+                    refresh_winsize(mut s)
+                    let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+                        std.sys.IoError { .. } => ()
+                    }
+                }
+                if done {
+                    break
+                }
+                let tty_ev = read_tty_poll(20i32)
+                let read_bytes: Vec<u8> = []
+                let got_data = false
+                match tty_ev {
+                    .Eof => {
+                        cancel_flag.store(true, .Release)
+                        s.running = false
+                        s.status_text = "eof"
+                        done = true
+                        break
+                    }
+                    .Timeout => ()
+                    .Data { bytes } => {
+                        read_bytes = bytes
+                        got_data = true
+                    }
+                }
+                if got_data {
+                    let keys = decode_keys(read_bytes.view_of())
+                    let key_dirty = false
+                    for k in keys {
+                        match k {
+                            .Char { ch } => {
+                                editor.insert(ch)
+                                key_dirty = true
+                            }
+                            .CtrlJ => {
+                                editor.insert("\n")
+                                key_dirty = true
+                            }
+                            .Backspace => {
+                                editor.backspace()
+                                key_dirty = true
+                            }
+                            .Delete => {
+                                editor.delete_forward()
+                                key_dirty = true
+                            }
+                            .Left => {
+                                editor.move_left()
+                                key_dirty = true
+                            }
+                            .Right => {
+                                editor.move_right()
+                                key_dirty = true
+                            }
+                            .Home | .CtrlA => {
+                                editor.move_home()
+                                key_dirty = true
+                            }
+                            .End | .CtrlE => {
+                                editor.move_end()
+                                key_dirty = true
+                            }
+                            .CtrlU => {
+                                editor.kill_to_start()
+                                key_dirty = true
+                            }
+                            .CtrlK => {
+                                editor.kill_to_end()
+                                key_dirty = true
+                            }
+                            .CtrlW => {
+                                editor.kill_word_back()
+                                key_dirty = true
+                            }
+                            .Tab => {
+                                if autocomplete_slash(editor.text) is .Some(comp) {
+                                    editor.text = comp
+                                    editor.cursor = editor.text.len()
+                                    key_dirty = true
+                                }
+                            }
+                            .PageUp => {
+                                s.scroll_offset += 5
+                                key_dirty = true
+                            }
+                            .PageDown => {
+                                s.scroll_offset = if s.scroll_offset > 5 { s.scroll_offset - 5 } else { 0 }
+                                key_dirty = true
+                            }
+                            .CtrlL => {
+                                refresh_winsize(mut s)
+                                let _ = write_stdout(CLEAR_SCREEN) catch {
+                                    std.sys.IoError { .. } => ()
+                                }
+                                key_dirty = true
+                            }
+                            .CtrlC | .Escape => {
+                                cancel_flag.store(true, .Release)
+                                s.status_text = "● cancelling"
+                                key_dirty = true
+                            }
+                            .Enter => {
+                                queue_message(mut s, mut editor, false)
+                                key_dirty = true
+                            }
+                            .AltEnter => {
+                                queue_message(mut s, mut editor, true)
+                                key_dirty = true
+                            }
+                            _ => ()
+                        }
+                    }
+                    if key_dirty {
+                        refresh_winsize(mut s)
+                        let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+                            std.sys.IoError { .. } => ()
+                        }
+                    }
+                }
+            }
+            let joined = std.tasks.Task.join_ok(move task)
+            if finished_reply.is_none() {
+                finished_reply = .Some(joined)
+            }
+        }
+        std.sync.Sink.release(move worker_sink)
+        std.sync.Channel.release(move ch)
+
+        let .Some(reply) = finished_reply else {
+            s.status_text = "stream error"
+            restore_queued(mut s, mut editor)
+            break
+        }
+        if reply.stop_reason == "cancelled" {
+            if !reply.text.is_empty() && s.messages[msg_idx].content.is_empty() {
+                s.messages[msg_idx].content = reply.text.clone()
+            }
+            s.messages[msg_idx].tool_calls = []
+            s.messages[msg_idx].tool_call = .None
+            s.status_text = "cancelled"
+            restore_queued(mut s, mut editor)
+            break
+        }
+        if reply.is_error && attempt < s.retry_max && is_transient_error(reply.text) {
+            attempt += 1
+            let delay = retry_delay_for(s.retry_delay_ms, attempt)
+            // Drop the placeholder reply and send the same request again.
+            s.branch_head = s.messages[msg_idx].parent_id
+            s.status_text = "retrying $attempt/${s.retry_max}"
+            write_stdout(render_viewport_frame(s, editor, use_color))?
+            retry_wait(delay)
+            turn -= 1
+            continue
+        }
+        attempt = 0
+        if reply.is_error {
+            s.messages[msg_idx].content = reply.text.clone()
+            s.status_text = "api error"
+            restore_queued(mut s, mut editor)
+            break
+        }
+        s.messages[msg_idx].content = reply.text.clone()
+        s.messages[msg_idx].thinking = reply.thinking.clone()
+        s.messages[msg_idx].tool_calls = reply.tool_calls.clone()
+        s.messages[msg_idx].tool_call = if !reply.tool_calls.is_empty() {
+            .Some(reply.tool_calls[0].clone())
+        } else {
+            .None
+        }
+        s.messages[msg_idx].tokens_in = reply.tokens_in
+        s.messages[msg_idx].tokens_out = reply.tokens_out
+        s.tokens_in += reply.tokens_in
+        s.tokens_out += reply.tokens_out
+
+        if reply.tool_calls.is_empty() {
+            let next = if !s.steer_queue.is_empty() { take_queued(mut s.steer_queue) } else { take_queued(mut s.follow_queue) }
+            if next.is_empty() {
+                let go_on = stop_hooks(mut s, reply.text)
+            if go_on.is_empty() { go_on = goal_hook(mut s, reply.text) }
+                if !go_on.is_empty() {
+                    let _ = s.add_message(.User, go_on)
+                    continue
+                }
+                s.status_text = "ready"
+                capture_memory(s, trimmed, reply.text)
+                break
+            }
+            add_queued_user_message(mut s, next)
+            turn = 0
+            continue
+        }
+        for asked in reply.tool_calls {
+            let tc = effective_call(s, asked)
+            let tr = run_tool_with_approval_tty(tc, mut s, editor, use_color)
+            denial_hooks(s, tc, tr)
+            s.status_text = if tr.is_error { "tool error" } else { "ok" }
+            let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+        }
+        let steer = take_queued(mut s.steer_queue)
+        if !steer.is_empty() { add_queued_user_message(mut s, steer) }
+    }
+}
+
+pub fn prompt_tool_approval(
+    tc: ToolCall,
+    mut s: AppState,
+    editor: LineEditor,
+    use_color: bool,
+) -> ApprovalDecision needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc, StdioProcSys } {
+    let prompt_msg = "Approve tool `${tool_summary(tc)}`?  [y] allow once  [s] allow '${tc.name}' for session  [p] always allow ${grant_label(tc)} in this project  [n] deny"
+    let _ = s.add_message(.System, prompt_msg)
+    notify_hooks(s, "permission_prompt", prompt_msg)
+    s.status_text = "approval: [y/s/p/n]"
+    refresh_winsize(mut s)
+    let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+        std.sys.IoError { .. } => ()
+    }
+
+    let last_w = s.term_width
+    let last_h = s.term_height
+    while true {
+        let read_bytes: Vec<u8> = []
+        let got_data = false
+        match read_tty_poll(100i32) {
+            .Eof => {
+                s.running = false
+                s.status_text = "eof"
+                return .Deny
+            }
+            .Timeout => ()
+            .Data { bytes } => {
+                read_bytes = bytes
+                got_data = true
+            }
+        }
+        refresh_winsize(mut s)
+        if s.term_width != last_w || s.term_height != last_h {
+            last_w = s.term_width
+            last_h = s.term_height
+            let _ = write_stdout("$CLEAR_SCREEN${render_viewport_frame(s, editor, use_color)}") catch {
+                std.sys.IoError { .. } => ()
+            }
+        }
+        if got_data {
+            let keys = decode_keys(read_bytes.view_of())
+            for k in keys {
+                match k {
+                    .Char { ch } => {
+                        let low = ascii_lower(ch)
+                        if low == "y" {
+                            return .AllowOnce
+                        } else if low == "p" {
+                            save_grant(s, tc)
+                            return .AllowOnce
+                        } else if low == "s" || low == "a" {
+                            return .AllowSession
+                        } else if low == "n" {
+                            return .Deny
+                        }
+                    }
+                    .CtrlC | .CtrlD | .Escape => return .Deny,
+                    .CtrlL => {
+                        refresh_winsize(mut s)
+                        let _ = write_stdout("$CLEAR_SCREEN${render_viewport_frame(s, editor, use_color)}") catch {
+                            std.sys.IoError { .. } => ()
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    .Deny
+}
+
+pub fn run_tool_with_approval_tty(
+    tc: ToolCall,
+    mut s: AppState,
+    editor: LineEditor,
+    use_color: bool,
+) -> ToolResult needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, StdioProcSys } {
+    if !is_tool_enabled(s, tc.name) && tc.name != "search_tool" {
+        return ToolResult {
+            tool_call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            output: "tool '${tc.name}' is disabled by scoped tool policy",
+            is_error: true,
+        }
+    }
+    if !call_needs_approval(s, tc) || extra_allows(s, tc) {
+        return run_tool(s, tc)
+    }
+    match s.approval_policy {
+        .AllowAll => run_tool(s, tc),
+        .DenyMutating => ToolResult {
+            tool_call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            output: "denied by approval policy: ${tc.name} (/approval allow to enable)",
+            is_error: true,
+        },
+        .Ask => {
+            if is_session_approved(s, tc.name) {
+                return run_tool(s, tc)
+            }
+            match prompt_tool_approval(tc, mut s, editor, use_color) {
+                .AllowOnce => run_tool(s, tc),
+                .AllowSession => {
+                    approve_for_session(mut s, tc.name)
+                    run_tool(s, tc)
+                }
+                .Deny => ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    output: "denied by user: ${tc.name}",
+                    is_error: true,
+                },
+            }
+        }
+    }
+}
+
+pub fn process_input_local_only(trimmed: str, mut s: AppState) -> str needs { std.sys.Stdio, std.os.Libc, std.sys.Env, StdioProcSys, std.sys.Fs, std.sys.Process } {
+    let reply = run_local_turn(trimmed, s)
+    let first_call: Option<ToolCall> = if !reply.tool_calls.is_empty() {
+        .Some(reply.tool_calls[0].clone())
+    } else {
+        .None
+    }
+    let _ = s.add_message(
+        .Assistant,
+        reply.text,
+        reply.thinking,
+        first_call,
+        reply.tool_calls.clone(),
+        .None,
+        reply.tokens_in,
+        reply.tokens_out,
+    )
+    for asked in reply.tool_calls {
+            let tc = effective_call(s, asked)
+        let tr = run_tool(s, tc)
+        s.status_text = if tr.is_error { "tool error" } else { "ok" }
+        let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+    }
+    if reply.tool_calls.is_empty() {
+        s.status_text = "ready"
+    }
+    reply.text
+}
+
+pub fn codex_unsupported_flags_error(s: AppState) -> str {
+    let bad: Vec<str> = []
+    if s.no_mcp {
+        bad.push("--no-mcp")
+    }
+    if s.no_tools {
+        bad.push("--no-tools")
+    }
+    if s.no_builtin_tools {
+        bad.push("--no-builtin-tools")
+    }
+    if !s.enabled_tools.is_empty() {
+        bad.push("--tools")
+    }
+    if !s.excluded_tools.is_empty() {
+        bad.push("--exclude-tools")
+    }
+    if bad.is_empty() {
+        return ""
+    }
+    let list = std.text.join(bad, ", ")
+    "error: $list cannot be enforced on the codex app-server backend (codex owns its own sandboxed tools and MCP configuration). Remove those flags, or switch to a local/API backend or official Pi host (-e)."
+}
+
+pub fn codex_approval_for_policy(
+    ev_id: str,
+    kind: str,
+    summary: str,
+    preview: str,
+    mut s: AppState,
+    editor: LineEditor,
+    use_color: bool,
+    interactive: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc, StdioProcSys } {
+    let tool_name = if kind == "fileChange" { "edit" } else { "bash" }
+    match s.approval_policy {
+        // In official codex app-server, "never" means never prompt the user for
+        // approval, NOT blanket auto-approval of unexpected requestApproval RPCs.
+        .AllowAll => "decline",
+        .DenyMutating => "decline",
+        .Ask => {
+            if is_session_approved(s, tool_name) {
+                return "accept"
+            }
+            if !interactive {
+                return "decline"
+            }
+            let tc = ToolCall {
+                id: ev_id.clone(),
+                name: tool_name.clone(),
+                command: if preview.is_empty() { summary.clone() } else { preview.clone() },
+                path: if kind == "fileChange" { summary.clone() } else { "" },
+            }
+            match prompt_tool_approval(tc, mut s, editor, use_color) {
+                .AllowOnce => "accept",
+                .AllowSession => {
+                    approve_for_session(mut s, tool_name)
+                    "acceptForSession"
+                }
+                .Deny => "decline",
+            }
+        }
+    }
+}
+
+pub fn run_codex_turn_in_tty(
+    input: str,
+    mut s: AppState,
+    mut editor: LineEditor,
+    mut cs: CodexSession,
+    use_color: bool,
+) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.os.Libc, StdioProcSys } fails { std.sys.IoError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    s.history.push(trimmed.clone())
+    s.scroll_offset = 0
+    refresh_clock(mut s)
+    if maybe_expand_template_or_skill(trimmed, s) is .Some(expanded) {
+        trimmed = expanded
+    } else if parse_slash_command(trimmed) is .Some(cmd) {
+        if cmd is .Clear || cmd is .Resume { .. } {
+            codex_shutdown(mut cs)
+            cs.thread_id = ""
+        }
+        let reply = dispatch_slash(cmd, mut s)
+        let _ = s.add_message(.System, reply)
+        return
+    }
+
+    let unsup_err = codex_unsupported_flags_error(s)
+    if !unsup_err.is_empty() {
+        let _ = s.add_message(.System, unsup_err)
+        s.status_text = "unsupported flag"
+        return
+    }
+    if attach_inline_images(mut s, trimmed) is .Err(why) {
+        let _ = s.add_message(.System, why)
+    }
+    let user_msg_id = s.add_message(.User, trimmed)
+    s.status_text = "● codex init"
+    refresh_winsize(mut s)
+    write_stdout(render_viewport_frame(s, editor, use_color))?
+
+    let ensure_res = codex_ensure_session(
+        mut cs,
+        s.codex_bin,
+        s.cwd,
+        s.model,
+        s.approval_policy,
+        s.codex_thread_id,
+        s.base_instructions,
+        s.developer_instructions,
+        s.codex_fork_from,
+        s.codex_fork_before_turn_id,
+    )
+    match ensure_res {
+        .Ok(tid) => {
+            s.codex_thread_id = tid
+            s.codex_fork_from = ""
+            s.codex_fork_before_turn_id = ""
+            s.codex_account = cs.account_badge.clone()
+        }
+        .Err(err_msg) => {
+            let _ = s.add_message(.System, err_msg)
+            s.status_text = "codex error"
+            return
+        }
+    }
+
+    let stream_msg_id = s.add_message(.Assistant, "")
+    let msg_idx = find_message_index(s.messages.view_of(), stream_msg_id) ?? (s.messages.len() - 1)
+    s.status_text = "● streaming"
+    refresh_winsize(mut s)
+    write_stdout(render_viewport_frame(s, editor, use_color))?
+
+    let cur_pol_wire = codex_approval_policy_wire(s.approval_policy)
+    let turn_pol_wire = if cur_pol_wire != cs.approval_policy_wire {
+        cs.approval_policy_wire = cur_pol_wire.clone()
+        cur_pol_wire
+    } else {
+        ""
+    }
+    let turn_req_id = codex_next_id(mut cs)
+    let turn_req_str = "$turn_req_id"
+    if !write_child_line(cs.child, codex_encode_turn_start(turn_req_id, cs.thread_id, trimmed, s.model, s.reasoning_effort, turn_pol_wire, message_images(s, user_msg_id).view_of())) {
+        s.messages[msg_idx].content = "error: failed to send turn/start to codex app-server"
+        s.status_text = "codex error"
+        return
+    }
+
+    let in_buf = std.bytes.Bytes.new()
+    let done = false
+    let interrupt_sent = false
+    let cancel_polls: u64 = 0u64
+    let last_w = s.term_width
+    let last_h = s.term_height
+    while !done {
+        let dirty = false
+        // Drain up to 8 ready RPC lines per iteration so UI stays responsive.
+        let line_batch: u64 = 0u64
+        while line_batch < 8u64 && !done {
+            line_batch += 1u64
+            let wait_ms = if line_batch == 1u64 { 20i32 } else { 0i32 }
+            match read_child_line(mut cs.child, wait_ms) {
+                .Timeout => break,
+                .Eof => {
+                    s.status_text = "codex eof"
+                    done = true
+                    break
+                }
+                .Err { detail } => {
+                    s.messages[msg_idx].content.push("\n[codex read error: $detail]")
+                    s.status_text = "codex error"
+                    done = true
+                    break
+                }
+                .Line { text } => {
+                    match codex_parse_rpc_frame(text) {
+                        .Response { id, ok, line, error_msg } => {
+                            if id == turn_req_str {
+                                if ok {
+                                    let tid = codex_extract_turn_id(line)
+                                    if !tid.is_empty() {
+                                        cs.active_turn_id = tid
+                                        if find_message_index(s.messages.view_of(), user_msg_id) is .Some(user_idx) {
+                                            s.messages[user_idx].codex_turn_id = cs.active_turn_id.clone()
+                                        }
+                                    }
+                                } else {
+                                    s.messages[msg_idx].content = "codex turn error: $error_msg"
+                                    s.status_text = "codex error"
+                                    done = true
+                                }
+                            }
+                        }
+                        .Notification { method, line } => {
+                            if codex_parse_notification_event(method, line) is .Some(ev) {
+                                match ev {
+                                    .AgentDelta { text: d } => {
+                                        s.messages[msg_idx].content.push(d)
+                                        dirty = true
+                                    }
+                                    .ReasoningDelta { text: d } => {
+                                        s.messages[msg_idx].thinking.push(d)
+                                        dirty = true
+                                    }
+                                    .CommandOutputDelta { text: d } => {
+                                        s.messages[msg_idx].content.push(d)
+                                        dirty = true
+                                    }
+                                    .ItemStarted { item_type, summary } => {
+                                        if item_type != "agentMessage" && item_type != "reasoning" {
+                                            let tr = ToolResult {
+                                                tool_call_id: "codex-item",
+                                                name: item_type,
+                                                output: "running: $summary",
+                                                is_error: false,
+                                            }
+                                            let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+                                            dirty = true
+                                        }
+                                    }
+                                    .ItemCompleted { item_type, text: itext, summary, status } => {
+                                        if item_type == "agentMessage" {
+                                            if s.messages[msg_idx].content.is_empty() && !itext.is_empty() {
+                                                s.messages[msg_idx].content = itext
+                                                dirty = true
+                                            }
+                                        } else if item_type != "reasoning" {
+                                            let body = if !itext.is_empty() { "$summary\n$itext" } else { "$summary ($status)" }
+                                            let is_err = status == "failed" || status == "declined" || status == "error"
+                                            let tr = ToolResult {
+                                                tool_call_id: "codex-item",
+                                                name: item_type,
+                                                output: body,
+                                                is_error: is_err,
+                                            }
+                                            let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+                                            dirty = true
+                                        }
+                                    }
+                                    .TurnCompleted { input_tokens, output_tokens, .. } => {
+                                        s.messages[msg_idx].tokens_in = input_tokens
+                                        s.messages[msg_idx].tokens_out = output_tokens
+                                        s.tokens_in += input_tokens
+                                        s.tokens_out += output_tokens
+                                        s.status_text = "ready"
+                                        cs.active_turn_id = ""
+                                        done = true
+                                    }
+                                    .TurnCancelled => {
+                                        s.status_text = "cancelled"
+                                        cs.active_turn_id = ""
+                                        done = true
+                                    }
+                                    .TurnFailed { message } => {
+                                        let _ = s.add_message(.System, "Codex turn failed: $message")
+                                        s.status_text = "codex error"
+                                        cs.active_turn_id = ""
+                                        done = true
+                                    }
+                                    .ServerError { message } => {
+                                        let _ = s.add_message(.System, "Codex error: $message")
+                                        dirty = true
+                                    }
+                                    _ => ()
+                                }
+                            }
+                        }
+                        .ServerRequest { id, method, line } => {
+                            if codex_parse_server_request_event(id.clone(), method.clone(), line) is .Some(ev) {
+                                match ev {
+                                    .ApprovalRequired { id: req_id, kind, summary, preview } => {
+                                        let decision = codex_approval_for_policy(req_id.clone(), kind, summary, preview, mut s, editor, use_color, true)
+                                        let _ = write_child_line(cs.child, codex_encode_approval_response(req_id, decision))
+                                        let label = if decision == "decline" {
+                                            if s.approval_policy is .AllowAll {
+                                                "declined (unexpected request under allow/never policy)"
+                                            } else {
+                                                "denied"
+                                            }
+                                        } else {
+                                            "approved ($decision)"
+                                        }
+                                        let _ = s.add_message(.System, "Approval $label.")
+                                        s.status_text = "● streaming"
+                                        dirty = true
+                                    }
+                                    .McpElicitationRequired { id: req_id, .. } => {
+                                        let _ = write_child_line(cs.child, codex_encode_mcp_elicitation_decline(req_id))
+                                    }
+                                    .UnknownServerRequest { id: req_id, method: m } => {
+                                        let _ = write_child_line(cs.child, codex_encode_method_not_found(req_id, m))
+                                    }
+                                    _ => ()
+                                }
+                            }
+                        }
+                        .Invalid { .. } => ()
+                    }
+                }
+            }
+        }
+
+        if dirty {
+            refresh_winsize(mut s)
+            last_w = s.term_width
+            last_h = s.term_height
+            let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+                std.sys.IoError { .. } => ()
+            }
+        }
+        if done {
+            break
+        }
+        if interrupt_sent {
+            cancel_polls += 1u64
+            if cancel_polls >= 100u64 {
+                codex_shutdown(mut cs)
+                cs.thread_id = ""
+                let _ = s.add_message(.System, "Cancelled (codex interrupt timed out; session reset).")
+                s.status_text = "cancelled"
+                done = true
+                break
+            }
+        }
+
+        // Poll stdin for draft edits, resize, and Ctrl-C interrupt.
+        let read_bytes: Vec<u8> = []
+        let got_data = false
+        match read_tty_poll(10i32) {
+            .Eof => {
+                if !interrupt_sent {
+                    interrupt_sent = true
+                    let intr_id = codex_next_id(mut cs)
+                    let tid = if !cs.active_turn_id.is_empty() { cs.active_turn_id.clone() } else { "active" }
+                    let _ = write_child_line(cs.child, codex_encode_turn_interrupt(intr_id, cs.thread_id, tid))
+                }
+                s.running = false
+                s.status_text = "eof"
+                done = true
+                break
+            }
+            .Timeout => ()
+            .Data { bytes } => {
+                read_bytes = bytes
+                got_data = true
+            }
+        }
+        refresh_winsize(mut s)
+        let resized = s.term_width != last_w || s.term_height != last_h
+        if resized {
+            last_w = s.term_width
+            last_h = s.term_height
+            let _ = write_stdout("$CLEAR_SCREEN${render_viewport_frame(s, editor, use_color)}") catch {
+                std.sys.IoError { .. } => ()
+            }
+        }
+        if got_data {
+            let keys = decode_keys(read_bytes.view_of())
+            let key_dirty = false
+            for k in keys {
+                match k {
+                    .Char { ch } => {
+                        editor.insert(ch)
+                        key_dirty = true
+                    }
+                    .CtrlJ => {
+                        editor.insert("\n")
+                        key_dirty = true
+                    }
+                    .Backspace => {
+                        editor.backspace()
+                        key_dirty = true
+                    }
+                    .Delete => {
+                        editor.delete_forward()
+                        key_dirty = true
+                    }
+                    .Left => {
+                        editor.move_left()
+                        key_dirty = true
+                    }
+                    .Right => {
+                        editor.move_right()
+                        key_dirty = true
+                    }
+                    .Home | .CtrlA => {
+                        editor.move_home()
+                        key_dirty = true
+                    }
+                    .End | .CtrlE => {
+                        editor.move_end()
+                        key_dirty = true
+                    }
+                    .CtrlU => {
+                        editor.kill_to_start()
+                        key_dirty = true
+                    }
+                    .CtrlK => {
+                        editor.kill_to_end()
+                        key_dirty = true
+                    }
+                    .CtrlW => {
+                        editor.kill_word_back()
+                        key_dirty = true
+                    }
+                    .Tab => {
+                        if autocomplete_slash(editor.text) is .Some(comp) {
+                            editor.text = comp
+                            editor.cursor = editor.text.len()
+                            key_dirty = true
+                        }
+                    }
+                    .PageUp => {
+                        s.scroll_offset += 5
+                        key_dirty = true
+                    }
+                    .PageDown => {
+                        s.scroll_offset = if s.scroll_offset > 5 { s.scroll_offset - 5 } else { 0 }
+                        key_dirty = true
+                    }
+                    .CtrlL => {
+                        refresh_winsize(mut s)
+                        let _ = write_stdout(CLEAR_SCREEN) catch {
+                            std.sys.IoError { .. } => ()
+                        }
+                        key_dirty = true
+                    }
+                    .CtrlC | .Escape => {
+                        if !interrupt_sent {
+                            interrupt_sent = true
+                            cancel_polls = 0u64
+                            let intr_id = codex_next_id(mut cs)
+                            let tid = if !cs.active_turn_id.is_empty() { cs.active_turn_id.clone() } else { "active" }
+                            let _ = write_child_line(cs.child, codex_encode_turn_interrupt(intr_id, cs.thread_id, tid))
+                            s.status_text = "● cancelling"
+                        } else {
+                            codex_shutdown(mut cs)
+                            cs.thread_id = ""
+                            let _ = s.add_message(.System, "Force-cancelled (codex session reset).")
+                            s.status_text = "cancelled"
+                            done = true
+                        }
+                        key_dirty = true
+                    }
+                    .Enter => {
+                        let draft_cmd = ascii_lower(editor.text.trim())
+                        if draft_cmd == "/quit" || draft_cmd == "/exit" || draft_cmd == "/q" {
+                            codex_shutdown(mut cs)
+                            cs.thread_id = ""
+                            editor.clear()
+                            s.running = false
+                            s.status_text = "bye"
+                            done = true
+                        } else if !cs.active_turn_id.is_empty() && !editor.text.trim().is_empty() && !draft_cmd.starts_with("/") {
+                            let steer_text = editor.text.trim().clone()
+                            let steer_id = codex_next_id(mut cs)
+                            if write_child_line(cs.child, codex_encode_turn_steer(steer_id, cs.thread_id, cs.active_turn_id, steer_text)) {
+                                s.history.push(steer_text.clone())
+                                let _ = s.add_message(.User, steer_text)
+                                editor.clear()
+                                s.status_text = "● steered"
+                            } else {
+                                queue_message(mut s, mut editor, false)
+                            }
+                        } else {
+                            queue_message(mut s, mut editor, false)
+                        }
+                        key_dirty = true
+                    }
+                    .AltEnter => {
+                        queue_message(mut s, mut editor, true)
+                        key_dirty = true
+                    }
+                    _ => ()
+                }
+            }
+            if key_dirty {
+                refresh_winsize(mut s)
+                let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+                    std.sys.IoError { .. } => ()
+                }
+            }
+        }
+    }
+    if interrupt_sent || s.status_text == "cancelled" { restore_queued(mut s, mut editor) }
+}
+
+pub fn run_codex_turn_non_tty(
+    input: str,
+    mut s: AppState,
+    mut cs: CodexSession,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.os.Libc, StdioProcSys } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return .Ok("")
+    }
+    s.history.push(trimmed.clone())
+    if maybe_expand_template_or_skill(trimmed, s) is .Some(expanded) {
+        trimmed = expanded
+    } else if parse_slash_command(trimmed) is .Some(cmd) {
+        if cmd is .Clear || cmd is .Resume { .. } {
+            codex_shutdown(mut cs)
+            cs.thread_id = ""
+        }
+        let reply = dispatch_slash(cmd, mut s)
+        let _ = s.add_message(.System, reply)
+        return .Ok(reply)
+    }
+    let unsup_err = codex_unsupported_flags_error(s)
+    if !unsup_err.is_empty() {
+        let _ = s.add_message(.System, unsup_err.clone())
+        s.status_text = "unsupported flag"
+        return .Err(unsup_err)
+    }
+    if attach_inline_images(mut s, trimmed) is .Err(why) {
+        let _ = s.add_message(.System, why)
+    }
+    let user_msg_id = s.add_message(.User, trimmed)
+    let ensure_res = codex_ensure_session(
+        mut cs,
+        s.codex_bin,
+        s.cwd,
+        s.model,
+        s.approval_policy,
+        s.codex_thread_id,
+        s.base_instructions,
+        s.developer_instructions,
+        s.codex_fork_from,
+        s.codex_fork_before_turn_id,
+    )
+    match ensure_res {
+        .Ok(tid) => {
+            s.codex_thread_id = tid
+            s.codex_fork_from = ""
+            s.codex_fork_before_turn_id = ""
+            s.codex_account = cs.account_badge.clone()
+        }
+        .Err(err_msg) => {
+            let _ = s.add_message(.System, err_msg.clone())
+            s.status_text = "codex error"
+            return .Err(err_msg)
+        }
+    }
+    let msg_id = s.add_message(.Assistant, "")
+    let msg_idx = find_message_index(s.messages.view_of(), msg_id) ?? (s.messages.len() - 1)
+    let cur_pol_wire = codex_approval_policy_wire(s.approval_policy)
+    let turn_pol_wire = if cur_pol_wire != cs.approval_policy_wire {
+        cs.approval_policy_wire = cur_pol_wire.clone()
+        cur_pol_wire
+    } else {
+        ""
+    }
+    let turn_req_id = codex_next_id(mut cs)
+    let turn_req_str = "$turn_req_id"
+    if !write_child_line(cs.child, codex_encode_turn_start(turn_req_id, cs.thread_id, trimmed, s.model, s.reasoning_effort, turn_pol_wire, message_images(s, user_msg_id).view_of())) {
+        let em = "error: failed to send turn/start to codex app-server"
+        s.messages[msg_idx].content = em.clone()
+        s.status_text = "codex error"
+        return .Err(em)
+    }
+    let dummy_editor = LineEditor.new()
+    let done = false
+    let completed_cleanly = false
+    let failed_msg = ""
+    while !done {
+        match read_child_line(mut cs.child, 50i32) {
+            .Timeout => continue,
+            .Eof => {
+                s.status_text = "codex eof"
+                if !completed_cleanly {
+                    failed_msg = "codex app-server closed stdout unexpectedly before completing turn"
+                }
+                break
+            }
+            .Err { detail } => {
+                failed_msg = "codex read error: $detail"
+                s.messages[msg_idx].content.push("\n[$failed_msg]")
+                s.status_text = "codex error"
+                break
+            }
+            .Line { text } => {
+                match codex_parse_rpc_frame(text) {
+                    .Response { id, ok, line, error_msg } => {
+                        if id == turn_req_str {
+                            if ok {
+                                let tid = codex_extract_turn_id(line)
+                                if !tid.is_empty() {
+                                    cs.active_turn_id = tid
+                                    if find_message_index(s.messages.view_of(), user_msg_id) is .Some(user_idx) {
+                                        s.messages[user_idx].codex_turn_id = cs.active_turn_id.clone()
+                                    }
+                                }
+                            } else {
+                                failed_msg = "codex turn error: $error_msg"
+                                s.messages[msg_idx].content = failed_msg.clone()
+                                s.status_text = "codex error"
+                                done = true
+                            }
+                        }
+                    }
+                    .Notification { method, line } => {
+                        if codex_parse_notification_event(method, line) is .Some(ev) {
+                            match ev {
+                                .AgentDelta { text: d } => s.messages[msg_idx].content.push(d),
+                                .ReasoningDelta { text: d } => s.messages[msg_idx].thinking.push(d),
+                                .ItemCompleted { item_type, text: itext, summary, status } => {
+                                    if item_type == "agentMessage" && s.messages[msg_idx].content.is_empty() && !itext.is_empty() {
+                                        s.messages[msg_idx].content = itext
+                                    } else if item_type != "agentMessage" && item_type != "reasoning" {
+                                        let body = if !itext.is_empty() { "$summary\n$itext" } else { "$summary ($status)" }
+                                        let is_err = status == "failed" || status == "declined" || status == "error"
+                                        let tr = ToolResult { tool_call_id: "codex-item", name: item_type, output: body, is_error: is_err }
+                                        let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
+                                    }
+                                }
+                                .TurnCompleted { input_tokens, output_tokens, .. } => {
+                                    s.messages[msg_idx].tokens_in = input_tokens
+                                    s.messages[msg_idx].tokens_out = output_tokens
+                                    s.tokens_in += input_tokens
+                                    s.tokens_out += output_tokens
+                                    s.status_text = "ready"
+                                    cs.active_turn_id = ""
+                                    completed_cleanly = true
+                                    done = true
+                                }
+                                .TurnCancelled => {
+                                    s.status_text = "cancelled"
+                                    completed_cleanly = true
+                                    done = true
+                                }
+                                .TurnFailed { message } => {
+                                    failed_msg = "Codex turn failed: $message"
+                                    let _ = s.add_message(.System, failed_msg.clone())
+                                    s.status_text = "codex error"
+                                    done = true
+                                }
+                                .ServerError { message } => {
+                                    let _ = s.add_message(.System, "Codex error: $message")
+                                    if failed_msg.is_empty() {
+                                        failed_msg = "Codex error: $message"
+                                    }
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    .ServerRequest { id, method, line } => {
+                        if codex_parse_server_request_event(id.clone(), method.clone(), line) is .Some(ev) {
+                            match ev {
+                                .ApprovalRequired { id: req_id, kind, summary, preview } => {
+                                    let decision = codex_approval_for_policy(req_id.clone(), kind, summary, preview, mut s, dummy_editor, false, false)
+                                    let _ = write_child_line(cs.child, codex_encode_approval_response(req_id, decision))
+                                    let label = if decision == "decline" {
+                                        if s.approval_policy is .AllowAll {
+                                            "declined (unexpected request under allow/never policy)"
+                                        } else {
+                                            "denied"
+                                        }
+                                    } else {
+                                        "approved ($decision)"
+                                    }
+                                    let _ = s.add_message(.System, "Approval $label.")
+                                }
+                                .McpElicitationRequired { id: req_id, .. } => {
+                                    let _ = write_child_line(cs.child, codex_encode_mcp_elicitation_decline(req_id))
+                                }
+                                .UnknownServerRequest { id: req_id, method: m } => {
+                                    let _ = write_child_line(cs.child, codex_encode_method_not_found(req_id, m))
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    .Invalid { .. } => ()
+                }
+            }
+        }
+    }
+    if !failed_msg.is_empty() {
+        return .Err(failed_msg)
+    }
+    .Ok(s.messages[msg_idx].content.clone())
+}
+
+pub fn run_pi_host_turn_in_tty(
+    input: str,
+    mut s: AppState,
+    editor: LineEditor,
+    use_color: bool,
+) needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, StdioProcSys } fails { std.sys.IoError } {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    s.history.push(trimmed.clone())
+    s.scroll_offset = 0
+    refresh_clock(mut s)
+    // Keep Blood Pi's own built-in slash controls local; forward extension
+    // slash commands (e.g. /bpiping) and normal prompts to the Pi host runtime.
+    let first_tok = match trimmed.split(" ") {
+        parts => if !parts.is_empty() { parts[0].clone() } else { trimmed.clone() },
+    }
+    let is_local_builtin = first_tok == "/quit" || first_tok == "/exit" || first_tok == "/q"
+        || first_tok == "/help" || first_tok == "/?"
+        || first_tok == "/thinking" || first_tok == "/show-thinking" || first_tok == "/theme"
+        || first_tok == "/settings" || first_tok == "/tools"
+        || first_tok == "/session" || first_tok == "/sessions"
+        || first_tok == "/clear" || first_tok == "/new"
+    if is_local_builtin {
+        if parse_slash_command(trimmed) is .Some(cmd) {
+            let reply = dispatch_slash(cmd, mut s)
+            let _ = s.add_message(.System, reply)
+            return
+        }
+    }
+
+    let _ = s.add_message(.User, trimmed)
+    s.status_text = "● pi host"
+    refresh_winsize(mut s)
+    write_stdout(render_viewport_frame(s, editor, use_color))?
+
+    let pi_bin = detect_pi_host_bin(s.home)
+    match pi_host_run_prompt_with_state(pi_bin, s, trimmed) {
+        .Ok(host_out) => {
+            let display = extract_pi_host_display_text(host_out)
+            let _ = s.add_message(.Assistant, display)
+            s.status_text = "ready"
+        }
+        .Err(em) => {
+            let _ = s.add_message(.System, "Pi host error: $em")
+            s.status_text = "host error"
+        }
+    }
+}
+
+pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.tasks.Tasks, StdioProcSys } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    let mode_res: Result<std.sys.TtyMode, std.sys.IoError> = try {
+        Result.Ok(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = std.os.into_raw(move fd)
+    let saved_mode = match mode_res {
+        .Ok(m) => m,
+        .Err(e) => fail e,
+    }
+    let cs = CodexSession.new_empty()
+    defer {
+        codex_shutdown(mut cs)
+        let restore_fd = std.os.from_raw(0)
+        let _ = std.sys.Tty.restore(restore_fd, saved_mode) catch { std.sys.IoError { .. } => () }
+        let _ = std.os.into_raw(move restore_fd)
+        let _ = write_stdout("$CURSOR_SHOW$ALT_SCREEN_OFF") catch { std.sys.IoError { .. } => () }
+    }
+
+    refresh_winsize(mut s)
+    let last_w = s.term_width
+    let last_h = s.term_height
+    write_stdout("$ALT_SCREEN_ON$CLEAR_SCREEN")?
+    let editor = LineEditor.new()
+    write_stdout(render_viewport_frame(s, editor, use_color))?
+
+    while s.running {
+        let read_bytes: Vec<u8> = []
+        let got_data = false
+        match read_tty_poll(100i32) {
+            .Eof => {
+                s.running = false
+                break
+            }
+            .Timeout => ()
+            .Data { bytes } => {
+                read_bytes = bytes
+                got_data = true
+            }
+        }
+        refresh_winsize(mut s)
+        let resized = s.term_width != last_w || s.term_height != last_h
+        if resized {
+            last_w = s.term_width
+            last_h = s.term_height
+            write_stdout("$CLEAR_SCREEN${render_viewport_frame(s, editor, use_color)}")?
+        }
+        if !got_data {
+            // Background work that finished is reported as soon as the user is idle.
+            if editor.text.is_empty() && !s.picker_open && !s.tree_picker_open && !s.fork_picker_open && !s.thinking_picker_open && has_deliveries(s) {
+                stream_turn_in_tty("Report the background results above.", mut s, mut editor, use_color)?
+                write_stdout(render_viewport_frame(s, editor, use_color))?
+            }
+            continue
+        }
+        let keys = decode_keys(remap_key_bytes(s.key_remaps.view_of(), read_bytes.view_of()).view_of())
+        for k in keys {
+            match k {
+                .Char { ch } => {
+                    if s.thinking_picker_open {
+                        s.thinking_picker_query.push(ch)
+                        s.thinking_picker_idx = 0
+                    } else {
+                        editor.insert(ch)
+                        s.slash_menu_dismissed = false
+                        s.slash_menu_idx = 0
+                    }
+                }
+                .CtrlJ => {
+                    editor.insert("\n")
+                    s.slash_menu_dismissed = true
+                }
+                .Backspace => {
+                    if s.thinking_picker_open {
+                        if !s.thinking_picker_query.is_empty() {
+                            let end = s.thinking_picker_query.floor_char_boundary(s.thinking_picker_query.len() - 1)
+                            s.thinking_picker_query = s.thinking_picker_query[0..end].clone()
+                            s.thinking_picker_idx = 0
+                        }
+                    } else {
+                        editor.backspace()
+                        s.slash_menu_dismissed = false
+                        s.slash_menu_idx = 0
+                    }
+                }
+                .Delete => {
+                    editor.delete_forward()
+                    s.slash_menu_idx = 0
+                }
+                .Left => editor.move_left(),
+                .Right => editor.move_right(),
+                .Home | .CtrlA => editor.move_home(),
+                .End | .CtrlE => editor.move_end(),
+                .CtrlU => {
+                    editor.kill_to_start()
+                    s.slash_menu_idx = 0
+                }
+                .CtrlK => editor.kill_to_end(),
+                .CtrlW => {
+                    editor.kill_word_back()
+                    s.slash_menu_idx = 0
+                }
+                .Up => {
+                    if s.thinking_picker_open {
+                        let lv = filter_thinking_levels(thinking_levels_for_provider(s.provider, s.model).view_of(), s.thinking_picker_query)
+                        if !lv.is_empty() {
+                            s.thinking_picker_idx = if s.thinking_picker_idx > 0 { s.thinking_picker_idx - 1 } else { lv.len() - 1 }
+                        }
+                    } else if s.fork_picker_open {
+                        if !s.fork_picker_items.is_empty() {
+                            s.fork_picker_idx = if s.fork_picker_idx > 0 { s.fork_picker_idx - 1 } else { s.fork_picker_items.len() - 1 }
+                        }
+                    } else if s.tree_picker_open {
+                        if !s.tree_picker_items.is_empty() {
+                            s.tree_picker_idx = if s.tree_picker_idx > 0 { s.tree_picker_idx - 1 } else { s.tree_picker_items.len() - 1 }
+                        }
+                    } else if s.picker_open {
+                        if !s.picker_items.is_empty() {
+                            s.picker_idx = if s.picker_idx > 0 { s.picker_idx - 1 } else { s.picker_items.len() - 1 }
+                        }
+                    } else if slash_popup_active(s, editor) {
+                        let items = filtered_slash_items(editor.text, s.skills.view_of(), s.prompt_templates.view_of())
+                        if !items.is_empty() {
+                            s.slash_menu_idx = if s.slash_menu_idx > 0 { s.slash_menu_idx - 1 } else { items.len() - 1 }
+                        } else {
+                            editor.history_prev(s.history.view_of())
+                        }
+                    } else {
+                        editor.history_prev(s.history.view_of())
+                    }
+                }
+                .Down => {
+                    if s.thinking_picker_open {
+                        let lv = filter_thinking_levels(thinking_levels_for_provider(s.provider, s.model).view_of(), s.thinking_picker_query)
+                        if !lv.is_empty() {
+                            s.thinking_picker_idx = (s.thinking_picker_idx + 1) % lv.len()
+                        }
+                    } else if s.fork_picker_open {
+                        if !s.fork_picker_items.is_empty() {
+                            s.fork_picker_idx = (s.fork_picker_idx + 1) % s.fork_picker_items.len()
+                        }
+                    } else if s.tree_picker_open {
+                        if !s.tree_picker_items.is_empty() {
+                            s.tree_picker_idx = (s.tree_picker_idx + 1) % s.tree_picker_items.len()
+                        }
+                    } else if s.picker_open {
+                        if !s.picker_items.is_empty() {
+                            s.picker_idx = (s.picker_idx + 1) % s.picker_items.len()
+                        }
+                    } else if slash_popup_active(s, editor) {
+                        let items = filtered_slash_items(editor.text, s.skills.view_of(), s.prompt_templates.view_of())
+                        if !items.is_empty() {
+                            s.slash_menu_idx = (s.slash_menu_idx + 1) % items.len()
+                        } else {
+                            editor.history_next(s.history.view_of())
+                        }
+                    } else {
+                        editor.history_next(s.history.view_of())
+                    }
+                }
+                .PageUp => s.scroll_offset += 5,
+                .PageDown => {
+                    s.scroll_offset = if s.scroll_offset > 5 { s.scroll_offset - 5 } else { 0 }
+                }
+                .Tab => {
+                    if slash_popup_active(s, editor) {
+                        let items = filtered_slash_items(editor.text, s.skills.view_of(), s.prompt_templates.view_of())
+                        if !items.is_empty() {
+                            let idx = if s.slash_menu_idx < items.len() { s.slash_menu_idx } else { 0 }
+                            editor.text = items[idx].cmd.clone()
+                            editor.cursor = editor.text.len()
+                            s.slash_menu_idx = 0
+                        }
+                    } else if autocomplete_slash(editor.text) is .Some(comp) {
+                        editor.text = comp
+                        editor.cursor = editor.text.len()
+                    }
+                }
+                .CtrlP => {
+                    let spec = next_model_spec(s)
+                    if !spec.is_empty() {
+                        s.status_text = dispatch_slash(.Model { spec }, mut s)
+                    }
+                }
+                .ShiftTab => {
+                    let level = next_thinking_level(s)
+                    if !level.is_empty() {
+                        s.reasoning_effort = level
+                        s.status_text = "reasoning ${s.reasoning_effort}"
+                    }
+                }
+                .CtrlT => {
+                    s.status_text = dispatch_slash(.ShowThinking, mut s)
+                }
+                .CtrlG => {
+                    match edit_externally(editor.text) {
+                        .Ok(text) => {
+                            editor.text = text
+                            editor.cursor = editor.text.len()
+                        }
+                        .Err(why) => s.status_text = why,
+                    }
+                    write_stdout(CLEAR_SCREEN)?
+                }
+                .CtrlL => {
+                    refresh_winsize(mut s)
+                    last_w = s.term_width
+                    last_h = s.term_height
+                    write_stdout(CLEAR_SCREEN)?
+                }
+                .CtrlC | .CtrlD => {
+                    s.running = false
+                    break
+                }
+                .Enter | .AltEnter => {
+                    if s.thinking_picker_open {
+                        let levels = filter_thinking_levels(thinking_levels_for_provider(s.provider, s.model).view_of(), s.thinking_picker_query)
+                        if !levels.is_empty() {
+                            let idx = if s.thinking_picker_idx < levels.len() { s.thinking_picker_idx } else { 0 }
+                            s.reasoning_effort = levels[idx].clone()
+                            s.status_text = "reasoning ${s.reasoning_effort}"
+                            let msg = if s.provider == "codex" {
+                                "Reasoning effort set to ${s.reasoning_effort} for the next Codex turn."
+                            } else {
+                                "Reasoning effort set to ${s.reasoning_effort} (${s.provider})."
+                            }
+                            let _ = s.add_message(.System, msg)
+                        }
+                        s.thinking_picker_open = false
+                        s.thinking_picker_query = ""
+                        s.thinking_picker_idx = 0
+                    } else if s.fork_picker_open {
+                        if !s.fork_picker_items.is_empty() {
+                            let idx = if s.fork_picker_idx < s.fork_picker_items.len() { s.fork_picker_idx } else { 0 }
+                            let chosen_id = s.fork_picker_items[idx]
+                            match fork_session_from_user_message(mut s, chosen_id) {
+                                .Ok((prefill_text, msg)) => {
+                                    codex_shutdown(mut cs)
+                                    cs.thread_id = ""
+                                    editor.text = prefill_text
+                                    editor.cursor = editor.text.len()
+                                    let _ = s.add_message(.System, msg)
+                                }
+                                .Err(em) => {
+                                    s.status_text = "fork error"
+                                    let _ = s.add_message(.System, em)
+                                }
+                            }
+                        }
+                        s.fork_picker_open = false
+                        s.fork_picker_items.clear()
+                        s.fork_picker_idx = 0
+                    } else if s.tree_picker_open {
+                        if !s.tree_picker_items.is_empty() {
+                            let idx = if s.tree_picker_idx < s.tree_picker_items.len() { s.tree_picker_idx } else { 0 }
+                            let chosen_id = s.tree_picker_items[idx]
+                            if fork_to(mut s, chosen_id) {
+                                s.scroll_offset = 0
+                                let _ = s.add_message(.System, "Switched active branch head to #$chosen_id.")
+                            }
+                        }
+                        s.tree_picker_open = false
+                        s.tree_picker_items.clear()
+                        s.tree_picker_idx = 0
+                    } else if s.picker_open {
+                        if !s.picker_items.is_empty() {
+                            let idx = if s.picker_idx < s.picker_items.len() { s.picker_idx } else { 0 }
+                            let chosen = s.picker_items[idx].clone()
+                            if load_session(chosen.path, mut s) {
+                                codex_shutdown(mut cs)
+                                cs.thread_id = ""
+                                s.scroll_offset = 0
+                                s.status_text = "resumed ${chosen.id}"
+                                let _ = s.add_message(.System, "Resumed session ${chosen.id} (${s.messages.len()} messages).")
+                            }
+                        }
+                        s.picker_open = false
+                        s.picker_items.clear()
+                        s.picker_idx = 0
+                    } else {
+                        let submitted = editor.text.clone()
+                        if slash_popup_active(s, editor) {
+                            let items = filtered_slash_items(editor.text, s.skills.view_of(), s.prompt_templates.view_of())
+                            if !items.is_empty() {
+                                let idx = if s.slash_menu_idx < items.len() { s.slash_menu_idx } else { 0 }
+                                submitted = items[idx].cmd.clone()
+                            }
+                        }
+                        editor.clear()
+                        s.slash_menu_idx = 0
+                        s.slash_menu_dismissed = false
+                        let bare_resume = submitted.trim() == "/resume"
+                        let bare_share = submitted.trim() == "/share"
+                        let bare_thinking = submitted.trim() == "/thinking"
+                        let bare_fork = submitted.trim() == "/fork"
+                        let bare_tree = submitted.trim() == "/tree" || submitted.trim() == "/history"
+                        let thinking_query = if submitted.trim().starts_with("/thinking ") {
+                            let q_raw = submitted.trim()
+                            q_raw[10..q_raw.len()].trim()
+                        } else {
+                            ""
+                        }
+                        let open_thinking_search = !thinking_query.is_empty() && !str_vec_contains(thinking_levels_for_provider(s.provider, s.model).view_of(), ascii_lower(thinking_query))
+                        if bare_thinking || open_thinking_search {
+                            s.thinking_picker_query = if open_thinking_search { thinking_query.clone() } else { "" }
+                            let lv = filter_thinking_levels(thinking_levels_for_provider(s.provider, s.model).view_of(), s.thinking_picker_query)
+                            let cur_i: u64 = 0
+                            for li in 0..lv.len() {
+                                if lv[li] == s.reasoning_effort {
+                                    cur_i = li
+                                }
+                            }
+                            s.thinking_picker_idx = cur_i
+                            s.thinking_picker_open = true
+                            s.status_text = "pick reasoning effort"
+                        } else if bare_fork {
+                            let items = collect_fork_user_msg_ids(s)
+                            if items.is_empty() {
+                                let _ = s.add_message(.System, "No user messages to fork from.")
+                            } else {
+                                s.fork_picker_items = items
+                                s.fork_picker_idx = s.fork_picker_items.len() - 1
+                                s.fork_picker_open = true
+                                s.status_text = "pick fork message"
+                            }
+                        } else if bare_tree {
+                            let entries = tree_preorder_entries(s.messages.view_of())
+                            if entries.is_empty() {
+                                let _ = s.add_message(.System, "(session tree is empty)")
+                            } else {
+                                let ids: Vec<u64> = []
+                                let sel_i: u64 = 0
+                                for ei in 0..entries.len() {
+                                    let (mid, _) = entries[ei]
+                                    if mid == s.branch_head {
+                                        sel_i = ei
+                                    }
+                                    ids.push(mid)
+                                }
+                                s.tree_picker_items = ids
+                                s.tree_picker_idx = sel_i
+                                s.tree_picker_open = true
+                                s.status_text = "browse tree"
+                            }
+                        } else if bare_resume {
+                            let list = list_sessions(s.home, s.cwd, s.session_dir)
+                            if list.is_empty() {
+                                let _ = s.add_message(.System, "No saved sessions found for ${s.cwd}.")
+                            } else {
+                                s.picker_items = list
+                                s.picker_idx = 0
+                                s.picker_open = true
+                                s.status_text = "pick session"
+                            }
+                        } else if bare_share {
+                            match share_session_via_gh(s) {
+                                .Ok(msg) => {
+                                    s.status_text = "shared"
+                                    let _ = s.add_message(.System, msg)
+                                }
+                                .Err(em) => {
+                                    s.status_text = "share error"
+                                    let _ = s.add_message(.System, em)
+                                }
+                            }
+                        } else if !submitted.trim().is_empty() {
+                            if pi_hosts_extensions(s) {
+                                run_pi_host_turn_in_tty(submitted, mut s, editor, use_color)?
+                            } else if s.provider == "codex" && !s.offline && s.stream_cmd.is_empty() {
+                                run_codex_turn_in_tty(submitted, mut s, mut editor, mut cs, use_color)?
+                            } else {
+                                stream_turn_in_tty(submitted, mut s, mut editor, use_color)?
+                            }
+                            while s.running && (!s.steer_queue.is_empty() || !s.follow_queue.is_empty()) {
+                                let queued = if !s.steer_queue.is_empty() { take_queued(mut s.steer_queue) } else { take_queued(mut s.follow_queue) }
+                                if s.provider == "codex" && !s.offline && s.stream_cmd.is_empty() {
+                                    run_codex_turn_in_tty(queued, mut s, mut editor, mut cs, use_color)?
+                                } else {
+                                    stream_turn_in_tty(queued, mut s, mut editor, use_color)?
+                                }
+                            }
+                            if !s.no_session && !session_path.is_empty() {
+                                let cur_path = default_session_path(s.home, s.cwd, s.session_id, s.session_dir)
+                                let _ = save_session(cur_path, s) catch { std.sys.IoError { .. } => () }
+                            }
+                        }
+                    }
+                }
+                .Escape => {
+                    if s.thinking_picker_open {
+                        s.thinking_picker_open = false
+                        s.thinking_picker_query = ""
+                        s.thinking_picker_idx = 0
+                    } else if s.fork_picker_open {
+                        s.fork_picker_open = false
+                        s.fork_picker_items.clear()
+                        s.fork_picker_idx = 0
+                    } else if s.tree_picker_open {
+                        s.tree_picker_open = false
+                        s.tree_picker_items.clear()
+                        s.tree_picker_idx = 0
+                    } else if s.picker_open {
+                        s.picker_open = false
+                        s.picker_items.clear()
+                        s.picker_idx = 0
+                    } else if slash_popup_active(s, editor) {
+                        s.slash_menu_dismissed = true
+                    }
+                }
+                .Unknown => ()
+            }
+            if !s.running {
+                break
+            }
+        }
+        if s.running {
+            refresh_winsize(mut s)
+            last_w = s.term_width
+            last_h = s.term_height
+            write_stdout(render_viewport_frame(s, editor, use_color))?
+        }
+    }
+}
+
+pub fn run_interactive_piped(mut s: AppState, use_color: bool, session_path: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, StdioProcSys } fails { std.sys.IoError } {
+    let cs = CodexSession.new_empty()
+    defer { codex_shutdown(mut cs) }
+    write_stdout(render_screen(s, use_color))?
+    while s.running {
+        write_stdout("\nπ › ")?
+        let chunk_opt = read_line_stdin()?
+        let .Some(chunk) = chunk_opt else {
+            write_stdout("\n")?
+            break
+        }
+        for line in chunk.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            if pi_hosts_extensions(s) {
+                let pi_bin = detect_pi_host_bin(s.home)
+                match pi_host_run_prompt_with_state(pi_bin, s, line.trim()) {
+                    .Ok(host_out) => {
+                        let _ = s.add_message(.User, line.trim())
+                        let _ = s.add_message(.Assistant, host_out)
+                    }
+                    .Err(em) => {
+                        std.sys.Stdio.eprintln(em)
+                    }
+                }
+            } else if s.provider == "codex" && !s.offline && s.stream_cmd.is_empty() {
+                if run_codex_turn_non_tty(line, mut s, mut cs) is .Err(em) {
+                    std.sys.Stdio.eprintln(em)
+                }
+            } else {
+                let _ = process_input(line, mut s)
+            }
+            if !s.no_session && !session_path.is_empty() {
+                let _ = save_session(session_path, s) catch { std.sys.IoError { .. } => () }
+            }
+            if !s.running {
+                break
+            }
+        }
+        write_stdout(render_screen(s, use_color))?
+    }
+}

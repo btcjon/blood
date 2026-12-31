@@ -1,0 +1,176 @@
+namespace blood_pi
+
+// The Agent Client Protocol over stdio, which editors use to drive an agent.
+
+fn acp_send(line: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str("$line\n").view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+fn acp_result(id: str, result: str) needs { std.sys.Stdio } {
+    acp_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+fn acp_error(id: str, code: i64, message: str) needs { std.sys.Stdio } {
+    acp_send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_string(message)}}}")
+}
+
+pub fn acp_update(session: str, update: str) needs { std.sys.Stdio } {
+    acp_send("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${json_string(session)},\"update\":$update}}")
+}
+
+// One line from the client, or `.None` when it has gone away.
+pub fn acp_read_line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.os.Libc } {
+    while true {
+        let text = pending.view_of()
+        for i in 0..text.len() {
+            if text[i] != 10u8 { continue }
+            let line = decode_utf8_bytes_lossy(text[0..i]).trim().clone()
+            let rest = std.bytes.Bytes.new()
+            for k in (i + 1)..text.len() { rest.push_byte(text[k]) }
+            pending = rest
+            return .Some(line)
+        }
+        let n = std.sys.read_fd_within(0i32, "stdin", mut pending, 3600000000000u64, false) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.TimedOut { return .None }
+                1u64
+            }
+        }
+        if n == 0 { return .None }
+    }
+    .None
+}
+
+fn acp_prompt_text(params: std.json.Value) -> str {
+    let .Some(blocks) = params.get_view("prompt") else { return "" }
+    let parts: Vec<str> = []
+    for i in 0..blocks.len() {
+        let .Some(block) = blocks.at_view(i) else { continue }
+        let kind = json_str_field(block, "type")
+        if kind == "text" {
+            parts.push(json_str_field(block, "text"))
+        } else if kind == "resource_link" {
+            parts.push("File: ${json_str_field(block, "uri").replace("file://", "")}")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+// Ask the editor whether a tool may run. Anything but an allow answer refuses.
+pub fn acp_permission(s: AppState, call: ToolCall) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let ask = "acp-perm-${call.id}"
+    acp_send("{\"jsonrpc\":\"2.0\",\"id\":${json_string(ask)},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${json_string(s.session_id)},\"toolCall\":{\"toolCallId\":${json_string(call.id)},\"title\":${json_string(call.name)},\"rawInput\":${tool_args_json_str(call)}},\"options\":[{\"optionId\":\"allow\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"always\",\"name\":\"Always allow in this project\",\"kind\":\"allow_always\"},{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}")
+    let pending = std.bytes.Bytes.new()
+    while true {
+        let .Some(line) = acp_read_line(mut pending) else { return false }
+        let .Some(doc) = try_json(line) else { continue }
+        if json_str_field(doc, "id") != ask { continue }
+        let .Some(result) = doc.get_view("result") else { return false }
+        let .Some(outcome) = result.get_view("outcome") else { return false }
+        let chosen = json_str_field(outcome, "optionId")
+        if chosen == "always" { save_grant(s, call) }
+        return chosen == "allow" || chosen == "always"
+    }
+    false
+}
+
+fn request_id(doc: std.json.Value) -> str {
+    let .Some(id) = doc.get_view("id") else { return "" }
+    std.json.encode<std.json.Value>(id.to_owned())
+}
+
+pub fn run_acp(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, StdioProcSys } {
+    let model = "grok-4.7"
+    let base_url = ""
+    let key = ""
+    let approve = false
+    for i in 0..args.len() {
+        if (args[i] == "-m" || args[i] == "--model") && i + 1 < args.len() { model = args[i + 1].clone() }
+        if args[i] == "--base-url" && i + 1 < args.len() { base_url = args[i + 1].clone() }
+        if args[i] == "--api-key" && i + 1 < args.len() { key = args[i + 1].clone() }
+        if args[i] == "--always-approve" { approve = true }
+    }
+    let pending = std.bytes.Bytes.new()
+    let state = AppState.new(cwd, "xai", model.clone())
+    let open = false
+    while true {
+        let .Some(line) = acp_read_line(mut pending) else { break }
+        if line.is_empty() { continue }
+        let .Some(doc) = try_json(line) else {
+            acp_error("null", -32700i64, "not JSON")
+            continue
+        }
+        let id = request_id(doc)
+        let method = json_str_field(doc, "method")
+        let params = std.json.Value.Null
+        if doc.get_view("params") is .Some(p) { params = p.to_owned() }
+        match method {
+            "initialize" => acp_result(id, "{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"blood-grok\",\"version\":\"$PI_VERSION\"},\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"embeddedContext\":false}},\"authMethods\":[]}"),
+            "authenticate" => acp_result(id, "{}"),
+            "session/new" => {
+                let dir = json_str_field(params, "cwd")
+                state = acp_session(home, if dir.is_empty() { cwd.clone() } else { dir }, model, base_url, key, approve)
+                if !state.has_api_key {
+                    acp_error(id, -32000i64, "not signed in; run: pi auth login xai")
+                    continue
+                }
+                open = true
+                acp_result(id, "{\"sessionId\":${json_string(state.session_id)}}")
+            }
+            "session/prompt" => {
+                if !open {
+                    acp_error(id, -32000i64, "no session; send session/new first")
+                    continue
+                }
+                state.run_failed = false
+                let out = process_input(acp_prompt_text(params), mut state)
+                if parse_slash_command(acp_prompt_text(params)) is .Some(_) {
+                    acp_update(state.session_id, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${json_string(out)}}}")
+                }
+                if state.run_failed {
+                    acp_error(id, -32000i64, out)
+                } else {
+                    acp_result(id, "{\"stopReason\":\"end_turn\"}")
+                }
+            }
+            "session/cancel" => (),
+            _ => {
+                if !id.is_empty() { acp_error(id, -32601i64, "unknown method $method") }
+            }
+        }
+    }
+    session_end_hooks(state)
+    0
+}
+
+fn acp_session(home: str, cwd: str, model: str, base_url: str, key: str, approve: bool) -> AppState needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    let s = AppState.new(cwd, "xai", model.clone())
+    s.home = home.clone()
+    s.session_id = new_session_id()
+    s.output_format = "acp"
+    s.base_url = base_url.clone()
+    s.api_key = if key.is_empty() { std.sys.Env.var_non_empty("XAI_API_KEY") ?? "" } else { key.clone() }
+    s.cli_key = !key.is_empty()
+    s.has_api_key = !s.api_key.is_empty()
+    if s.api_key.is_empty() {
+        s.oauth_provider = "xai"
+        ensure_oauth(mut s)
+        s.has_api_key = !s.api_key.is_empty()
+    }
+    s.approval_policy = if approve { .AllowAll } else { .Ask }
+    s.extra_tools = true
+    let trusted = folder_trusted(home, cwd)
+    s.plugin_dirs = plugin_dirs(home, [])
+    let configured = load_permission_rules(home, cwd, trusted)
+    s.allow_rules = configured.allow.clone()
+    s.ask_rules = configured.ask.clone()
+    s.deny_rules = configured.deny.clone()
+    s.context_files = grok_rule_files(home, cwd, trusted)
+    s.agents = load_agents(home, cwd, trusted, s.plugin_dirs.view_of())
+    s.hooks = load_hooks(home, cwd, trusted, s.plugin_dirs.view_of())
+    add_grok_skills(home, cwd, trusted, s.plugin_dirs.view_of(), mut s.skills)
+    s.system_prompt.push(load_context_prompt(cwd, s.context_files.view_of()))
+    s.system_prompt.push(skills_prompt(s.skills.view_of()))
+    s.system_prompt.push(memory_prompt(home, cwd))
+    s
+}

@@ -1,0 +1,1888 @@
+namespace desktop
+
+extern service SmBridge {
+    fn status(mut out: [u8]) -> i32 = "brc_sm_status"
+    fn enable(mut out: [u8]) -> i32 = "brc_sm_enable"
+    fn disable(mut out: [u8]) -> i32 = "brc_sm_disable"
+    fn open_login_items() -> i32 = "brc_sm_open_login_items"
+}
+
+@derive(Copy, Eq)
+pub enum ActiveTab {
+    Workbench,
+    Inspect,
+    VisualDiff,
+    Tools,
+    Conversion,
+    Upstream,
+}
+
+@derive(Eq)
+pub enum Msg {
+    SelectTab(ActiveTab),
+    SetEvidenceSource(str),
+    SetEvidenceConfidence(core.Confidence),
+    SetEvidenceText(str),
+    SetEvidenceLimit(str),
+    SetWbFilter(str),
+    SetUnknownText(str),
+    SetToolsQuery(str),
+    SetConversionRoot(str),
+    SetConversionFile(str),
+    SetConversionTarget(str),
+    SetConversionRevision(str),
+    SetConversionOutput(str),
+    SetConversionHandoff(str),
+    DiscoverConversionSources,
+    ExportConversionPacket,
+    ExportConversionHandoff,
+    SetSnapshotPath(str),
+    SetExportPath(str),
+    SetReportPath(str),
+    SetDbPath(str),
+    RecordEvidence,
+    AddUnknown,
+    ResolveUnknown(u64),
+    AdvancePhase,
+    OpenSnapshot,
+    SaveSnapshot,
+    ExportSnapshot,
+    ImportSnapshot,
+    ExportMarkdownReport,
+    IndexSqlite,
+    RefreshSqlite,
+    OpenFromSqlite(str),
+    // Read-only format inspection + local read-only provider bridge workflow
+    SetInspectPath(str),
+    ToggleAnalysisMode,
+    RunInspect,
+    ChooseInspectFile,
+    RunInspectArchive,
+    RunInspectWasm,
+    RunInspectSections,
+    RunInspectJs,
+    RunInspectSqlite,
+    RunInspectAppleBundle,
+    RunInspectSymbols,
+    RunProviderBridge,
+    RecordInspectEvidence,
+    // Native WKWebView capture + decoded pixel visual diff workflow
+    SetCaptureHtmlPath(str),
+    SetCaptureOutPath(str),
+    CaptureFixturePage,
+    SetCaptureBHtmlPath(str),
+    SetCaptureBOutPath(str),
+    CaptureFixturePageB,
+    SetVisualAPath(str),
+    SetVisualBPath(str),
+    SetDiffOutPath(str),
+    RunVisualDiff,
+    RecordVisualParity,
+    // Weekly upstream feature review workflow
+    SetUpstreamStatePath(str),
+    UpstreamCheckNow,
+    UpstreamRefresh,
+    UpstreamPoll,
+    UpstreamEnableAgent,
+    UpstreamDisableAgent,
+    UpstreamOpenLoginItems,
+    UpstreamOpenUrl(str),
+    Quit,
+}
+
+pub struct AppState {
+    active_tab: ActiveTab,
+    snapshot_path: str,
+    export_path: str,
+    report_path: str,
+    db_path: str,
+    evidence_source: str,
+    evidence_confidence: core.Confidence,
+    evidence_text: str,
+    evidence_limit: str,
+    wb_filter: str,
+    tools_query: str,
+    conversion_root: str,
+    conversion_file: str,
+    conversion_target: str,
+    conversion_revision: str,
+    conversion_output: str,
+    conversion_handoff: str,
+    conversion_summary: str,
+    conversion_paths: Vec<str>,
+    unknown_text: str,
+    status_line: str,
+    project: core.ProjectSnapshot,
+    indexed_projects: Vec<store.IndexSummaryRow>,
+    // Read-only inspection state
+    inspect_path: str,
+    inspect_result_name: str,
+    inspect_result_cat: str,
+    inspect_result_detail: str,
+    inspect_result_limit: str,
+    inspect_result_bytes: u64,
+    inspect_has_result: bool,
+    // Local HTML fixture capture + visual pixel diff state
+    capture_html_path: str,
+    capture_out_path: str,
+    capture_b_html_path: str,
+    capture_b_out_path: str,
+    visual_a_path: str,
+    visual_b_path: str,
+    diff_out_path: str,
+    visual_result_detail: str,
+    visual_result_limit: str,
+    visual_result_pct: u64,
+    visual_has_result: bool,
+    // Upstream weekly feature review state
+    helper_path: str,
+    upstream_state_path: str,
+    upstream_running_path: str,
+    upstream_checking: bool,
+    upstream_sm_status: str,
+    upstream_error: str,
+    upstream_state: upstream.UpstreamState,
+    upstream_report_text: str,
+    quitting: bool,
+}
+
+fn cstr_buf_to_str(buf: [u8]) -> str {
+    let end = buf.len()
+    for i in 0..buf.len() {
+        if buf[i] == 0 {
+            end = i
+            break
+        }
+    }
+    try {
+        std.text.from_utf8_slice(buf[0..end])?
+    } catch {
+        _ => ""
+    }
+}
+
+fn sm_status_native() -> str needs { SmBridge } {
+    let buf: Vec<u8> = []
+    for _ in 0..512u64 { buf.push(0) }
+    let _ = SmBridge.status(mut buf)
+    cstr_buf_to_str(buf)
+}
+
+fn sm_enable_native() -> Result<str, str> needs { SmBridge } {
+    let buf: Vec<u8> = []
+    for _ in 0..512u64 { buf.push(0) }
+    let rc = SmBridge.enable(mut buf)
+    let msg = cstr_buf_to_str(buf)
+    if rc == 0 { .Ok(msg) } else { .Err(msg) }
+}
+
+fn sm_disable_native() -> Result<str, str> needs { SmBridge } {
+    let buf: Vec<u8> = []
+    for _ in 0..512u64 { buf.push(0) }
+    let rc = SmBridge.disable(mut buf)
+    let msg = cstr_buf_to_str(buf)
+    if rc == 0 { .Ok(msg) } else { .Err(msg) }
+}
+
+fn sm_open_login_items_native() -> bool needs { SmBridge } {
+    SmBridge.open_login_items() == 0
+}
+
+fn find_helper_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let exe = std.sys.Process.self_path()?
+        let marker = "/Contents/MacOS/"
+        let pos = exe.find(marker)?
+        let bundle_root = exe[0..pos]
+        let p = "${bundle_root}/Contents/Resources/blood-rea-craft-upstream-helper"
+        if std.sys.Fs.exists(p)? {
+            return p
+        }
+    } catch {
+        _ => {}
+    }
+    let fallback = "dist/blood-rea-craft.app/Contents/Resources/blood-rea-craft-upstream-helper"
+    try {
+        if std.sys.Fs.exists(fallback)? {
+            return fallback
+        }
+    } catch {
+        _ => {}
+    }
+    ""
+}
+
+fn find_bundle_root() -> str needs { std.sys.Process } {
+    try {
+        let exe = std.sys.Process.self_path()?
+        let marker = "/Contents/MacOS/"
+        let pos = exe.find(marker)?
+        return exe[0..pos].clone()
+    } catch {
+        _ => ""
+    }
+}
+
+fn find_fixtures_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    let bundle_root = find_bundle_root()
+    if !bundle_root.is_empty() {
+        let bundled = "${bundle_root}/Contents/Resources/fixtures"
+        try {
+            if std.sys.Fs.exists("${bundled}/page_a.html")? {
+                return bundled
+            }
+        } catch {
+            _ => {}
+        }
+    }
+    "fixtures"
+}
+
+fn find_writable_dir(home: str) -> str needs { std.sys.Process } {
+    let bundle_root = find_bundle_root()
+    if !bundle_root.is_empty() && !home.is_empty() {
+        return "${home}/Library/Application Support/blood-rea-craft"
+    }
+    ""
+}
+
+fn run_readonly_cmd(bin: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return .Err("${bin} timed out.")
+        }
+        match out.status {
+            std.sys.Exit.Code(code) => {
+                if code == 0 {
+                    .Ok(out.stdout.trim().clone())
+                } else {
+                    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { out.stdout.trim().clone() }
+                    .Err(if msg.is_empty() { "${bin} exited with code ${code}" } else { msg })
+                }
+            }
+            _ => .Err("${bin} terminated abnormally.")
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to run ${bin}.")
+    }
+}
+
+fn current_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0 {
+        return 0u64
+    }
+    ts.ns.to_u64() / 1000000000u64
+}
+
+fn run_helper(helper_path: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    if helper_path.is_empty() {
+        return .Err("Upstream helper not found inside app bundle.")
+    }
+    let cmd = std.sys.command(helper_path)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 25000000000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return .Err("Upstream helper timed out.")
+        }
+        match out.status {
+            std.sys.Exit.Code(code) => {
+                if code == 0 {
+                    .Ok(out.stdout.trim().clone())
+                } else {
+                    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { out.stdout.trim().clone() }
+                    .Err(if msg.is_empty() { "Helper exited with code ${code}" } else { msg })
+                }
+            }
+            _ => .Err("Helper terminated abnormally.")
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to launch upstream helper.")
+    }
+}
+
+fn load_report_text_for_state(state_path: str) -> str needs { std.sys.Fs } {
+    let rp = if state_path.ends_with("upstream-state.json") {
+        let prefix_len = state_path.len() - "upstream-state.json".len()
+        "${state_path[0..prefix_len]}upstream-report.md"
+    } else {
+        ""
+    }
+    if rp.is_empty() {
+        return ""
+    }
+    try {
+        if std.sys.Fs.exists(rp)? {
+            std.sys.Fs.read_text(rp)?
+        } else {
+            ""
+        }
+    } catch {
+        _ => ""
+    }
+}
+
+fn reload_upstream_state(mut s: AppState) needs { std.sys.Fs, SmBridge } {
+    let target_path = s.upstream_state_path.trim()
+    if target_path.is_empty() {
+        s.upstream_error = "Upstream state path cannot be empty."
+        return
+    }
+    match upstream.load_state_from_fs(target_path) {
+        .Some(st) => {
+            s.upstream_state = st
+            s.upstream_error = ""
+        }
+        .None => {
+            s.upstream_error = "No readable upstream state JSON at ${target_path}"
+        }
+    }
+    s.upstream_report_text = load_report_text_for_state(target_path)
+    s.upstream_checking = try {
+        std.sys.Fs.exists(s.upstream_running_path)?
+    } catch {
+        _ => false
+    }
+    s.upstream_sm_status = sm_status_native()
+}
+
+fn start_async_upstream_check(mut s: AppState, force: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Process } {
+    let args: Vec<str> = ["--check-async"]
+    if force {
+        args.push("--force")
+    }
+    match run_helper(s.helper_path, args) {
+        .Ok(_) => {
+            s.upstream_checking = true
+            s.upstream_error = ""
+            s.status_line = "Checking morluto/rea and storytold/craft-anything in background..."
+            cmds.after(std.time.Duration { ns: 1000000000i64 }, Msg.UpstreamPoll)
+        }
+        .Err(e) => {
+            s.upstream_checking = false
+            s.upstream_error = e.clone()
+            s.status_line = "UPSTREAM ERROR: ${e}"
+        }
+    }
+}
+
+fn make_base_state(
+    snapshot_path: str,
+    db_path: str,
+    status_line: str,
+    project: core.ProjectSnapshot,
+    indexed: Vec<store.IndexSummaryRow>,
+    helper_path: str,
+    up_state_path: str,
+    up_run_path: str,
+    sm_status: str,
+    up_state: upstream.UpstreamState,
+    fixtures_dir: str,
+    writable_dir: str,
+) -> AppState needs { std.sys.Fs } {
+    let exp_path = if !writable_dir.is_empty() { "${writable_dir}/exported-snapshot.json" } else { "exported-snapshot.json" }
+    let rep_path = if !writable_dir.is_empty() { "${writable_dir}/evidence-report.md" } else { "evidence-report.md" }
+    let cap_a_out = if !writable_dir.is_empty() { "${writable_dir}/captured_a.png" } else { "fixtures/captured_a.png" }
+    let cap_b_out = if !writable_dir.is_empty() { "${writable_dir}/captured_b.png" } else { "fixtures/captured_b.png" }
+    let diff_out = if !writable_dir.is_empty() { "${writable_dir}/diff_a_b.png" } else { "fixtures/diff_a_b.png" }
+    AppState {
+        active_tab: ActiveTab.Workbench,
+        snapshot_path: snapshot_path.clone(),
+        export_path: exp_path,
+        report_path: rep_path,
+        db_path: db_path.clone(),
+        evidence_source: "manual.review",
+        evidence_confidence: core.Confidence.Observed,
+        evidence_text: "",
+        evidence_limit: "",
+        wb_filter: "",
+        tools_query: "",
+        conversion_root: "",
+        conversion_file: "",
+        conversion_target: "",
+        conversion_revision: "",
+        conversion_output: "",
+        conversion_handoff: "",
+        conversion_summary: "Choose a local source directory to discover candidate files.",
+        conversion_paths: [],
+        unknown_text: "",
+        status_line: status_line.clone(),
+        project: project.clone(),
+        indexed_projects: indexed.clone(),
+        inspect_path: "${fixtures_dir}/img_a.png",
+        inspect_result_name: "",
+        inspect_result_cat: "",
+        inspect_result_detail: "",
+        inspect_result_limit: "",
+        inspect_result_bytes: 0u64,
+        inspect_has_result: false,
+        capture_html_path: "${fixtures_dir}/page_a.html",
+        capture_out_path: cap_a_out.clone(),
+        capture_b_html_path: "${fixtures_dir}/page_b.html",
+        capture_b_out_path: cap_b_out.clone(),
+        visual_a_path: cap_a_out,
+        visual_b_path: cap_b_out,
+        diff_out_path: diff_out,
+        visual_result_detail: "",
+        visual_result_limit: "",
+        visual_result_pct: 0u64,
+        visual_has_result: false,
+        helper_path: helper_path.clone(),
+        upstream_state_path: up_state_path.clone(),
+        upstream_running_path: up_run_path.clone(),
+        upstream_checking: false,
+        upstream_sm_status: sm_status.clone(),
+        upstream_error: "",
+        upstream_state: up_state.clone(),
+        upstream_report_text: load_report_text_for_state(up_state_path),
+        quitting: false,
+    }
+}
+
+fn load_or_init(snapshot_path: str, db_path: str) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, SmBridge } {
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h
+        .None => "."
+    }
+    let up_state_path = upstream.state_file_path(home)
+    let up_run_path = upstream.running_flag_path(home)
+    let helper_path = find_helper_path()
+    let fixtures_dir = find_fixtures_dir()
+    let writable_dir = find_writable_dir(home)
+    let up_state = match upstream.load_state_from_fs(up_state_path) {
+        .Some(st) => st
+        .None => upstream.default_state()
+    }
+    let sm_status = sm_status_native()
+
+    let project = try {
+        if std.sys.Fs.exists(snapshot_path)? {
+            store.load_snapshot(snapshot_path)?
+        } else {
+            core.init_project("workspace", core.AnalysisMode.CleanRoom)
+        }
+    } catch {
+        core.SnapshotError { message } => {
+            return make_base_state(
+                snapshot_path,
+                db_path,
+                "ERROR opening snapshot: ${message}",
+                core.init_project("workspace", core.AnalysisMode.CleanRoom),
+                [],
+                helper_path,
+                up_state_path,
+                up_run_path,
+                sm_status,
+                up_state,
+                fixtures_dir,
+                writable_dir,
+            )
+        }
+        std.sys.IoError { .. } => {
+            return make_base_state(
+                snapshot_path,
+                db_path,
+                "ERROR reading ${snapshot_path}",
+                core.init_project("workspace", core.AnalysisMode.CleanRoom),
+                [],
+                helper_path,
+                up_state_path,
+                up_run_path,
+                sm_status,
+                up_state,
+                fixtures_dir,
+                writable_dir,
+            )
+        }
+    }
+
+    let indexed = try {
+        if std.sys.Fs.exists(db_path)? {
+            store.list_indexed_projects_sqlite(db_path)?
+        } else {
+            []
+        }
+    } catch {
+        _ => []
+    }
+
+    make_base_state(
+        snapshot_path,
+        db_path,
+        "Ready (${snapshot_path})",
+        project,
+        indexed,
+        helper_path,
+        up_state_path,
+        up_run_path,
+        sm_status,
+        up_state,
+        fixtures_dir,
+        writable_dir,
+    )
+}
+
+fn try_save_snapshot(mut s: AppState, path: str, ok_msg: str) needs { std.sys.Fs } {
+    try {
+        store.save_snapshot(path, s.project)?
+        s.status_line = ok_msg.clone()
+    } catch {
+        core.SnapshotError { message } => {
+            s.status_line = "SAVE ERROR: ${message}"
+        }
+        std.sys.IoError { .. } => {
+            s.status_line = "SAVE ERROR: I/O error writing ${path}"
+        }
+    }
+}
+
+// Liquid's look (ruddir-blood runtime/look/tokens.blood, dark): near-black
+// surfaces, hairlines between rows, and teal only for what waits on you.
+const GROUND: u32 = 0x050506u32
+const SURFACE: u32 = 0x09090Bu32
+const RAISED: u32 = 0x191920u32
+const HAIRLINE: u32 = 0x1F2028u32
+const TEXT: u32 = 0xF3F4F8u32
+const SECONDARY: u32 = 0xC0C3CEu32
+const QUIET: u32 = 0xA2A5B2u32
+const NEEDS_YOU: u32 = 0x70C5BCu32
+const FAILED: u32 = 0xFF918Bu32
+const HOVER: u32 = 0x202129u32
+const SELECTED: u32 = 0x292B36u32
+const CONTROL: u32 = 0x797E8Eu32
+
+fn ink(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn type_style(mut v: ui.View<Msg>, size: f32, medium: bool, color: u32) -> ui.StyleId {
+    let face = if medium { ui.FACE_MEDIUM } else { 0u8 }
+    v.style(ui.Style { color: .Some(ink(color)), font: ui.Font { size_pt: size, face: face, explicit_face: true } })
+}
+
+fn body(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = type_style(mut v, 15.5, false, TEXT)
+    v.text(key, text, st)
+}
+
+fn note(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = type_style(mut v, 14.5, false, SECONDARY)
+    v.text(key, text, st)
+}
+
+fn section(mut v: ui.View<Msg>, key: str, text: str) {
+    v.col("${key}_wrap", ui.Box { pad: ui.Insets { top: 18.0, right: 0.0, bottom: 2.0, left: 0.0 } }) { mut v =>
+        let st = type_style(mut v, 13.5, true, QUIET)
+        v.text(key, text, st)
+    }
+}
+
+fn hairline(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(ink(HAIRLINE)) })
+    v.rect(key, ui.Box { style: st, h: .Fixed { pt: 1.0 } })
+}
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, primary: bool, move msg: Msg) {
+    let bg = if primary { TEXT } else { RAISED }
+    let st = v.style(ui.Style {
+        font: ui.Font { size_pt: 14.0, face: ui.FACE_MEDIUM, explicit_face: true, align: .Center },
+        color: .Some(ink(if primary { GROUND } else { TEXT })),
+        bg: .Some(ink(bg)),
+        hover_bg: .Some(ink(if primary { SECONDARY } else { HOVER })),
+        pressed_bg: .Some(ink(if primary { QUIET } else { SELECTED })),
+        border_w: 1.0,
+        border: .Some(ink(if primary { TEXT } else { HAIRLINE })),
+        radius: 8.0,
+        pad: ui.Insets { top: 7.0, right: 14.0, bottom: 7.0, left: 14.0 },
+        focus_for: v.scope_id().child(key),
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, st, move msg)
+}
+
+fn rail_item(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font { size_pt: 13.5, face: ui.FACE_MEDIUM, explicit_face: true, align: .Center },
+        color: .Some(ink(if on { TEXT } else { SECONDARY })),
+        bg: .Some(ink(if on { SELECTED } else { GROUND })),
+        hover_bg: .Some(ink(HOVER)),
+        radius: 8.0,
+        focus_for: v.scope_id().child(key),
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 37.0 }, st, move msg)
+}
+
+fn entry(mut v: ui.View<Msg>, key: str, label: str, value: str, send: |move str| -> Msg) {
+    v.col("${key}_box", ui.Box { gap: 4.0 }) { mut v =>
+        let caption = type_style(mut v, 12.5, false, QUIET)
+        v.text("${key}_cap", label, caption)
+        let look = v.style(ui.Style {
+            color: .Some(ink(TEXT)),
+            bg: .Some(ink(RAISED)),
+            border_w: 1.0,
+            border: .Some(ink(HAIRLINE)),
+            radius: 10.0,
+            pad: ui.Insets { top: 0.0, right: 12.0, bottom: 0.0, left: 12.0 },
+        })
+        v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: 38.0 }, style: look }, send)
+    }
+}
+
+fn tab_title(tab: ActiveTab) -> str {
+    match tab {
+        ActiveTab.Workbench => "Evidence",
+        ActiveTab.Inspect => "Inspect",
+        ActiveTab.VisualDiff => "Compare",
+        ActiveTab.Tools => "Tools",
+        ActiveTab.Conversion => "Convert",
+        ActiveTab.Upstream => "Updates",
+    }
+}
+
+fn status_line_view(mut v: ui.View<Msg>, status: str) {
+    let blocked = status.contains("GATE BLOCKED")
+    let failed = status.contains("ERROR")
+    let color = if blocked { NEEDS_YOU } else if failed { FAILED } else { SECONDARY }
+    let mark = if blocked { "◆ Needs you · " } else if failed { "! " } else { "" }
+    let st = type_style(mut v, 14.5, false, color)
+    v.text("status", "$mark$status", st)
+}
+
+fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(ink(GROUND)) })
+    let surface = v.style(ui.Style { bg: .Some(ink(SURFACE)) })
+
+    v.row("app", ui.Box { style: ground, h: .Fill }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed { pt: 108.0 }, h: .Fill, gap: 4.0, pad: ui.Insets { top: 44.0, right: 8.0, bottom: 12.0, left: 8.0 } }) { mut v =>
+            for tab in [ActiveTab.Workbench, ActiveTab.Inspect, ActiveTab.VisualDiff, ActiveTab.Tools, ActiveTab.Conversion, ActiveTab.Upstream] {
+                let label = tab_title(tab)
+                rail_item(mut v, "tab_$label", label, s.active_tab == tab, Msg.SelectTab(tab))
+            }
+            v.rect("rail_gap", ui.Box { h: .Fill })
+            rail_item(mut v, "btn_quit", "Quit", false, Msg.Quit)
+        }
+
+        v.scroll("scroll_root", ui.Box { style: surface, h: .Fill }) { mut v =>
+            v.col("page", ui.Box { align: .Center, pad: ui.Insets { top: 40.0, right: 24.0, bottom: 32.0, left: 24.0 } }) { mut v =>
+                v.col("root", ui.Box { gap: 10.0, max_w: 760.0 }) { mut v =>
+                    let heading = type_style(mut v, 29.0, true, TEXT)
+                    v.text("title", tab_title(s.active_tab), heading)
+                    note(mut v, "meta", "${s.project.target} · ${core.mode_name(s.project.mode)} · ${core.phase_name(s.project.phase)} phase · ${core.compute_parity_pct(s.project)}% parity")
+                    status_line_view(mut v, s.status_line)
+                    screen(s, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn screen(s: AppState, mut v: ui.View<Msg>) {
+            match s.active_tab {
+                ActiveTab.Workbench => {
+                    v.col("files_section", ui.Box { gap: 6.0 }) { mut v =>
+                        entry(mut v, "fld_snap", "Active Snapshot JSON path", s.snapshot_path, |move t| { Msg.SetSnapshotPath(move t) })
+                        v.row("snap_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_open_snap", "Open Snapshot", false, Msg.OpenSnapshot)
+                            button(mut v, "btn_save_snap", "Save Snapshot", false, Msg.SaveSnapshot)
+                            button(mut v, "btn_advance", "Advance Phase", false, Msg.AdvancePhase)
+                        }
+                        entry(mut v, "fld_exp", "Export / Import JSON path", s.export_path, |move t| { Msg.SetExportPath(move t) })
+                        v.row("exp_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_export", "Export Snapshot", false, Msg.ExportSnapshot)
+                            button(mut v, "btn_import", "Import Snapshot", false, Msg.ImportSnapshot)
+                        }
+                        entry(mut v, "fld_rep", "Evidence Report (MD) path", s.report_path, |move t| { Msg.SetReportPath(move t) })
+                        button(mut v, "btn_export_md", "Export Evidence Report (MD)", false, Msg.ExportMarkdownReport)
+                        entry(mut v, "fld_db", "SQLite index DB path", s.db_path, |move t| { Msg.SetDbPath(move t) })
+                        v.row("db_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_idx_sql", "Index to SQLite", false, Msg.IndexSqlite)
+                            button(mut v, "btn_ref_sql", "Refresh Index", false, Msg.RefreshSqlite)
+                        }
+                    }
+
+                    v.col("ev_form", ui.Box { gap: 6.0 }) { mut v =>
+                        section(mut v, "ev_form_hdr", "Add Evidence (confidence: ${core.confidence_name(s.evidence_confidence)})")
+                        v.row("ev_conf_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            let obs_lbl = if s.evidence_confidence == core.Confidence.Observed { "[Observed]" } else { "Observed" }
+                            let inf_lbl = if s.evidence_confidence == core.Confidence.Inferred { "[Inferred]" } else { "Inferred" }
+                            let unk_lbl = if s.evidence_confidence == core.Confidence.Unknown { "[Unknown]" } else { "Unknown" }
+                            button(mut v, "btn_conf_obs", obs_lbl, false, Msg.SetEvidenceConfidence(core.Confidence.Observed))
+                            button(mut v, "btn_conf_inf", inf_lbl, false, Msg.SetEvidenceConfidence(core.Confidence.Inferred))
+                            button(mut v, "btn_conf_unk", unk_lbl, false, Msg.SetEvidenceConfidence(core.Confidence.Unknown))
+                        }
+                        entry(mut v, "fld_ev_src", "Source / Tool / Path", s.evidence_source, |move t| { Msg.SetEvidenceSource(move t) })
+                        entry(mut v, "fld_ev_obs", "Observation", s.evidence_text, |move t| { Msg.SetEvidenceText(move t) })
+                        entry(mut v, "fld_ev_lim", "Limitation (optional)", s.evidence_limit, |move t| { Msg.SetEvidenceLimit(move t) })
+                        button(mut v, "btn_record", "Record Evidence", true, Msg.RecordEvidence)
+                    }
+
+                    v.col("unk_form", ui.Box { gap: 6.0 }) { mut v =>
+                        section(mut v, "unk_form_hdr", "Track Unknown")
+                        entry(mut v, "fld_unk_q", "Open question", s.unknown_text, |move t| { Msg.SetUnknownText(move t) })
+                        button(mut v, "btn_add_unk", "Add Unknown", false, Msg.AddUnknown)
+                        entry(mut v, "fld_wb_filter", "Filter evidence & unknowns", s.wb_filter, |move t| { Msg.SetWbFilter(move t) })
+                    }
+
+                    v.col("sql_list", ui.Box { gap: 4.0 }) { mut v =>
+                        section(mut v, "sql_hdr", "SQLite Indexed Projects (${s.indexed_projects.len()}):")
+                        if s.indexed_projects.is_empty() {
+                            body(mut v, "sql_empty", "  (none indexed)")
+                        } else {
+                            for i in 0..s.indexed_projects.len() {
+                                let r = s.indexed_projects[i]
+                                v.row("sql_row_${i}", ui.Box { gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                    body(mut v, "sql_lbl_${i}", "${r.target} [${r.mode}/${r.phase}] ev=${r.evidence_count} unk=${r.unknown_count} chk=${r.check_count}")
+                                    button(mut v, "btn_sql_open_${i}", "Open", false, Msg.OpenFromSqlite(r.target.clone()))
+                                }
+                            }
+                        }
+                    }
+
+                    let fq = s.wb_filter.trim()
+                    v.col("evidence", ui.Box { gap: 4.0 }) { mut v =>
+                        section(mut v, "ev_hdr", "Evidence (${s.project.evidence.len()}):")
+                        if s.project.evidence.is_empty() {
+                            body(mut v, "ev_empty", "  (none)")
+                        } else {
+                            let shown_ev = 0u64
+                            for i in 0..s.project.evidence.len() {
+                                let e = s.project.evidence[i]
+                                let matches = fq.is_empty() || e.source_tool.contains(fq) || e.observation.contains(fq) || e.limitation.contains(fq) || core.confidence_name(e.confidence).contains(fq)
+                                if matches {
+                                    shown_ev = shown_ev + 1
+                                    body(mut v, "ev_${e.id}", "  #${e.id} [${core.confidence_name(e.confidence)}] (${e.source_tool}) ${e.observation}")
+                                    if !e.limitation.is_empty() {
+                                        body(mut v, "ev_lim_${e.id}", "       limit: ${e.limitation}")
+                                    }
+                                }
+                            }
+                            if shown_ev == 0 {
+                                body(mut v, "ev_no_match", "  (no evidence matches filter '${fq}')")
+                            }
+                        }
+                    }
+
+                    v.col("unknowns", ui.Box { gap: 4.0 }) { mut v =>
+                        section(mut v, "unk_hdr", "Unknowns (${core.open_unknown_count(s.project)} open / ${s.project.unknowns.len()} total):")
+                        if s.project.unknowns.is_empty() {
+                            body(mut v, "unk_empty", "  (none)")
+                        } else {
+                            let shown_unk = 0u64
+                            for i in 0..s.project.unknowns.len() {
+                                let u = s.project.unknowns[i]
+                                if fq.is_empty() || u.question.contains(fq) {
+                                    shown_unk = shown_unk + 1
+                                    let tag = if u.resolved { "DONE" } else { "OPEN" }
+                                    v.row("unk_row_${u.id}", ui.Box { gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                        body(mut v, "unk_${u.id}", "  #${u.id} [${tag}] ${u.question}")
+                                        if !u.resolved {
+                                            button(mut v, "btn_res_${u.id}", "Resolve #${u.id}", false, Msg.ResolveUnknown(u.id))
+                                        }
+                                    }
+                                }
+                            }
+                            if shown_unk == 0 {
+                                body(mut v, "unk_no_match", "  (no unknowns match filter '${fq}')")
+                            }
+                        }
+                    }
+
+                    v.col("checks", ui.Box { gap: 4.0 }) { mut v =>
+                        section(mut v, "chk_hdr", "Parity Checks (${s.project.checks.len()}):")
+                        if s.project.checks.is_empty() {
+                            body(mut v, "chk_empty", "  (none)")
+                        } else {
+                            for i in 0..s.project.checks.len() {
+                                let c = s.project.checks[i]
+                                body(mut v, "chk_${i}", "  ${c.dimension}: ${c.score_pct}% (${c.detail})")
+                            }
+                        }
+                    }
+                }
+                ActiveTab.Inspect => {
+                    v.col("inspect_panel", ui.Box { gap: 6.0 }) { mut v =>
+                        body(mut v, "ins_mode", "Current mode: ${core.mode_name(s.project.mode)} (deep formats require Deep mode for authorized targets)")
+                        entry(mut v, "fld_ins_path", "Local file path", s.inspect_path, |move t| { Msg.SetInspectPath(move t) })
+                        v.row("ins_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_ins_pick", "Choose File…", false, Msg.ChooseInspectFile)
+                            button(mut v, "btn_ins_run", "Inspect File", true, Msg.RunInspect)
+                            button(mut v, "btn_ins_prov", "Provider Bridge (file/otool)", false, Msg.RunProviderBridge)
+                            button(mut v, "btn_ins_mode", "Toggle Clean-Room / Deep", false, Msg.ToggleAnalysisMode)
+                            if s.inspect_has_result {
+                                button(mut v, "btn_ins_rec", "Record as Evidence", false, Msg.RecordInspectEvidence)
+                            }
+                        }
+                        v.row("ins_parser_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_ins_arch", "Archive Entries", false, Msg.RunInspectArchive)
+                            button(mut v, "btn_ins_wasm", "WASM Sections", false, Msg.RunInspectWasm)
+                            button(mut v, "btn_ins_sec", "ELF/Mach-O Sections", false, Msg.RunInspectSections)
+                        }
+                        v.row("ins_parser_btns2", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_ins_js", "JS Bundle", false, Msg.RunInspectJs)
+                            button(mut v, "btn_ins_sql", "SQLite Header", false, Msg.RunInspectSqlite)
+                            button(mut v, "btn_ins_apple", "Apple Bundle", false, Msg.RunInspectAppleBundle)
+                            button(mut v, "btn_ins_sym", "Symbols (nm)", false, Msg.RunInspectSymbols)
+                        }
+                        if s.inspect_has_result {
+                            body(mut v, "ins_res_fmt", "Format: ${s.inspect_result_name} (${s.inspect_result_cat})  |  Size: ${s.inspect_result_bytes} bytes")
+                            body(mut v, "ins_res_det", "Detail: ${s.inspect_result_detail}")
+                            body(mut v, "ins_res_lim", "Limitation: ${s.inspect_result_limit}")
+                        }
+                    }
+                }
+                ActiveTab.VisualDiff => {
+                    v.col("visual_panel", ui.Box { gap: 6.0 }) { mut v =>
+                        section(mut v, "cap_hdr", "Capture Local HTML Fixtures (native WKWebView)")
+                        entry(mut v, "fld_cap_html", "Page A HTML path", s.capture_html_path, |move t| { Msg.SetCaptureHtmlPath(move t) })
+                        entry(mut v, "fld_cap_out", "Page A Output PNG", s.capture_out_path, |move t| { Msg.SetCaptureOutPath(move t) })
+                        button(mut v, "btn_cap_run", "Capture Page A", false, Msg.CaptureFixturePage)
+                        entry(mut v, "fld_cap_b_html", "Page B HTML path", s.capture_b_html_path, |move t| { Msg.SetCaptureBHtmlPath(move t) })
+                        entry(mut v, "fld_cap_b_out", "Page B Output PNG", s.capture_b_out_path, |move t| { Msg.SetCaptureBOutPath(move t) })
+                        button(mut v, "btn_cap_b_run", "Capture Page B", false, Msg.CaptureFixturePageB)
+
+                        section(mut v, "vis_hdr", "Decoded RGBA8 Pixel Comparison")
+                        entry(mut v, "fld_vis_a", "Image A path", s.visual_a_path, |move t| { Msg.SetVisualAPath(move t) })
+                        entry(mut v, "fld_vis_b", "Image B path", s.visual_b_path, |move t| { Msg.SetVisualBPath(move t) })
+                        entry(mut v, "fld_diff_out", "Diff Overlay PNG path", s.diff_out_path, |move t| { Msg.SetDiffOutPath(move t) })
+                        v.row("vis_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_vis_run", "Compare Pixels", true, Msg.RunVisualDiff)
+                            if s.visual_has_result {
+                                button(mut v, "btn_vis_rec", "Record as Parity Check", false, Msg.RecordVisualParity)
+                            }
+                        }
+                        if s.visual_has_result {
+                            body(mut v, "vis_res_pct", "Pixel Parity: ${s.visual_result_pct}%")
+                            body(mut v, "vis_res_det", "Detail: ${s.visual_result_detail}")
+                            body(mut v, "vis_res_lim", "Limitation: ${s.visual_result_limit}")
+                        }
+                    }
+                }
+                ActiveTab.Tools => {
+                    let filtered = core.filter_tools("", s.tools_query.trim())
+                    v.col("tools_panel", ui.Box { gap: 6.0 }) { mut v =>
+                        entry(mut v, "fld_tools_q", "Search tools (name, toolset, summary)", s.tools_query, |move t| { Msg.SetToolsQuery(move t) })
+                        if filtered.is_empty() {
+                            body(mut v, "tools_empty", "  (no matching tools)")
+                        } else {
+                            for i in 0..filtered.len() {
+                                let t = filtered[i]
+                                v.col("tool_row_${i}", ui.Box { gap: 2.0, pad: ui.Insets { top: 8.0, right: 0.0, bottom: 8.0, left: 0.0 } }) { mut v =>
+                                    let tag = if t.requires_deep { "  ·  needs Deep mode" } else { "" }
+                                    body(mut v, "tool_name_${i}", "${t.name}$tag")
+                                    note(mut v, "tool_sum_${i}", t.summary)
+                                }
+                                hairline(mut v, "tool_line_${i}")
+                            }
+                        }
+                    }
+                }
+                ActiveTab.Conversion => {
+                    v.col("conversion_panel", ui.Box { gap: 6.0 }) { mut v =>
+                        entry(mut v, "fld_conv_root", "Local source directory", s.conversion_root, |move t| { Msg.SetConversionRoot(move t) })
+                        button(mut v, "btn_conv_discover", "Discover source files", true, Msg.DiscoverConversionSources)
+                        body(mut v, "conv_summary", s.conversion_summary)
+                        for i in 0..s.conversion_paths.len() {
+                            button(mut v, "conv_path_${i}", s.conversion_paths[i], false, Msg.SetConversionFile(s.conversion_paths[i].clone()))
+                        }
+                        entry(mut v, "fld_conv_file", "Selected source file", s.conversion_file, |move t| { Msg.SetConversionFile(move t) })
+                        entry(mut v, "fld_conv_target", "Target name", s.conversion_target, |move t| { Msg.SetConversionTarget(move t) })
+                        entry(mut v, "fld_conv_revision", "Source revision", s.conversion_revision, |move t| { Msg.SetConversionRevision(move t) })
+                        entry(mut v, "fld_conv_output", "New packet JSON path", s.conversion_output, |move t| { Msg.SetConversionOutput(move t) })
+                        button(mut v, "btn_conv_export", "Create single-file packet", false, Msg.ExportConversionPacket)
+                        entry(mut v, "fld_conv_handoff", "New handoff JSON path", s.conversion_handoff, |move t| { Msg.SetConversionHandoff(move t) })
+                        button(mut v, "btn_conv_handoff", "Create review handoff", false, Msg.ExportConversionHandoff)
+                        body(mut v, "conv_note", "One selected UTF-8 file, up to 1 MiB. Existing output files are never overwritten. Analysis is partial and requires review.")
+                    }
+                }
+                ActiveTab.Upstream => {
+                    v.col("upstream_panel", ui.Box { gap: 6.0 }) { mut v =>
+                        let last_txt = if s.upstream_state.last_check_at.is_empty() { "never" } else { s.upstream_state.last_check_at }
+                        let next_txt = if s.upstream_state.next_check_at.is_empty() { "due now" } else { s.upstream_state.next_check_at }
+                        entry(mut v, "fld_up_path", "State JSON path", s.upstream_state_path, |move t| { Msg.SetUpstreamStatePath(move t) })
+                        body(mut v, "up_times", "Last check: ${last_txt}  |  Next check: ${next_txt}")
+                        body(mut v, "up_summary", "Summary: ${s.upstream_state.last_run_summary}${if s.upstream_checking { " (checking...)" } else { "" }}")
+                        if !s.upstream_error.is_empty() {
+                            body(mut v, "up_err", "Error: ${s.upstream_error}")
+                        }
+                        v.row("up_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_up_check", "Check Now", true, Msg.UpstreamCheckNow)
+                            button(mut v, "btn_up_refresh", "Refresh / Load Report", false, Msg.UpstreamRefresh)
+                        }
+
+                        body(mut v, "up_sm_status", "Background Helper (LaunchAgent): ${s.upstream_sm_status}")
+                        v.row("up_sm_btns", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "btn_sm_on", "Enable Weekly Check", false, Msg.UpstreamEnableAgent)
+                            button(mut v, "btn_sm_off", "Disable Weekly Check", false, Msg.UpstreamDisableAgent)
+                            button(mut v, "btn_sm_sys", "Login Items Settings", false, Msg.UpstreamOpenLoginItems)
+                        }
+
+                        for i in 0..s.upstream_state.repos.len() {
+                            let r = s.upstream_state.repos[i]
+                            let short_sha = if r.head_sha.len() > 7 { r.head_sha[0..7] } else { r.head_sha }
+                            let incomplete_tag = if r.last_status == "error" || r.last_status == "cursor_not_found" { " — INCOMPLETE (cursor preserved)" } else { "" }
+                            v.row("up_repo_${i}", ui.Box { gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                body(mut v, "up_repo_lbl_${i}", "  ${r.repo} [${r.last_status}${incomplete_tag}] cursor=${short_sha}")
+                                button(mut v, "btn_up_repo_${i}", "Open Source", false, Msg.UpstreamOpenUrl(r.web_url.clone()))
+                            }
+                            if !r.last_error.is_empty() {
+                                body(mut v, "up_repo_err_${i}", "       err: ${r.last_error}")
+                            }
+                        }
+
+                        section(mut v, "up_cand_hdr", "Unverified Commit-Title Leads (${s.upstream_state.candidates.len()} — title match only; inspect linked commit):")
+                        if s.upstream_state.candidates.is_empty() {
+                            body(mut v, "up_cand_empty", "  (none yet — click Check Now)")
+                        } else {
+                            for i in 0..s.upstream_state.candidates.len() {
+                                let c = s.upstream_state.candidates[i]
+                                v.row("up_cand_${i}", ui.Box { gap: 8.0, align: ui.Align.Center }) { mut v =>
+                                    v.col("up_cand_text_${i}", ui.Box { gap: 2.0, max_w: 640.0 }) { mut v =>
+                                        body(mut v, "up_cand_lbl_${i}", c.title)
+                                        note(mut v, "up_cand_sub_${i}", "${c.category} · ${c.repo} ${c.sha} · unverified")
+                                    }
+                                    if !c.url.is_empty() {
+                                        button(mut v, "btn_up_cand_${i}", "Open", false, Msg.UpstreamOpenUrl(c.url.clone()))
+                                    }
+                                }
+                            }
+                        }
+
+                        section(mut v, "up_rep_hdr", "Persisted Report Preview:")
+                        body(mut v, "up_rep_body", if !s.upstream_report_text.is_empty() { s.upstream_report_text } else { upstream.render_report_text(s.upstream_state) })
+                    }
+                }
+            }
+}
+
+fn run_deep_parser_inspect(mut s: AppState, tool_name: str) needs { std.sys.Fs } {
+    let path = s.inspect_path.trim()
+    if path.is_empty() {
+        s.status_line = "INSPECT ERROR: Enter a local file path."
+        return
+    }
+    if s.project.mode == core.AnalysisMode.CleanRoom {
+        s.inspect_has_result = false
+        s.status_line = "GATE BLOCKED: ${tool_name} requires Deep mode for authorized targets."
+        return
+    }
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let rep = if tool_name == "archive.list_entries" { formats.list_zip_entries(bytes, 128u64) }
+            else if tool_name == "wasm.inspect_module" { formats.inspect_wasm_sections(bytes) }
+            else if tool_name == "native.sections" { formats.inspect_native_sections(bytes) }
+            else if tool_name == "db.sqlite_schema" { formats.inspect_sqlite_header(bytes) }
+            else if tool_name == "web.js_bundle_inspect" {
+                let text = try { std.text.from_utf8(bytes)? } catch { _ => "" }
+                formats.inspect_js_bundle_text(text)
+            }
+            else { formats.inspect_format_bytes(bytes) }
+        s.inspect_result_name = rep.format_name.clone()
+        s.inspect_result_cat = rep.category.clone()
+        s.inspect_result_detail = rep.detail.clone()
+        s.inspect_result_limit = rep.limitation.clone()
+        s.inspect_result_bytes = rep.size_bytes
+        s.inspect_has_result = true
+        s.status_line = "Inspected ${path} (${tool_name}): ${rep.format_name}"
+    } catch {
+        std.sys.IoError { .. } => {
+            s.inspect_has_result = false
+            s.status_line = "INSPECT ERROR: Could not read ${path}"
+        }
+    }
+}
+
+fn export_conversion_packet(mut s: AppState) needs { std.sys.Fs } {
+    let path = s.conversion_file.trim().clone()
+    let output = s.conversion_output.trim().clone()
+    let target = s.conversion_target.trim().clone()
+    let revision = s.conversion_revision.trim().clone()
+    if path.is_empty() || output.is_empty() || target.is_empty() || revision.is_empty() {
+        s.conversion_summary = "Enter a source file, target, revision and new packet path."
+        return
+    }
+    try {
+        let meta = std.sys.Fs.stat(path.clone())?
+        if meta.len > 1048576u64 {
+            s.conversion_summary = "Source file exceeds the 1 MiB limit."
+            return
+        }
+        let text = std.sys.Fs.read_text(path.clone())?
+        let item = conversion.source_item(path, text, "read", meta.len)
+        let item = conversion.resolve_relative_imports(item, s.conversion_root.trim().clone())
+        let packet = conversion.packet(target, revision, s.conversion_root.trim().clone(), "", [item])
+        let contents = std.json.encode<conversion.ConversionPacket>(packet)
+        let fd = std.sys.Fs.open(output.clone(), .CreateNew)?
+        let failed = try { std.sys.Fs.write_all(fd, contents)?; false } catch { std.sys.IoError { .. } => true }
+        std.sys.Fs.close(move fd)?
+        if failed {
+            s.conversion_summary = "Packet write failed; the new output may be partial."
+        } else {
+            s.conversion_summary = "Created partial single-file packet at ${output}. Review its evidence and limitations."
+        }
+    } catch {
+        std.Malformed { .. } => { s.conversion_summary = "Source is not valid UTF-8." }
+        std.sys.IoError { .. } => { s.conversion_summary = "Could not read source or create a new output. Existing outputs are not overwritten." }
+    }
+}
+
+fn export_conversion_handoff(mut s: AppState) needs { std.sys.Fs } {
+    let packet_path = s.conversion_output.trim().clone()
+    let output = s.conversion_handoff.trim().clone()
+    if packet_path.is_empty() || output.is_empty() {
+        s.conversion_summary = "Enter an existing packet path and a new handoff path."
+        return
+    }
+    try {
+        let meta = std.sys.Fs.stat(packet_path.clone())?
+        if meta.len > 2097152u64 {
+            s.conversion_summary = "Packet exceeds the 2 MiB limit."
+            return
+        }
+        let raw = std.sys.Fs.read_text(packet_path)?
+        let packet = try { std.json.decode<conversion.ConversionPacket>(raw)? } catch {
+            std.json.Bad { .. } => {
+                s.conversion_summary = "Packet is not valid conversion JSON."
+                return
+            },
+        }
+        if packet.schema_version != 1 || packet.items.len() > 1000 || packet.queue.len() > 1000 {
+            s.conversion_summary = "Packet version or item count is unsupported."
+            return
+        }
+        let handoff = conversion.handoff(packet)
+        let contents = std.json.encode<conversion.ConversionHandoff>(handoff)
+        let fd = std.sys.Fs.open(output.clone(), .CreateNew)?
+        let failed = try { std.sys.Fs.write_all(fd, contents)?; false } catch { std.sys.IoError { .. } => true }
+        std.sys.Fs.close(move fd)?
+        if failed {
+            s.conversion_summary = "Handoff write failed; the new output may be partial."
+        } else {
+            s.conversion_summary = "Created review handoff at ${output}; mappings remain inferred."
+        }
+    } catch {
+        std.Malformed { .. } => { s.conversion_summary = "Packet is not valid UTF-8." }
+        std.sys.IoError { .. } => { s.conversion_summary = "Could not read packet or create a new handoff. Existing outputs are not overwritten." }
+    }
+}
+
+fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, SmBridge } {
+    match move msg {
+        Msg.SelectTab(tab) => {
+            s.active_tab = tab
+        }
+        Msg.SetEvidenceSource(val) => { s.evidence_source = move val }
+        Msg.SetEvidenceConfidence(c) => {
+            s.evidence_confidence = c
+            s.status_line = "Evidence confidence set to ${core.confidence_name(c)}"
+        }
+        Msg.SetEvidenceText(val) => { s.evidence_text = move val }
+        Msg.SetEvidenceLimit(val) => { s.evidence_limit = move val }
+        Msg.SetWbFilter(val) => { s.wb_filter = move val }
+        Msg.SetToolsQuery(val) => { s.tools_query = move val }
+        Msg.SetConversionRoot(val) => { s.conversion_root = move val }
+        Msg.SetConversionFile(val) => { s.conversion_file = move val }
+        Msg.SetConversionTarget(val) => { s.conversion_target = move val }
+        Msg.SetConversionRevision(val) => { s.conversion_revision = move val }
+        Msg.SetConversionOutput(val) => { s.conversion_output = move val }
+        Msg.SetConversionHandoff(val) => { s.conversion_handoff = move val }
+        Msg.ExportConversionPacket => { export_conversion_packet(mut s) }
+        Msg.ExportConversionHandoff => { export_conversion_handoff(mut s) }
+        Msg.DiscoverConversionSources => {
+            s.conversion_paths.clear()
+            if s.conversion_root.trim().is_empty() {
+                s.conversion_summary = "Enter a local source directory."
+            } else {
+                let report = conversion.discover_source_paths(s.conversion_root.trim().clone())
+                for i in 0..report.entries.len() {
+                    if i >= 20 { break }
+                    s.conversion_paths.push(report.entries[i].path.clone())
+                }
+                s.conversion_summary = "Found ${report.entries.len()} candidate paths; showing up to 20. Incomplete: ${report.truncated}. Warnings: ${report.warnings.len()}."
+            }
+        }
+        Msg.SetUnknownText(val) => { s.unknown_text = move val }
+        Msg.SetSnapshotPath(val) => { s.snapshot_path = move val }
+        Msg.SetExportPath(val) => { s.export_path = move val }
+        Msg.SetReportPath(val) => { s.report_path = move val }
+        Msg.SetDbPath(val) => { s.db_path = move val }
+        Msg.SetInspectPath(val) => { s.inspect_path = move val }
+        Msg.SetCaptureHtmlPath(val) => { s.capture_html_path = move val }
+        Msg.SetCaptureOutPath(val) => { s.capture_out_path = move val }
+        Msg.SetCaptureBHtmlPath(val) => { s.capture_b_html_path = move val }
+        Msg.SetCaptureBOutPath(val) => { s.capture_b_out_path = move val }
+        Msg.SetVisualAPath(val) => { s.visual_a_path = move val }
+        Msg.SetVisualBPath(val) => { s.visual_b_path = move val }
+        Msg.SetDiffOutPath(val) => { s.diff_out_path = move val }
+        Msg.SetUpstreamStatePath(val) => { s.upstream_state_path = move val }
+        Msg.RecordEvidence => {
+            if s.evidence_text.trim().is_empty() {
+                s.status_line = "ERROR: Enter observation text before recording evidence."
+                return
+            }
+            let src = if s.evidence_source.trim().is_empty() { "manual.review" } else { s.evidence_source.trim().clone() }
+            let id = core.record_evidence(mut s.project, src, s.evidence_confidence, s.evidence_text.trim().clone(), s.evidence_limit.trim().clone())
+            s.evidence_text = ""
+            s.evidence_limit = ""
+            try_save_snapshot(mut s, s.snapshot_path, "Recorded evidence #${id} and saved to ${s.snapshot_path}")
+        }
+        Msg.AddUnknown => {
+            if s.unknown_text.trim().is_empty() {
+                s.status_line = "ERROR: Enter a question before adding an unknown."
+                return
+            }
+            let id = core.add_unknown(mut s.project, s.unknown_text.trim().clone())
+            s.unknown_text = ""
+            try_save_snapshot(mut s, s.snapshot_path, "Added unknown #${id} and saved to ${s.snapshot_path}")
+        }
+        Msg.ResolveUnknown(id) => {
+            if core.resolve_unknown(mut s.project, id) {
+                try_save_snapshot(mut s, s.snapshot_path, "Resolved unknown #${id} and saved to ${s.snapshot_path}")
+            } else {
+                s.status_line = "ERROR: Unknown #${id} not found."
+            }
+        }
+        Msg.AdvancePhase => {
+            s.project.phase = core.advance_phase(s.project.phase)
+            try_save_snapshot(mut s, s.snapshot_path, "Advanced phase to ${core.phase_name(s.project.phase)}")
+        }
+        Msg.OpenSnapshot => {
+            if s.snapshot_path.trim().is_empty() {
+                s.status_line = "ERROR: Snapshot path cannot be empty."
+                return
+            }
+            try {
+                let loaded = store.load_snapshot(s.snapshot_path.trim())?
+                s.project = loaded
+                s.status_line = "Opened '${s.project.target}' (${s.project.evidence.len()} evidence)"
+            } catch {
+                core.SnapshotError { message } => {
+                    s.status_line = "OPEN ERROR: ${message}"
+                }
+                std.sys.IoError { .. } => {
+                    s.status_line = "OPEN ERROR: I/O error reading ${s.snapshot_path}"
+                }
+            }
+        }
+        Msg.SaveSnapshot => {
+            if s.snapshot_path.trim().is_empty() {
+                s.status_line = "ERROR: Snapshot path cannot be empty."
+                return
+            }
+            try_save_snapshot(mut s, s.snapshot_path, "Saved '${s.project.target}' to ${s.snapshot_path}")
+        }
+        Msg.ExportSnapshot => {
+            if s.export_path.trim().is_empty() {
+                s.status_line = "EXPORT ERROR: Export path cannot be empty."
+                return
+            }
+            try_save_snapshot(mut s, s.export_path.trim(), "Exported '${s.project.target}' to ${s.export_path.trim()}")
+        }
+        Msg.ImportSnapshot => {
+            if s.export_path.trim().is_empty() {
+                s.status_line = "IMPORT ERROR: Import path cannot be empty."
+                return
+            }
+            try {
+                let loaded = store.load_snapshot(s.export_path.trim())?
+                s.project = loaded
+                s.status_line = "Imported '${s.project.target}' from ${s.export_path.trim()} (${s.project.evidence.len()} evidence)"
+            } catch {
+                core.SnapshotError { message } => {
+                    s.status_line = "IMPORT ERROR: ${message}"
+                }
+                std.sys.IoError { .. } => {
+                    s.status_line = "IMPORT ERROR: I/O error reading ${s.export_path}"
+                }
+            }
+        }
+        Msg.ExportMarkdownReport => {
+            let rp = s.report_path.trim()
+            if rp.is_empty() {
+                s.status_line = "REPORT ERROR: Evidence report path cannot be empty."
+                return
+            }
+            let md = core.render_markdown_report(s.project)
+            try {
+                std.sys.write_text(rp, md)?
+                s.status_line = "Exported evidence report to ${rp}"
+            } catch {
+                std.sys.IoError { .. } => {
+                    s.status_line = "REPORT ERROR: I/O error writing ${rp}"
+                }
+            }
+        }
+        Msg.IndexSqlite => {
+            if s.db_path.trim().is_empty() {
+                s.status_line = "ERROR: SQLite DB path cannot be empty."
+                return
+            }
+            try {
+                store.index_project_sqlite(s.db_path.trim(), s.project)?
+                s.indexed_projects = store.list_indexed_projects_sqlite(s.db_path.trim())?
+                s.status_line = "Indexed '${s.project.target}' into ${s.db_path} (${s.indexed_projects.len()} project(s))"
+            } catch {
+                core.SnapshotError { message } => {
+                    s.status_line = "SQLITE ERROR: ${message}"
+                }
+            }
+        }
+        Msg.RefreshSqlite => {
+            if s.db_path.trim().is_empty() {
+                s.status_line = "ERROR: SQLite DB path cannot be empty."
+                return
+            }
+            try {
+                s.indexed_projects = store.list_indexed_projects_sqlite(s.db_path.trim())?
+                s.status_line = "Loaded ${s.indexed_projects.len()} indexed project(s) from ${s.db_path}"
+            } catch {
+                core.SnapshotError { message } => {
+                    s.status_line = "SQLITE ERROR: ${message}"
+                }
+            }
+        }
+        Msg.OpenFromSqlite(target) => {
+            try {
+                let loaded = store.load_project_sqlite(s.db_path.trim(), target)?
+                s.project = loaded
+                s.status_line = "Reopened '${s.project.target}' from SQLite (${s.project.evidence.len()} evidence)"
+            } catch {
+                core.SnapshotError { message } => {
+                    s.status_line = "SQLITE OPEN ERROR: ${message}"
+                }
+            }
+        }
+        Msg.ToggleAnalysisMode => {
+            s.project.mode = match s.project.mode {
+                core.AnalysisMode.CleanRoom => core.AnalysisMode.Deep
+                core.AnalysisMode.Deep => core.AnalysisMode.CleanRoom
+            }
+            s.status_line = "Switched analysis mode to ${core.mode_name(s.project.mode)}"
+        }
+        Msg.ChooseInspectFile => {
+            match mcp.choose_file() {
+                .Ok(p) => {
+                    s.inspect_path = p.clone()
+                    s.status_line = "Selected $p. Press Inspect File."
+                },
+                .Err(_) => { s.status_line = "No file chosen." },
+            }
+        }
+        Msg.RunInspect => {
+            let path = s.inspect_path.trim()
+            if path.is_empty() {
+                s.status_line = "INSPECT ERROR: Enter a local file path."
+                return
+            }
+            if s.project.mode == core.AnalysisMode.CleanRoom {
+                if core.find_tool("format.inspect_headers") is .Some(spec) {
+                    if !core.check_tool_allowed(s.project.mode, spec) {
+                        s.inspect_has_result = false
+                        s.status_line = "GATE BLOCKED: format.inspect_headers requires Deep mode for authorized targets."
+                        return
+                    }
+                }
+            }
+            try {
+                let rep = if path.ends_with(".app") || path.ends_with(".app/") {
+                    let xml = match mcp.run_extra_tool("apple.plist_xml", "$path/Contents/Info.plist", "") {
+                        .Ok(t) => t,
+                        .Err(_) => {
+                            s.inspect_has_result = false
+                            s.status_line = "INSPECT ERROR: Could not read $path/Contents/Info.plist"
+                            return
+                        },
+                    }
+                    formats.inspect_apple_plist_xml(xml)
+                } else {
+                    let bytes = std.sys.Fs.read(path)?
+                    formats.identify(path, bytes)
+                }
+                s.inspect_result_name = rep.format_name.clone()
+                s.inspect_result_cat = rep.category.clone()
+                s.inspect_result_detail = rep.detail.clone()
+                s.inspect_result_limit = rep.limitation.clone()
+                s.inspect_result_bytes = rep.size_bytes
+                s.inspect_has_result = true
+                s.status_line = "Inspected ${path}: ${rep.format_name} (${rep.size_bytes} bytes)"
+            } catch {
+                std.sys.IoError { .. } => {
+                    s.inspect_has_result = false
+                    s.status_line = "INSPECT ERROR: Could not read ${path}"
+                }
+            }
+        }
+        Msg.RunInspectArchive => { run_deep_parser_inspect(mut s, "archive.list_entries") }
+        Msg.RunInspectWasm => { run_deep_parser_inspect(mut s, "wasm.inspect_module") }
+        Msg.RunInspectSections => { run_deep_parser_inspect(mut s, "native.sections") }
+        Msg.RunInspectJs => { run_deep_parser_inspect(mut s, "web.js_bundle_inspect") }
+        Msg.RunInspectSqlite => { run_deep_parser_inspect(mut s, "db.sqlite_schema") }
+        Msg.RunInspectAppleBundle => {
+            let path = s.inspect_path.trim()
+            if path.is_empty() {
+                s.status_line = "INSPECT ERROR: Enter a .app bundle or Info.plist path."
+                return
+            }
+            if s.project.mode == core.AnalysisMode.CleanRoom {
+                s.inspect_has_result = false
+                s.status_line = "GATE BLOCKED: apple.bundle_info requires Deep mode for authorized targets."
+                return
+            }
+            let plist_path = if path.ends_with(".app") { "${path}/Contents/Info.plist" } else { path.clone() }
+            try {
+                let bytes = std.sys.Fs.read(plist_path)?
+                let text = try { std.text.from_utf8(bytes)? } catch { _ => "" }
+                if formats.has_prefix(bytes, [0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]) {
+                    // Apple's own tool converts the binary form for the XML parser.
+                    match run_readonly_cmd("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", plist_path.clone()]) {
+                        .Ok(xml) => text = xml,
+                        .Err(_) => {},
+                    }
+                }
+                let rep = formats.inspect_apple_plist_xml(text)
+                s.inspect_result_name = rep.format_name.clone()
+                s.inspect_result_cat = rep.category.clone()
+                s.inspect_result_detail = rep.detail.clone()
+                s.inspect_result_limit = rep.limitation.clone()
+                s.inspect_result_bytes = rep.size_bytes
+                s.inspect_has_result = true
+                s.status_line = "Inspected ${plist_path} (apple.bundle_info): ${rep.format_name}"
+            } catch {
+                std.sys.IoError { .. } => {
+                    s.inspect_has_result = false
+                    s.status_line = "INSPECT ERROR: Could not read ${plist_path}"
+                }
+            }
+        }
+        Msg.RunInspectSymbols => {
+            let path = s.inspect_path.trim()
+            if path.is_empty() {
+                s.status_line = "SYMBOLS ERROR: Enter a local binary path."
+                return
+            }
+            if s.project.mode == core.AnalysisMode.CleanRoom {
+                s.inspect_has_result = false
+                s.status_line = "GATE BLOCKED: native.symbols requires Deep mode for authorized targets."
+                return
+            }
+            let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+            if !exists {
+                s.inspect_has_result = false
+                s.status_line = "SYMBOLS ERROR: File not found: ${path}"
+                return
+            }
+            match run_readonly_cmd("/usr/bin/nm", ["-gU", path.clone()]) {
+                .Ok(out) => {
+                    let lines = out.lines()
+                    let cap = if lines.len() > 24 { 24u64 } else { lines.len() }
+                    let summary = ""
+                    for i in 0..cap {
+                        if i > 0 { summary.push("; ") }
+                        summary.push(lines[i].clone())
+                    }
+                    let detail = "${lines.len()} exported symbol line(s)${if cap > 0 { ": ${summary}" } else { "" }}"
+                    s.inspect_result_name = "NativeSymbols(/usr/bin/nm)"
+                    s.inspect_result_cat = "native"
+                    s.inspect_result_detail = detail.clone()
+                    s.inspect_result_limit = "Read-only exported symbol table names via /usr/bin/nm -gU (cap 24 shown); stripped binaries yield none."
+                    s.inspect_result_bytes = 0u64
+                    s.inspect_has_result = true
+                    s.status_line = "Symbols (${path}): ${lines.len()} line(s)"
+                }
+                .Err(e) => {
+                    s.inspect_has_result = false
+                    s.status_line = "SYMBOLS ERROR: ${e}"
+                }
+            }
+        }
+        Msg.RecordInspectEvidence => {
+            if !s.inspect_has_result {
+                s.status_line = "ERROR: Run Inspect File before recording evidence."
+                return
+            }
+            let obs = "${s.inspect_result_name} (${s.inspect_result_cat}, ${s.inspect_result_bytes}B): ${s.inspect_result_detail}"
+            let id = core.record_evidence(mut s.project, s.inspect_path.trim().clone(), core.Confidence.Observed, obs, s.inspect_result_limit.clone())
+            try_save_snapshot(mut s, s.snapshot_path, "Recorded inspection evidence #${id}")
+        }
+        Msg.RunProviderBridge => {
+            let path = s.inspect_path.trim()
+            if path.is_empty() {
+                s.status_line = "PROVIDER ERROR: Enter a local file path."
+                return
+            }
+            if s.project.mode == core.AnalysisMode.CleanRoom {
+                s.inspect_has_result = false
+                s.status_line = "GATE BLOCKED: provider.bridge_query requires Deep mode for authorized targets."
+                return
+            }
+            let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+            if !exists {
+                s.inspect_has_result = false
+                s.status_line = "PROVIDER ERROR: File not found: ${path}"
+                return
+            }
+            match run_readonly_cmd("/usr/bin/file", ["-b", path.clone()]) {
+                .Ok(file_out) => {
+                    let detail = file_out.clone()
+                    if file_out.contains("Mach-O") {
+                        match run_readonly_cmd("/usr/bin/otool", ["-hv", path.clone()]) {
+                            .Ok(otool_out) => {
+                                detail = "${file_out} | ${otool_out}"
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    s.inspect_result_name = "ProviderBridge(/usr/bin/file)"
+                    s.inspect_result_cat = "readonly-external"
+                    s.inspect_result_detail = detail.clone()
+                    s.inspect_result_limit = "Read-only system metadata via /usr/bin/file -b (and otool -hv for Mach-O); no execution or modification."
+                    s.inspect_result_bytes = 0u64
+                    s.inspect_has_result = true
+                    s.status_line = "Provider bridge: ${detail}"
+                }
+                .Err(e) => {
+                    s.inspect_has_result = false
+                    s.status_line = "PROVIDER ERROR: ${e}"
+                }
+            }
+        }
+        Msg.CaptureFixturePage => {
+            let html = s.capture_html_path.trim()
+            let out_png = s.capture_out_path.trim()
+            if html.is_empty() || out_png.is_empty() {
+                s.status_line = "CAPTURE ERROR: Enter both local HTML fixture path and output PNG path."
+                return
+            }
+            match run_helper(s.helper_path, ["--capture-html", html.clone(), out_png.clone(), "640", "480"]) {
+                .Ok(msg) => {
+                    let wrote = try { std.sys.Fs.exists(out_png)? } catch { _ => false }
+                    if wrote {
+                        s.visual_a_path = out_png.clone()
+                        s.status_line = "Captured Page A: ${msg}"
+                    } else {
+                        s.status_line = "CAPTURE ERROR: Helper exited 0 but PNG not found at ${out_png}"
+                    }
+                }
+                .Err(e) => {
+                    s.status_line = "CAPTURE ERROR: ${e}"
+                }
+            }
+        }
+        Msg.CaptureFixturePageB => {
+            let html = s.capture_b_html_path.trim()
+            let out_png = s.capture_b_out_path.trim()
+            if html.is_empty() || out_png.is_empty() {
+                s.status_line = "CAPTURE ERROR: Enter both local HTML fixture path and output PNG path for Page B."
+                return
+            }
+            match run_helper(s.helper_path, ["--capture-html", html.clone(), out_png.clone(), "640", "480"]) {
+                .Ok(msg) => {
+                    let wrote = try { std.sys.Fs.exists(out_png)? } catch { _ => false }
+                    if wrote {
+                        s.visual_b_path = out_png.clone()
+                        s.status_line = "Captured Page B: ${msg}"
+                    } else {
+                        s.status_line = "CAPTURE ERROR: Helper exited 0 but PNG not found at ${out_png}"
+                    }
+                }
+                .Err(e) => {
+                    s.status_line = "CAPTURE ERROR: ${e}"
+                }
+            }
+        }
+        Msg.RunVisualDiff => {
+            let pa = s.visual_a_path.trim()
+            let pb = s.visual_b_path.trim()
+            if pa.is_empty() || pb.is_empty() {
+                s.status_line = "VISUAL ERROR: Enter both image paths."
+                return
+            }
+            try {
+                let bytes_a = std.sys.Fs.read(pa)?
+                let bytes_b = std.sys.Fs.read(pb)?
+                let ov = formats.compare_image_with_overlay(mcp.image_bytes(pa, bytes_a), mcp.image_bytes(pb, bytes_b))
+                let rep = ov.report
+                s.visual_result_detail = rep.detail.clone()
+                s.visual_result_limit = rep.limitation.clone()
+                s.visual_result_pct = rep.pixel_parity_pct
+                s.visual_has_result = true
+                let diff_path = s.diff_out_path.trim()
+                if ov.has_overlay && !diff_path.is_empty() {
+                    try {
+                        std.sys.Fs.write(diff_path, ov.diff_png)?
+                        s.status_line = "Pixel diff: ${rep.pixel_parity_pct}% (${rep.detail}) | overlay: ${diff_path}"
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            s.status_line = "Pixel diff: ${rep.pixel_parity_pct}% (${rep.detail}) | OVERLAY WRITE ERROR: ${diff_path}"
+                        }
+                    }
+                } else {
+                    s.status_line = "Pixel diff: ${rep.pixel_parity_pct}% (${rep.detail})"
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    s.visual_has_result = false
+                    s.status_line = "VISUAL ERROR: Could not read ${pa} or ${pb}"
+                }
+            }
+        }
+        Msg.RecordVisualParity => {
+            if !s.visual_has_result {
+                s.status_line = "ERROR: Run Compare Pixels before recording parity check."
+                return
+            }
+            core.record_parity_check(mut s.project, "pixels", s.visual_result_pct, s.visual_result_detail.clone())
+            try_save_snapshot(mut s, s.snapshot_path, "Recorded pixel parity check (${s.visual_result_pct}%)")
+        }
+        Msg.UpstreamCheckNow => {
+            start_async_upstream_check(mut s, true, mut cmds)
+        }
+        Msg.UpstreamRefresh => {
+            reload_upstream_state(mut s)
+            s.status_line = "Upstream refreshed: ${s.upstream_state.last_run_summary}"
+        }
+        Msg.UpstreamPoll => {
+            if s.quitting {
+                return
+            }
+            reload_upstream_state(mut s)
+            if s.upstream_checking {
+                cmds.after(std.time.Duration { ns: 1000000000i64 }, Msg.UpstreamPoll)
+            } else {
+                s.status_line = "Upstream check finished: ${s.upstream_state.last_run_summary}"
+            }
+        }
+        Msg.UpstreamEnableAgent => {
+            match sm_enable_native() {
+                .Ok(st) => {
+                    s.upstream_sm_status = st.clone()
+                    s.upstream_error = ""
+                    s.status_line = "Weekly LaunchAgent enabled: ${st}"
+                }
+                .Err(e) => {
+                    s.upstream_sm_status = sm_status_native()
+                    s.upstream_error = e.clone()
+                    s.status_line = "LaunchAgent enable error: ${e}"
+                }
+            }
+        }
+        Msg.UpstreamDisableAgent => {
+            match sm_disable_native() {
+                .Ok(st) => {
+                    s.upstream_sm_status = st.clone()
+                    s.upstream_error = ""
+                    s.status_line = "Weekly LaunchAgent disabled: ${st}"
+                }
+                .Err(e) => {
+                    s.upstream_sm_status = sm_status_native()
+                    s.upstream_error = e.clone()
+                    s.status_line = "LaunchAgent disable error: ${e}"
+                }
+            }
+        }
+        Msg.UpstreamOpenLoginItems => {
+            if sm_open_login_items_native() {
+                s.status_line = "Opened System Settings -> Login Items"
+            } else {
+                s.status_line = "ERROR opening System Settings -> Login Items"
+            }
+        }
+        Msg.UpstreamOpenUrl(url) => {
+            match run_helper(s.helper_path, ["--open-url", url.clone()]) {
+                .Ok(_) => { s.status_line = "Opened ${url}" }
+                .Err(e) => { s.status_line = "ERROR opening URL: ${e}" }
+            }
+        }
+        Msg.Quit => {
+            s.quitting = true
+            s.upstream_checking = false
+            s.status_line = "Closing..."
+            cmds.quit()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, SmBridge } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--sm-status" {
+            let st = sm_status_native()
+            let _ = try { std.sys.Stdio.write_out("LaunchAgent status: ${st}\n")? } catch { _ => {} }
+            return 0
+        }
+        if args.len() > 0 && args[0] == "--sm-enable" {
+            match sm_enable_native() {
+                .Ok(st) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent enabled: ${st}\n")? } catch { _ => {} }
+                    return 0
+                }
+                .Err(e) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent enable error: ${e}\n")? } catch { _ => {} }
+                    return 1
+                }
+            }
+        }
+        if args.len() > 0 && args[0] == "--sm-disable" {
+            match sm_disable_native() {
+                .Ok(st) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent disabled: ${st}\n")? } catch { _ => {} }
+                    return 0
+                }
+                .Err(e) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent disable error: ${e}\n")? } catch { _ => {} }
+                    return 1
+                }
+            }
+        }
+        if args.len() > 0 && args[0] == "--sm-reregister" {
+            match sm_disable_native() {
+                .Ok(st) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent disable: ${st}\n")? } catch { _ => {} }
+                }
+                .Err(e) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent disable warning: ${e}\n")? } catch { _ => {} }
+                }
+            }
+            match sm_enable_native() {
+                .Ok(st) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent enable: ${st}\n")? } catch { _ => {} }
+                    return 0
+                }
+                .Err(e) => {
+                    let _ = try { std.sys.Stdio.write_out("LaunchAgent enable error: ${e}\n")? } catch { _ => {} }
+                    return 1
+                }
+            }
+        }
+        let home = match std.sys.Env.var("HOME") {
+            .Some(h) => h
+            .None => "."
+        }
+        let writable_dir = find_writable_dir(home)
+        let default_snap = if !writable_dir.is_empty() { "${writable_dir}/workbench-snapshot.json" } else { ".blood-rea-craft.json" }
+        let default_db = if !writable_dir.is_empty() { "${writable_dir}/workbench-index.sqlite" } else { ".blood-rea-craft.sqlite" }
+        let snap_path = if args.len() > 0 { args[0].clone() } else { default_snap }
+        let db_path = if args.len() > 1 { args[1].clone() } else { default_db }
+        let initial = load_or_init(snap_path, db_path)
+
+        // Catch up overdue weekly check on launch and reload immediately so the UI never stays stuck on 'never'.
+        let now_epoch = current_epoch_secs()
+        if !initial.helper_path.is_empty() && upstream.is_due(initial.upstream_state.last_check_epoch, now_epoch) {
+            match run_helper(initial.helper_path, ["--check"]) {
+                .Ok(summary) => {
+                    reload_upstream_state(mut initial)
+                    initial.status_line = "Startup upstream check complete: ${summary}"
+                }
+                .Err(e) => {
+                    reload_upstream_state(mut initial)
+                    initial.upstream_error = e.clone()
+                    initial.status_line = "Startup upstream check failed: ${e}"
+                }
+            }
+        }
+
+        ui.app.run(
+            "blood-rea-craft Manual Workbench",
+            960.0,
+            820.0,
+            move initial,
+            draw,
+            |mut s, move msg, mut cmds| { on(mut s, move msg, mut cmds) },
+        )
+    }
+}
+
+priv fn step_widget(mut st: AppState, move m: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, SmBridge } {
+    let cmds = ui.Cmds<Msg>.new()
+    on(mut st, move m, mut cmds)
+}
+
+test "desktop end-to-end user workflow: tabs, export/import, inspect gate, capture error, visual pixel diff, upstream report, quit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, SmBridge } {
+        let sh = ui.FakeShell {}
+        let _hw = ui.Window.headless(.Dark)
+        let _ = sh
+
+        let _scene = ui.Scene.open<Msg>(4096, 960.0, 820.0)
+        let state = load_or_init("wb.json", "wb.sqlite")
+
+        // 1. Editable evidence + selective unknown resolve + validation errors
+        step_widget(mut state, Msg.RecordEvidence)
+        assert state.status_line.contains("ERROR")
+
+        step_widget(mut state, Msg.SetEvidenceSource("fixtures/site_a.json"))
+        step_widget(mut state, Msg.SetEvidenceConfidence(core.Confidence.Inferred))
+        step_widget(mut state, Msg.SetEvidenceText("Two-column layout with 64px header"))
+        step_widget(mut state, Msg.SetEvidenceLimit("Desktop viewport only"))
+        step_widget(mut state, Msg.RecordEvidence)
+        assert state.project.evidence.len() == 1
+        assert state.project.evidence[0].confidence == core.Confidence.Inferred
+        step_widget(mut state, Msg.SetWbFilter("Two-column"))
+        assert state.wb_filter == "Two-column"
+        step_widget(mut state, Msg.SetWbFilter(""))
+
+        step_widget(mut state, Msg.SetUnknownText("First question?"))
+        step_widget(mut state, Msg.AddUnknown)
+        step_widget(mut state, Msg.SetUnknownText("Second question?"))
+        step_widget(mut state, Msg.AddUnknown)
+        let second_id = state.project.unknowns[1].id
+        step_widget(mut state, Msg.ResolveUnknown(second_id))
+        assert !state.project.unknowns[0].resolved
+        assert state.project.unknowns[1].resolved
+
+        // 2. Export / Import round-trip and missing import error
+        step_widget(mut state, Msg.SetExportPath("roundtrip.json"))
+        step_widget(mut state, Msg.ExportSnapshot)
+        assert state.status_line.contains("Exported")
+        step_widget(mut state, Msg.SetExportPath("missing-import.json"))
+        step_widget(mut state, Msg.ImportSnapshot)
+        assert state.status_line.contains("IMPORT ERROR")
+        step_widget(mut state, Msg.SetExportPath("roundtrip.json"))
+        step_widget(mut state, Msg.ImportSnapshot)
+        assert state.status_line.contains("Imported")
+
+        // 2b. Markdown evidence report export
+        step_widget(mut state, Msg.SetReportPath("report.md"))
+        step_widget(mut state, Msg.ExportMarkdownReport)
+        assert state.status_line.contains("Exported evidence report")
+        let md = std.sys.Fs.read_text("report.md")?
+        assert md.contains("Two-column layout with 64px header")
+        assert md.contains("First question?")
+
+        // 3. Real Inspect workflow (CleanRoom blocks, Deep inspects ELF bytes and records evidence)
+        step_widget(mut state, Msg.SelectTab(ActiveTab.Inspect))
+        assert state.active_tab == ActiveTab.Inspect
+        std.sys.Fs.write("sample.elf", [0x7F, 0x45, 0x4C, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x3E, 0x00])?
+        step_widget(mut state, Msg.SetInspectPath("sample.elf"))
+        step_widget(mut state, Msg.RunInspect)
+        assert state.status_line.contains("GATE BLOCKED")
+        step_widget(mut state, Msg.RunProviderBridge)
+        assert state.status_line.contains("GATE BLOCKED")
+        step_widget(mut state, Msg.RunInspectAppleBundle)
+        assert state.status_line.contains("GATE BLOCKED")
+        step_widget(mut state, Msg.RunInspectSymbols)
+        assert state.status_line.contains("GATE BLOCKED")
+        step_widget(mut state, Msg.ToggleAnalysisMode)
+        step_widget(mut state, Msg.RunInspect)
+        assert state.inspect_has_result
+        assert state.inspect_result_name.starts_with("ELF")
+        step_widget(mut state, Msg.RecordInspectEvidence)
+        assert state.project.evidence.len() == 2
+
+        // 3b. Specialized Inspect parser modes & Tools catalog tab
+        let wasm: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00]
+        std.sys.Fs.write("sample.wasm", wasm)?
+        step_widget(mut state, Msg.SetInspectPath("sample.wasm"))
+        step_widget(mut state, Msg.RunInspectWasm)
+        assert state.inspect_has_result
+        assert state.inspect_result_detail.contains("Type(1B)")
+        std.sys.write_text("Info.plist", "<plist><dict><key>CFBundleName</key><string>TestApp</string></dict></plist>")?
+        step_widget(mut state, Msg.SetInspectPath("Info.plist"))
+        step_widget(mut state, Msg.RunInspectAppleBundle)
+        assert state.inspect_has_result
+        assert state.inspect_result_detail.contains("CFBundleName=TestApp")
+
+        step_widget(mut state, Msg.SelectTab(ActiveTab.Tools))
+        assert state.active_tab == ActiveTab.Tools
+        step_widget(mut state, Msg.SetToolsQuery("wasm"))
+        assert core.filter_tools("", state.tools_query).len() >= 1
+
+        // 4. Visual Diff workflow + Capture validation error
+        step_widget(mut state, Msg.SelectTab(ActiveTab.VisualDiff))
+        assert state.active_tab == ActiveTab.VisualDiff
+        step_widget(mut state, Msg.SetCaptureHtmlPath(""))
+        step_widget(mut state, Msg.CaptureFixturePage)
+        assert state.status_line.contains("CAPTURE ERROR")
+        step_widget(mut state, Msg.SetCaptureBHtmlPath(""))
+        step_widget(mut state, Msg.CaptureFixturePageB)
+        assert state.status_line.contains("CAPTURE ERROR")
+
+        let pxl: Vec<u8> = []
+        for _ in 0..4u64 { pxl.push(0); pxl.push(128); pxl.push(255); pxl.push(255) }
+        let img = image.Image { w: 2, h: 2, pixels: pxl }
+        std.sys.Fs.write("a.png", image.png_encode(img)?)?
+        std.sys.Fs.write("a.bmp", image.bmp_encode(img)?)?
+        step_widget(mut state, Msg.SetVisualAPath("a.png"))
+        step_widget(mut state, Msg.SetVisualBPath("a.bmp"))
+        step_widget(mut state, Msg.SetDiffOutPath("overlay_eq.png"))
+        step_widget(mut state, Msg.RunVisualDiff)
+        assert state.visual_has_result
+        assert state.visual_result_pct == 100
+        assert std.sys.Fs.exists("overlay_eq.png")?
+        step_widget(mut state, Msg.RecordVisualParity)
+        assert state.project.checks.len() == 1
+
+        // 4b. Mismatched sub-region writes overlay PNG and reports exact bbox
+        let pxa: Vec<u8> = []
+        let pxb: Vec<u8> = []
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                pxa.push(10); pxa.push(20); pxa.push(30); pxa.push(255)
+                if x >= 1 && x <= 2 && y >= 1 && y <= 2 {
+                    pxb.push(220); pxb.push(220); pxb.push(220); pxb.push(255)
+                } else {
+                    pxb.push(10); pxb.push(20); pxb.push(30); pxb.push(255)
+                }
+            }
+        }
+        std.sys.Fs.write("sub_a.png", image.png_encode(image.Image { w: 4, h: 4, pixels: pxa })?)?
+        std.sys.Fs.write("sub_b.png", image.png_encode(image.Image { w: 4, h: 4, pixels: pxb })?)?
+        step_widget(mut state, Msg.SetVisualAPath("sub_a.png"))
+        step_widget(mut state, Msg.SetVisualBPath("sub_b.png"))
+        step_widget(mut state, Msg.SetDiffOutPath("overlay_sub.png"))
+        step_widget(mut state, Msg.RunVisualDiff)
+        assert state.visual_result_pct == 75
+        assert state.visual_result_detail.contains("bbox=(1,1)-(2,2)")
+        assert state.status_line.contains("overlay_sub.png")
+        assert std.sys.Fs.exists("overlay_sub.png")?
+
+        // 5. Upstream panel report visibility
+        step_widget(mut state, Msg.SelectTab(ActiveTab.Upstream))
+        let up = upstream.default_state()
+        upstream.seed_cursor(mut up, upstream.REPO_REA, "ecf9411a867f8360f162fd909caee0c0b4104a00", "2026-12-30T12:10:26Z")
+        upstream.seed_cursor(mut up, upstream.REPO_CRAFT, "6862b13236a1d76e51caa44f3ee2aae00bc0d15f", "2026-12-30T12:10:26Z")
+        std.sys.write_text("temp-upstream.json", upstream.save_state_json(up))?
+        step_widget(mut state, Msg.SetUpstreamStatePath("temp-upstream.json"))
+        step_widget(mut state, Msg.UpstreamRefresh)
+        assert state.upstream_state.repos.len() == 2
+
+        // 6. Clean quit stops polling
+        step_widget(mut state, Msg.Quit)
+        assert state.quitting
+        assert !state.upstream_checking
+    }
+}
+
+test "conversion discovery state" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, SmBridge } {
+        let state = load_or_init("conv-test.json", "conv-test.sqlite")
+        step_widget(mut state, Msg.SelectTab(ActiveTab.Conversion))
+        step_widget(mut state, Msg.DiscoverConversionSources)
+        assert state.conversion_summary.contains("Enter a local source directory")
+        std.sys.write_text("conversion-example.ts", "export const sample = 1;")?
+        step_widget(mut state, Msg.SetConversionRoot("."))
+        step_widget(mut state, Msg.DiscoverConversionSources)
+        assert state.conversion_summary.contains("candidate paths")
+        assert !state.conversion_paths.is_empty()
+        step_widget(mut state, Msg.SetConversionFile("conversion-example.ts"))
+        step_widget(mut state, Msg.SetConversionTarget("Example"))
+        step_widget(mut state, Msg.SetConversionRevision("v1"))
+        step_widget(mut state, Msg.SetConversionOutput("conversion-packet.json"))
+        step_widget(mut state, Msg.ExportConversionPacket)
+        assert state.conversion_summary.contains("Created partial single-file packet")
+        let original = std.sys.Fs.read_text("conversion-packet.json")?
+        step_widget(mut state, Msg.ExportConversionPacket)
+        assert state.conversion_summary.contains("Existing outputs are not overwritten")
+        assert std.sys.Fs.read_text("conversion-packet.json")? == original
+        step_widget(mut state, Msg.SetConversionHandoff("conversion-handoff.json"))
+        step_widget(mut state, Msg.ExportConversionHandoff)
+        assert state.conversion_summary.contains("Created review handoff")
+        let handoff = std.sys.Fs.read_text("conversion-handoff.json")?
+        assert handoff.contains("conversion-example.ts")
+        step_widget(mut state, Msg.ExportConversionHandoff)
+        assert state.conversion_summary.contains("Existing outputs are not overwritten")
+        assert std.sys.Fs.read_text("conversion-handoff.json")? == handoff
+    }
+}

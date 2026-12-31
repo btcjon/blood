@@ -1,0 +1,22 @@
+Package {
+    name: "blood_pi"
+    version: "0.1.0"
+    entry: "blood_pi.main"
+    ffi: Ffi {
+        symbols: [
+            "bc_spawn",
+            "bc_read_fd",
+            "bc_write_fd",
+            "bc_close_fd",
+            "bc_kill_wait",
+            "bc_poll_exit",
+            "bc_getcwd",
+            "bc_realpath",
+            "bc_exec",
+            "bc_tail", "bc_color", "bc_now_ms", "bc_kv_set", "bc_kv_get", "bc_keep", "bc_forget", "bc_listen", "bc_await_redirect"
+        ]
+        common: Link {
+            c_sources: ["c_src/stdio_proc.c"]
+        }
+    }
+}

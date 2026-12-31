@@ -1,0 +1,104 @@
+namespace blood_pi
+
+// Path globs: `*` and `?` stay inside one folder, `**` crosses folders,
+// `[...]` is a character class and `{a,b}` a choice.
+
+fn expand_braces(pattern: str) -> Vec<str> {
+    let open = pattern.find("{") catch { NotFound { .. } => return [pattern.clone()] }
+    let depth: u64 = 0
+    let cuts: Vec<u64> = []
+    let close: u64 = 0
+    for i in open..pattern.len() {
+        let c = pattern.byte(i)
+        if c == 123 { depth += 1 }
+        if c == 44 && depth == 1 { cuts.push(i) }
+        if c == 125 {
+            depth -= 1
+            if depth == 0 { close = i; break }
+        }
+    }
+    if close == 0 || cuts.is_empty() { return [pattern.clone()] }
+    cuts.push(close)
+    let out: Vec<str> = []
+    let start = open + 1
+    for cut in cuts {
+        let one = "${pattern[0..open]}${pattern[start..cut]}${pattern[(close + 1)..pattern.len()]}"
+        for p in expand_braces(one) { out.push(p.clone()) }
+        start = cut + 1
+    }
+    out
+}
+
+fn class_end(pattern: str, at: u64) -> u64 {
+    let i = at + 1
+    if i < pattern.len() && (pattern.byte(i) == 33 || pattern.byte(i) == 94) { i += 1 }
+    if i < pattern.len() && pattern.byte(i) == 93 { i += 1 }
+    while i < pattern.len() {
+        if pattern.byte(i) == 93 { return i }
+        i += 1
+    }
+    0
+}
+
+fn in_class(pattern: str, at: u64, end: u64, c: u8) -> bool {
+    let i = at + 1
+    let negated = pattern.byte(i) == 33 || pattern.byte(i) == 94
+    if negated { i += 1 }
+    let hit = false
+    while i < end {
+        if i + 2 < end && pattern.byte(i + 1) == 45 {
+            if c >= pattern.byte(i) && c <= pattern.byte(i + 2) { hit = true }
+            i += 3
+        } else {
+            if c == pattern.byte(i) { hit = true }
+            i += 1
+        }
+    }
+    hit != negated
+}
+
+fn glob_at(pattern: str, pi: u64, text: str, ti: u64) -> bool {
+    if pi == pattern.len() { return ti == text.len() }
+    let c = pattern.byte(pi)
+    if c == 42 {
+        if pi + 1 < pattern.len() && pattern.byte(pi + 1) == 42 {
+            let rest = pi + 2
+            // "**/" also matches no folder at all.
+            if rest < pattern.len() && pattern.byte(rest) == 47 {
+                if glob_at(pattern, rest + 1, text, ti) { return true }
+                for k in ti..text.len() {
+                    if text.byte(k) == 47 && glob_at(pattern, rest + 1, text, k + 1) { return true }
+                }
+                return false
+            }
+            for k in ti..(text.len() + 1) {
+                if glob_at(pattern, rest, text, k) { return true }
+            }
+            return false
+        }
+        let k = ti
+        while true {
+            if glob_at(pattern, pi + 1, text, k) { return true }
+            if k == text.len() || text.byte(k) == 47 { return false }
+            k += 1
+        }
+    }
+    if ti == text.len() { return false }
+    let t = text.byte(ti)
+    if c == 63 { return t != 47 && glob_at(pattern, pi + 1, text, ti + 1) }
+    if c == 91 {
+        let end = class_end(pattern, pi)
+        if end > 0 { return t != 47 && in_class(pattern, pi, end, t) && glob_at(pattern, end + 1, text, ti + 1) }
+    }
+    if c == 92 && pi + 1 < pattern.len() {
+        return t == pattern.byte(pi + 1) && glob_at(pattern, pi + 2, text, ti + 1)
+    }
+    t == c && glob_at(pattern, pi + 1, text, ti + 1)
+}
+
+pub fn path_glob(pattern: str, path: str) -> bool {
+    for p in expand_braces(pattern) {
+        if glob_at(p, 0, path, 0) { return true }
+    }
+    false
+}

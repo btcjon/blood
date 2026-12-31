@@ -1,0 +1,49 @@
+namespace t3_desktop
+
+// Favourite and hidden models, one "provider/model" per line in the state folder.
+
+fn model_key(pid: str, id: str) -> str { "$pid/$id" }
+
+fn load_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for line in read_text_quiet(path).lines() {
+        if line.trim().len() > 0 { out.push(line.trim().clone()) }
+    }
+    out
+}
+
+/// Adds or removes one entry and returns the new list.
+fn flip(items: Vec<str>, key: str) -> Vec<str> {
+    if listed(items.clone(), key.clone()) { return without(items, key) }
+    let next = items.clone()
+    next.push(key.clone())
+    next
+}
+
+fn join_lines(items: Vec<str>) -> str {
+    let text = ""
+    for item in items { text = "$text$item\n" }
+    text
+}
+
+/// Favourites first, then the rest; hidden models only when asked for.
+fn arranged_models(models: Vec<str>, pid: str, favs: Vec<str>, hidden: Vec<str>, show_hidden: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for want_fav in [true, false] {
+        for i in 0..models.len() {
+            let key = model_key(pid.clone(), models[i].clone())
+            if listed(favs.clone(), key.clone()) != want_fav { continue }
+            if !show_hidden && listed(hidden.clone(), key) { continue }
+            out.push(models[i].clone())
+        }
+    }
+    out
+}
+
+fn hidden_count(models: Vec<str>, pid: str, hidden: Vec<str>) -> u64 {
+    let n = 0u64
+    for i in 0..models.len() {
+        if listed(hidden.clone(), model_key(pid.clone(), models[i].clone())) { n = n + 1 }
+    }
+    n
+}

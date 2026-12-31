@@ -1,0 +1,515 @@
+namespace core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnalysisMode {
+    CleanRoom,
+    Deep,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WorkflowPhase {
+    Study,
+    Build,
+    Check,
+    Ready,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ToolOrigin {
+    Rea,
+    CraftAnything,
+    Unified,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Confidence {
+    Observed,
+    Inferred,
+    Unknown,
+}
+
+@derive(std.Json)
+pub struct ToolSpec {
+    name: str,
+    toolset: str,
+    origin: ToolOrigin,
+    requires_deep: bool,
+    summary: str,
+}
+
+@derive(std.Json)
+pub struct EvidenceItem {
+    id: u64,
+    source_tool: str,
+    confidence: Confidence,
+    observation: str,
+    limitation: str,
+}
+
+@derive(std.Json)
+pub struct UnknownItem {
+    id: u64,
+    question: str,
+    resolved: bool,
+}
+
+@derive(std.Json)
+pub struct ParityCheck {
+    dimension: str,
+    score_pct: u64,
+    detail: str,
+}
+
+@derive(std.Json)
+pub struct VisualTokens {
+    name: str,
+    viewport_width: u64,
+    viewport_height: u64,
+    primary_color: str,
+    bg_color: str,
+    font_family: str,
+    base_font_px: u64,
+    spacing_unit_px: u64,
+    header_height_px: u64,
+    column_count: u64,
+}
+
+@derive(std.Json)
+pub struct ProjectSnapshot {
+    schema_version: u64,
+    target: str,
+    mode: AnalysisMode,
+    phase: WorkflowPhase,
+    next_id: u64,
+    evidence: Vec<EvidenceItem>,
+    unknowns: Vec<UnknownItem>,
+    checks: Vec<ParityCheck>,
+}
+
+pub struct GateBlocked {
+    tool: str,
+    reason: str,
+}
+
+pub struct SnapshotError {
+    message: str,
+}
+
+pub const SCHEMA_VERSION: u64 = 1
+
+pub fn check_tool_allowed(mode: AnalysisMode, spec: ToolSpec) -> bool {
+    match mode {
+        AnalysisMode.Deep => true,
+        AnalysisMode.CleanRoom => !spec.requires_deep,
+    }
+}
+
+pub fn gate_tool(mode: AnalysisMode, spec: ToolSpec) fails { GateBlocked } {
+    if !check_tool_allowed(mode, spec) {
+        fail GateBlocked {
+            tool: spec.name.clone(),
+            reason: "Refused in CleanRoom mode. Pass --deep to inspect authorized target internals.",
+        }
+    }
+}
+
+pub fn advance_phase(phase: WorkflowPhase) -> WorkflowPhase {
+    match phase {
+        WorkflowPhase.Study => WorkflowPhase.Build,
+        WorkflowPhase.Build => WorkflowPhase.Check,
+        WorkflowPhase.Check => WorkflowPhase.Ready,
+        WorkflowPhase.Ready => WorkflowPhase.Ready,
+    }
+}
+
+pub fn phase_name(phase: WorkflowPhase) -> str {
+    match phase {
+        WorkflowPhase.Study => "Study",
+        WorkflowPhase.Build => "Build",
+        WorkflowPhase.Check => "Check",
+        WorkflowPhase.Ready => "Ready",
+    }
+}
+
+pub fn mode_name(mode: AnalysisMode) -> str {
+    match mode {
+        AnalysisMode.CleanRoom => "clean-room",
+        AnalysisMode.Deep => "deep",
+    }
+}
+
+pub fn origin_name(origin: ToolOrigin) -> str {
+    match origin {
+        ToolOrigin.Rea => "REA",
+        ToolOrigin.CraftAnything => "Craft Anything",
+        ToolOrigin.Unified => "Unified",
+    }
+}
+
+pub fn confidence_name(c: Confidence) -> str {
+    match c {
+        Confidence.Observed => "observed",
+        Confidence.Inferred => "inferred",
+        Confidence.Unknown => "unknown",
+    }
+}
+
+pub fn init_project(target: str, mode: AnalysisMode) -> ProjectSnapshot {
+    ProjectSnapshot {
+        schema_version: SCHEMA_VERSION,
+        target: target.clone(),
+        mode: mode,
+        phase: WorkflowPhase.Study,
+        next_id: 1u64,
+        evidence: [],
+        unknowns: [],
+        checks: [],
+    }
+}
+
+pub fn validate_snapshot(s: ProjectSnapshot) fails { SnapshotError } {
+    if s.schema_version != SCHEMA_VERSION {
+        fail SnapshotError {
+            message: "Unsupported schema_version: ${s.schema_version} (expected ${SCHEMA_VERSION})",
+        }
+    }
+    if s.target.trim().is_empty() {
+        fail SnapshotError {
+            message: "Snapshot target cannot be empty.",
+        }
+    }
+    if s.next_id == 0 {
+        fail SnapshotError {
+            message: "Snapshot next_id must be >= 1.",
+        }
+    }
+    for i in 0..s.checks.len() {
+        if s.checks[i].score_pct > 100 {
+            fail SnapshotError {
+                message: "Parity check '${s.checks[i].dimension}' score_pct out of range: ${s.checks[i].score_pct}",
+            }
+        }
+    }
+}
+
+pub fn record_evidence(
+    mut p: ProjectSnapshot,
+    source_tool: str,
+    confidence: Confidence,
+    observation: str,
+    limitation: str,
+) -> u64 {
+    let id = p.next_id
+    p.next_id = p.next_id + 1
+    p.evidence.push(EvidenceItem {
+        id: id,
+        source_tool: source_tool.clone(),
+        confidence: confidence,
+        observation: observation.clone(),
+        limitation: limitation.clone(),
+    })
+    id
+}
+
+pub fn add_unknown(mut p: ProjectSnapshot, question: str) -> u64 {
+    let id = p.next_id
+    p.next_id = p.next_id + 1
+    p.unknowns.push(UnknownItem {
+        id: id,
+        question: question.clone(),
+        resolved: false,
+    })
+    id
+}
+
+pub fn resolve_unknown(mut p: ProjectSnapshot, id: u64) -> bool {
+    let found = false
+    for i in 0..p.unknowns.len() {
+        if p.unknowns[i].id == id {
+            p.unknowns[i].resolved = true
+            found = true
+        }
+    }
+    found
+}
+
+pub fn open_unknown_count(p: ProjectSnapshot) -> u64 {
+    let count = 0u64
+    for i in 0..p.unknowns.len() {
+        if !p.unknowns[i].resolved {
+            count = count + 1
+        }
+    }
+    count
+}
+
+pub fn record_parity_check(mut p: ProjectSnapshot, dimension: str, score_pct: u64, detail: str) {
+    let clamped = if score_pct > 100 { 100u64 } else { score_pct }
+    p.checks.push(ParityCheck {
+        dimension: dimension.clone(),
+        score_pct: clamped,
+        detail: detail.clone(),
+    })
+}
+
+pub fn compute_parity_pct(p: ProjectSnapshot) -> u64 {
+    if p.checks.is_empty() {
+        return 0u64
+    }
+    let total = 0u64
+    for i in 0..p.checks.len() {
+        total = total + p.checks[i].score_pct
+    }
+    total / p.checks.len()
+}
+
+pub fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn compare_visual_tokens(a: VisualTokens, b: VisualTokens) -> Vec<ParityCheck> {
+    let layout_pen = abs_diff(a.column_count, b.column_count) * 20
+        + if abs_diff(a.header_height_px, b.header_height_px) > 4 { 15u64 } else { abs_diff(a.header_height_px, b.header_height_px) * 2 }
+        + if abs_diff(a.viewport_width, b.viewport_width) > 0 { 10u64 } else { 0u64 }
+    let layout_score = if layout_pen >= 100 { 0u64 } else { 100 - layout_pen }
+    let layout_detail = "cols ${a.column_count} vs ${b.column_count}, header ${a.header_height_px}px vs ${b.header_height_px}px, viewport ${a.viewport_width}x${a.viewport_height} vs ${b.viewport_width}x${b.viewport_height}"
+
+    let color_score = (if a.primary_color == b.primary_color { 50u64 } else { 0u64 })
+        + (if a.bg_color == b.bg_color { 50u64 } else { 0u64 })
+    let color_detail = "primary ${a.primary_color} vs ${b.primary_color}, bg ${a.bg_color} vs ${b.bg_color}"
+
+    let type_score = (if a.font_family == b.font_family { 50u64 } else { 0u64 })
+        + (if a.base_font_px == b.base_font_px { 50u64 } else {
+            let d = abs_diff(a.base_font_px, b.base_font_px) * 10
+            if d >= 50 { 0u64 } else { 50 - d }
+        })
+    let type_detail = "font '${a.font_family}' ${a.base_font_px}px vs '${b.font_family}' ${b.base_font_px}px"
+
+    let spacing_pen = abs_diff(a.spacing_unit_px, b.spacing_unit_px) * 15
+    let spacing_score = if spacing_pen >= 100 { 0u64 } else { 100 - spacing_pen }
+    let spacing_detail = "unit ${a.spacing_unit_px}px vs ${b.spacing_unit_px}px"
+
+    [
+        ParityCheck { dimension: "layout", score_pct: layout_score, detail: layout_detail },
+        ParityCheck { dimension: "colors", score_pct: color_score, detail: color_detail },
+        ParityCheck { dimension: "typography", score_pct: type_score, detail: type_detail },
+        ParityCheck { dimension: "spacing", score_pct: spacing_score, detail: spacing_detail },
+    ]
+}
+
+pub fn unified_catalog() -> Vec<ToolSpec> {
+    [
+        // Core & Evidence (REA + Craft Anything)
+        ToolSpec { name: "evidence.record", toolset: "core", origin: ToolOrigin.Rea, requires_deep: false, summary: "Record an observation with confidence and explicit limitations." },
+        ToolSpec { name: "evidence.export", toolset: "core", origin: ToolOrigin.Rea, requires_deep: false, summary: "Export collected evidence and unknowns as a portable JSON snapshot." },
+        ToolSpec { name: "evidence.import", toolset: "core", origin: ToolOrigin.Unified, requires_deep: false, summary: "Validate and import a portable JSON evidence snapshot." },
+        ToolSpec { name: "evidence.report_markdown", toolset: "core", origin: ToolOrigin.Unified, requires_deep: false, summary: "Render collected evidence, unknowns, and parity checks as a Markdown report." },
+        ToolSpec { name: "unknowns.list", toolset: "core", origin: ToolOrigin.Unified, requires_deep: false, summary: "List open questions and coverage gaps for the current target." },
+        ToolSpec { name: "unknowns.add", toolset: "core", origin: ToolOrigin.Unified, requires_deep: false, summary: "Record an open unknown question to track during study." },
+        ToolSpec { name: "unknowns.resolve", toolset: "core", origin: ToolOrigin.Unified, requires_deep: false, summary: "Mark a tracked unknown question as resolved." },
+        ToolSpec { name: "settings.set_mode", toolset: "core", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Switch between clean-room (default) and deep inspection mode." },
+        // Workflow & Workbench
+        ToolSpec { name: "workflow.status", toolset: "workflow", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Inspect current Study -> Build -> Check -> Ready phase and parity score." },
+        ToolSpec { name: "workflow.advance", toolset: "workflow", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Advance the project workflow to the next phase." },
+        ToolSpec { name: "workbench.summary", toolset: "workbench", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Render the manual CLI workbench summary of evidence, unknowns, and parity checks." },
+        // Registry & Search
+        ToolSpec { name: "tools.search", toolset: "registry", origin: ToolOrigin.Unified, requires_deep: false, summary: "Search unified tools by name, toolset, or summary." },
+        // Clean-room Web & Visual Comparison
+        ToolSpec { name: "web.visual_snapshot", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Capture visible layout, typography, colors, and spacing metadata." },
+        ToolSpec { name: "visual.compare", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Compare two local visual token fixtures across layout, colors, typography, and spacing." },
+        ToolSpec { name: "visual.compare_images", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Compare two local PNG/BMP images with exact RGBA8 pixel diff, bounding box, and optional overlay PNG." },
+        ToolSpec { name: "web.js_bundle_inspect", toolset: "web", origin: ToolOrigin.Rea, requires_deep: true, summary: "Inspect client-side JavaScript module metadata for authorized targets." },
+        // Ordinary Read-Only Format Metadata
+        ToolSpec { name: "format.inspect_headers", toolset: "formats", origin: ToolOrigin.Unified, requires_deep: true, summary: "Read binary/container format headers and metadata (ELF, Mach-O, PE, WASM, SQLite, ZIP, PNG)." },
+        ToolSpec { name: "archive.list_entries", toolset: "archives", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "List ordinary archive metadata for ZIP/APK/JAR containers without extraction." },
+        ToolSpec { name: "native.sections", toolset: "native", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Read ordinary section headers and metadata of authorized ELF, Mach-O, or PE files." },
+        ToolSpec { name: "native.symbols", toolset: "native", origin: ToolOrigin.Unified, requires_deep: true, summary: "Read exported metadata names when present in authorized artifacts." },
+        ToolSpec { name: "dotnet.metadata", toolset: "dotnet", origin: ToolOrigin.Unified, requires_deep: true, summary: "Inspect ordinary .NET assembly header metadata." },
+        ToolSpec { name: "java.class_info", toolset: "java", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect JVM class header version metadata." },
+        ToolSpec { name: "android.manifest", toolset: "android", origin: ToolOrigin.Unified, requires_deep: true, summary: "Inspect Android package metadata." },
+        ToolSpec { name: "apple.bundle_info", toolset: "apple", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect Apple app bundle metadata." },
+        ToolSpec { name: "electron.asar_inspect", toolset: "electron", origin: ToolOrigin.Unified, requires_deep: true, summary: "Inspect Electron package metadata." },
+        ToolSpec { name: "wasm.inspect_module", toolset: "wasm", origin: ToolOrigin.Unified, requires_deep: true, summary: "Read WebAssembly header and section ID metadata." },
+        ToolSpec { name: "db.sqlite_schema", toolset: "databases", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect SQLite header metadata (page size, version)." },
+        ToolSpec { name: "net.capture_summary", toolset: "network", origin: ToolOrigin.Unified, requires_deep: true, summary: "Summarize authorized capture metadata." },
+        ToolSpec { name: "firmware.regions", toolset: "firmware", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Identify container boundaries in authorized firmware files." },
+        ToolSpec { name: "games.asset_catalog", toolset: "games", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Catalog resource container formats in authorized game assets." },
+        ToolSpec { name: "media.header_info", toolset: "media", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Read ordinary image dimensions and metadata (e.g. PNG IHDR)." },
+        ToolSpec { name: "provider.bridge_query", toolset: "providers", origin: ToolOrigin.Rea, requires_deep: true, summary: "Bridge hook for external read-only analysis providers configured by the user." },
+        ToolSpec { name: "agent.setup", toolset: "agents", origin: ToolOrigin.Unified, requires_deep: false, summary: "Generate MCP client configuration snippet for local stdio usage." },
+    ]
+}
+
+pub fn find_tool(name: str) -> Option<ToolSpec> {
+    let catalog = unified_catalog()
+    for i in 0..catalog.len() {
+        if catalog[i].name == name {
+            return .Some(catalog[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn filter_tools(toolset_filter: str, query: str) -> Vec<ToolSpec> {
+    let catalog = unified_catalog()
+    let out: Vec<ToolSpec> = []
+    for i in 0..catalog.len() {
+        let spec = catalog[i]
+        let ts_ok = toolset_filter.is_empty() || spec.toolset == toolset_filter
+        let q_ok = query.is_empty()
+            || spec.name.contains(query)
+            || spec.toolset.contains(query)
+            || spec.summary.contains(query)
+        if ts_ok && q_ok {
+            out.push(spec.clone())
+        }
+    }
+    out
+}
+
+pub fn render_workbench(p: ProjectSnapshot) -> str {
+    let out = "=== blood-rea-craft Manual Workbench ===\n"
+    out.push("target:   ${p.target}\n")
+    out.push("mode:     ${mode_name(p.mode)}\n")
+    out.push("phase:    ${phase_name(p.phase)} (Study -> Build -> Check -> Ready)\n")
+    out.push("parity:   ${compute_parity_pct(p)}%\n")
+    out.push("evidence: ${p.evidence.len()} | open unknowns: ${open_unknown_count(p)} | checks: ${p.checks.len()}\n")
+
+    out.push("\nEvidence:\n")
+    if p.evidence.is_empty() {
+        out.push("  (none)\n")
+    } else {
+        for i in 0..p.evidence.len() {
+            let e = p.evidence[i]
+            out.push("  #${e.id} [${confidence_name(e.confidence)}] (${e.source_tool}) ${e.observation}\n")
+            if !e.limitation.is_empty() {
+                out.push("       limitation: ${e.limitation}\n")
+            }
+        }
+    }
+
+    out.push("\nUnknowns:\n")
+    if p.unknowns.is_empty() {
+        out.push("  (none)\n")
+    } else {
+        for i in 0..p.unknowns.len() {
+            let u = p.unknowns[i]
+            let tag = if u.resolved { "DONE" } else { "OPEN" }
+            out.push("  #${u.id} [${tag}] ${u.question}\n")
+        }
+    }
+
+    out.push("\nParity Checks:\n")
+    if p.checks.is_empty() {
+        out.push("  (none)\n")
+    } else {
+        for i in 0..p.checks.len() {
+            let c = p.checks[i]
+            out.push("  ${c.dimension}: ${c.score_pct}% (${c.detail})\n")
+        }
+    }
+    out
+}
+
+pub fn render_markdown_report(p: ProjectSnapshot) -> str {
+    let out = "# Evidence Report — ${p.target}\n\n"
+    out.push("- **Mode**: `${mode_name(p.mode)}`\n")
+    out.push("- **Phase**: `${phase_name(p.phase)}`\n")
+    out.push("- **Parity**: `${compute_parity_pct(p)}%`\n")
+    out.push("- **Summary**: ${p.evidence.len()} evidence, ${open_unknown_count(p)} open / ${p.unknowns.len()} total unknowns, ${p.checks.len()} parity check(s)\n\n")
+
+    out.push("## Evidence\n\n")
+    if p.evidence.is_empty() {
+        out.push("_(none recorded)_\n\n")
+    } else {
+        for i in 0..p.evidence.len() {
+            let e = p.evidence[i]
+            out.push("- **#${e.id}** [`${confidence_name(e.confidence)}`] (`${e.source_tool}`): ${e.observation}\n")
+            if !e.limitation.is_empty() {
+                out.push("  - Limitation: ${e.limitation}\n")
+            }
+        }
+        out.push("\n")
+    }
+
+    out.push("## Unknowns\n\n")
+    if p.unknowns.is_empty() {
+        out.push("_(none tracked)_\n\n")
+    } else {
+        for i in 0..p.unknowns.len() {
+            let u = p.unknowns[i]
+            let box_mark = if u.resolved { "x" } else { " " }
+            out.push("- [${box_mark}] **#${u.id}**: ${u.question}\n")
+        }
+        out.push("\n")
+    }
+
+    out.push("## Parity Checks\n\n")
+    if p.checks.is_empty() {
+        out.push("_(none recorded)_\n")
+    } else {
+        for i in 0..p.checks.len() {
+            let c = p.checks[i]
+            out.push("- **${c.dimension}**: ${c.score_pct}% — ${c.detail}\n")
+        }
+    }
+    out
+}
+
+test "core snapshot validation and lifecycle" {
+    let p = init_project("owned-fixture", AnalysisMode.CleanRoom)
+    validate_snapshot(p)?
+    let e = record_evidence(mut p, "web.visual_snapshot", Confidence.Observed, "2-column grid", "Desktop only")
+    assert e == 1
+    let u = add_unknown(mut p, "Mobile breakpoint?")
+    assert open_unknown_count(p) == 1
+    assert resolve_unknown(mut p, u)
+    assert open_unknown_count(p) == 0
+    record_parity_check(mut p, "layout", 90, "ok")
+    record_parity_check(mut p, "colors", 70, "drift")
+    assert compute_parity_pct(p) == 80
+    p.phase = advance_phase(p.phase)
+    assert phase_name(p.phase) == "Build"
+    let wb = render_workbench(p)
+    assert wb.contains("owned-fixture")
+    assert wb.contains("80%")
+
+    let md = render_markdown_report(p)
+    assert md.contains("# Evidence Report — owned-fixture")
+    assert md.contains("Limitation: Desktop only")
+    assert md.contains("- [x] **#2**: Mobile breakpoint?")
+    assert md.contains("**layout**: 90%")
+}
+
+test "core clean-room gate and visual comparison" {
+    let cat = unified_catalog()
+    let allowed = 0u64
+    let deep_only = 0u64
+    for i in 0..cat.len() {
+        if check_tool_allowed(AnalysisMode.CleanRoom, cat[i]) {
+            allowed = allowed + 1
+        } else {
+            deep_only = deep_only + 1
+        }
+        assert check_tool_allowed(AnalysisMode.Deep, cat[i])
+    }
+    assert allowed > 0
+    assert deep_only > 0
+
+    let a = VisualTokens {
+        name: "a", viewport_width: 1280, viewport_height: 800,
+        primary_color: "#2563eb", bg_color: "#ffffff", font_family: "Inter",
+        base_font_px: 16, spacing_unit_px: 8, header_height_px: 64, column_count: 2,
+    }
+    let b = VisualTokens {
+        name: "b", viewport_width: 1280, viewport_height: 800,
+        primary_color: "#2563eb", bg_color: "#f8fafc", font_family: "Inter",
+        base_font_px: 16, spacing_unit_px: 8, header_height_px: 64, column_count: 2,
+    }
+    let checks = compare_visual_tokens(a, b)
+    assert checks.len() == 4
+    assert checks[0].score_pct == 100
+    assert checks[1].score_pct == 50
+    assert checks[2].score_pct == 100
+    assert checks[3].score_pct == 100
+}

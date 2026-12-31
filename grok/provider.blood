@@ -1,0 +1,1326 @@
+namespace blood_pi
+
+pub fn load_auth_key(home: str, provider: str) -> str needs { std.sys.Fs } {
+    if home.is_empty() {
+        return ""
+    }
+    let path = std.path.join(home, ".pi/agent/auth.json")
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return ""
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ""
+    }
+    let entry = doc.get_view(provider)
+    let .Some(v) = entry else { return "" }
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    json_str_field(v, "key")
+}
+
+pub const GROK_PROXY: str = "https://cli-chat-proxy.grok.com/v1"
+pub const GROK_DEFAULT_MODEL: str = "grok-4.7"
+
+// The login `grok login` saved. Read at run time, never written or printed.
+pub fn load_grok_login(home: str) -> str needs { std.sys.Fs } {
+    if home.is_empty() { return "" }
+    let raw = std.sys.Fs.read_text(std.path.join(home, ".grok/auth.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return ""
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ""
+    }
+    grok_token(doc)
+}
+
+pub fn grok_token(doc: std.json.Value) -> str {
+    // Entries are keyed "<issuer>::<client>"; only xAI's own issuer counts.
+    if doc is .Object { keys, values } {
+        let i = 0u64
+        while i < keys.len() {
+            if keys[i].starts_with("https://auth.x.ai::") {
+                return json_str_field(values[i], "key")
+            }
+            i = i + 1u64
+        }
+    }
+    ""
+}
+
+// The plan login goes only to xAI's proxy, or to a local test server.
+pub fn grok_base_allowed(url: str) -> bool {
+    url.starts_with("https://cli-chat-proxy.grok.com/") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+// What xAI's proxy expects of a client; the identifier says who is really asking.
+pub fn grok_headers(model: str, version: str) -> Vec<str> {
+    [
+        "X-XAI-Token-Auth: xai-grok-cli",
+        "x-authenticateresponse: authenticate-response",
+        "x-grok-client-identifier: blood-grok",
+        "x-grok-client-version: $version",
+        "x-grok-model-override: $model",
+    ]
+}
+
+// The proxy refuses old clients, so send the version of the installed grok.
+pub fn grok_version(home: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(home, ".grok/version.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return "1.0.104"
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return "1.0.104"
+    }
+    let v = json_str_field(doc, "version")
+    if v.is_empty() { "1.0.104" } else { v }
+}
+
+pub fn is_known_provider(name: str) -> bool {
+    match name {
+        "codex" | "grok" | "anthropic" | "openai" | "google" | "xai" | "openrouter" | "deepseek" | "groq" | "mistral" | "together" | "fireworks" | "cerebras" | "zai" | "zai-coding-cn" | "ollama" | "azure" | "azure-openai-responses" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" | "amazon-bedrock" | "local" => true,
+        _ => false,
+    }
+}
+
+pub fn detect_provider(
+    preferred_provider: str,
+    preferred_model: str,
+    preferred_base_url: str = "",
+    home: str = "",
+    preferred_codex_bin: str = "",
+    has_explicit_stream: bool = false,
+    offline: bool = false,
+) -> ProviderStatus needs { std.sys.Env, std.sys.Fs } {
+    let codex_bin = detect_codex_bin(preferred_codex_bin)
+    let has_codex = !codex_bin.is_empty()
+
+    let env_anthropic = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? load_auth_key(home, "anthropic")
+    let env_openai = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? load_auth_key(home, "openai")
+    let env_gemini = std.sys.Env.var_non_empty("GEMINI_API_KEY") ?? load_auth_key(home, "google")
+    let env_xai = std.sys.Env.var_non_empty("XAI_API_KEY") ?? load_auth_key(home, "xai")
+    let env_openrouter = std.sys.Env.var_non_empty("OPENROUTER_API_KEY") ?? load_auth_key(home, "openrouter")
+    let env_deepseek = std.sys.Env.var_non_empty("DEEPSEEK_API_KEY") ?? load_auth_key(home, "deepseek")
+    let env_groq = std.sys.Env.var_non_empty("GROQ_API_KEY") ?? load_auth_key(home, "groq")
+    let env_mistral = std.sys.Env.var_non_empty("MISTRAL_API_KEY") ?? load_auth_key(home, "mistral")
+    let env_together = std.sys.Env.var_non_empty("TOGETHER_API_KEY") ?? load_auth_key(home, "together")
+    let env_fireworks = std.sys.Env.var_non_empty("FIREWORKS_API_KEY") ?? load_auth_key(home, "fireworks")
+    let env_cerebras = std.sys.Env.var_non_empty("CEREBRAS_API_KEY") ?? load_auth_key(home, "cerebras")
+    let env_zai = std.sys.Env.var_non_empty("ZAI_API_KEY") ?? load_auth_key(home, "zai")
+    let env_zai_cn = std.sys.Env.var_non_empty("ZAI_CODING_CN_API_KEY") ?? load_auth_key(home, "zai-coding-cn")
+    let env_ollama = std.sys.Env.var_non_empty("OLLAMA_HOST") ?? ""
+    let env_openai_base = std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? ""
+
+    let grok_login = load_grok_login(home)
+    let has_grok = !grok_login.is_empty()
+    let has_anthropic = !env_anthropic.is_empty()
+    let has_openai = !env_openai.is_empty()
+    let has_gemini = !env_gemini.is_empty()
+    let has_xai = !env_xai.is_empty()
+    let has_openrouter = !env_openrouter.is_empty()
+    let has_deepseek = !env_deepseek.is_empty()
+    let has_groq = !env_groq.is_empty()
+    let has_mistral = !env_mistral.is_empty()
+    let has_together = !env_together.is_empty()
+    let has_fireworks = !env_fireworks.is_empty()
+    let has_cerebras = !env_cerebras.is_empty()
+    let has_zai = !env_zai.is_empty()
+    let has_zai_cn = !env_zai_cn.is_empty()
+    let has_ollama = !env_ollama.is_empty()
+
+    let has_azure = cloud_config("azure-openai-responses", home).has_key
+    let has_cf_workers = cloud_config("cloudflare-workers-ai", home).has_key
+    let has_bedrock = !(std.sys.Env.var_non_empty("AWS_BEARER_TOKEN_BEDROCK") ?? "").is_empty()
+
+    let provider = preferred_provider.clone()
+    if provider.is_empty() {
+        if offline {
+            provider = "local"
+        } else if has_explicit_stream {
+            provider = "openai"
+        } else if preferred_base_url.is_empty() && env_openai_base.is_empty() && auth_entry_type(home, "xai") == "oauth" {
+            // pi's xAI sign-in is renewable; the grok CLI's own xAI login is not renewed here.
+            provider = "xai"
+        } else if preferred_base_url.is_empty() && env_openai_base.is_empty() && has_grok {
+            provider = "grok"
+        } else if preferred_base_url.is_empty() && env_openai_base.is_empty() && has_codex {
+            // Prefer official codex app-server subscription provider for bare invocation.
+            provider = "codex"
+        } else if has_anthropic {
+            provider = "anthropic"
+        } else if has_openai {
+            provider = "openai"
+        } else if has_gemini {
+            provider = "google"
+        } else if has_xai {
+            provider = "xai"
+        } else if has_openrouter {
+            provider = "openrouter"
+        } else if has_deepseek {
+            provider = "deepseek"
+        } else if has_groq {
+            provider = "groq"
+        } else if has_mistral {
+            provider = "mistral"
+        } else if has_together {
+            provider = "together"
+        } else if has_fireworks {
+            provider = "fireworks"
+        } else if has_cerebras {
+            provider = "cerebras"
+        } else if has_zai {
+            provider = "zai"
+        } else if has_zai_cn {
+            provider = "zai-coding-cn"
+        } else if has_azure {
+            provider = "azure-openai-responses"
+        } else if has_cf_workers {
+            provider = "cloudflare-workers-ai"
+        } else if has_bedrock {
+            provider = "amazon-bedrock"
+        } else if has_ollama {
+            provider = "ollama"
+        } else {
+            provider = "local"
+        }
+    }
+
+    let model = preferred_model.clone()
+    if model.is_empty() {
+        model = match provider {
+            "codex" => "",
+            "grok" => GROK_DEFAULT_MODEL,
+            "anthropic" => "claude-sonnet-4-5",
+            "openai" => "gpt-5",
+            "google" => "gemini-2.5-pro",
+            "xai" => GROK_DEFAULT_MODEL,
+            "openrouter" => "anthropic/claude-sonnet-4.5",
+            "deepseek" => "deepseek-chat",
+            "groq" => "llama-3.3-70b-versatile",
+            "mistral" => "mistral-large-latest",
+            "together" => "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            "fireworks" => "accounts/fireworks/models/llama-v3p3-70b-instruct",
+            "cerebras" => "gpt-oss-120b",
+            "zai" | "zai-coding-cn" => "glm-5.4",
+            "ollama" => "qwen2.5-coder",
+            "azure" | "azure-openai-responses" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" | "amazon-bedrock" => cloud_default_model(provider),
+            _ => "blood-local",
+        }
+    }
+
+    let (api_key, has_key, key_var, default_base) = match provider {
+        "codex" => ("", has_codex, "codex app-server", ""),
+        "grok" => {
+            let allowed = preferred_base_url.is_empty() || grok_base_allowed(preferred_base_url)
+            (if allowed { grok_login } else { "" }, has_grok && allowed, "grok login", GROK_PROXY)
+        }
+        "anthropic" => (env_anthropic, has_anthropic, "ANTHROPIC_API_KEY", "https://api.anthropic.com"),
+        "openai" => {
+            let b = if !env_openai_base.is_empty() { env_openai_base } else { "https://api.openai.com" }
+            (env_openai, has_openai, "OPENAI_API_KEY", b)
+        }
+        "google" => (env_gemini, has_gemini, "GEMINI_API_KEY", "https://generativelanguage.googleapis.com"),
+        "xai" => (env_xai, has_xai, "XAI_API_KEY", "https://api.x.ai"),
+        "openrouter" => (env_openrouter, has_openrouter, "OPENROUTER_API_KEY", "https://openrouter.ai/api"),
+        "deepseek" => (env_deepseek, has_deepseek, "DEEPSEEK_API_KEY", "https://api.deepseek.com"),
+        "groq" => (env_groq, has_groq, "GROQ_API_KEY", "https://api.groq.com/openai"),
+        "mistral" => (env_mistral, has_mistral, "MISTRAL_API_KEY", "https://api.mistral.ai"),
+        "together" => (env_together, has_together, "TOGETHER_API_KEY", "https://api.together.xyz"),
+        "fireworks" => (env_fireworks, has_fireworks, "FIREWORKS_API_KEY", "https://api.fireworks.ai/inference"),
+        "cerebras" => (env_cerebras, has_cerebras, "CEREBRAS_API_KEY", "https://api.cerebras.ai"),
+        "zai" => (env_zai, has_zai, "ZAI_API_KEY", "https://api.z.ai/api/coding/paas/v4"),
+        "zai-coding-cn" => (env_zai_cn, has_zai_cn, "ZAI_CODING_CN_API_KEY", "https://open.bigmodel.cn/api/coding/paas/v4"),
+        "ollama" => {
+            let b = if !env_ollama.is_empty() { env_ollama } else { "http://localhost:11434" }
+            ("ollama", true, "OLLAMA_HOST", b)
+        }
+        "azure" | "azure-openai-responses" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" | "amazon-bedrock" => {
+            let c = cloud_config(provider, home)
+            // An explicit --base-url supplies the endpoint, so a key alone is enough.
+            let has = c.has_key || (!c.api_key.is_empty() && !preferred_base_url.is_empty())
+            (c.api_key, has, c.key_var, c.base_url)
+        }
+        _ => ("", false, "", ""),
+    }
+
+    let base_url = if !preferred_base_url.is_empty() {
+        preferred_base_url.clone()
+    } else {
+        default_base
+    }
+
+    if provider == "azure" || provider == "azure-openai-responses" {
+        model = azure_deployment(model, std.sys.Env.var_non_empty("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") ?? "")
+    }
+
+    ProviderStatus {
+        provider,
+        model,
+        api_key,
+        base_url,
+        has_api_key: has_key,
+        key_env_var: key_var,
+        codex_bin,
+    }
+}
+
+pub fn is_valid_thinking_level(level: str) -> bool {
+    let low = ascii_lower(level.trim())
+    low == "off" || low == "minimal" || low == "low" || low == "medium"
+        || low == "high" || low == "xhigh" || low == "max"
+}
+
+// Splits optional trailing `:<thinking>` shorthand (e.g. `codex/gpt-6.2-sol:high`)
+// without disturbing non-thinking colon tags (e.g. `ollama/qwen3-coder:7b`).
+pub fn split_model_thinking_suffix(spec: str) -> (str, str) {
+    let t = spec.trim()
+    let last_colon: u64 = t.len()
+    for i in 0..t.len() {
+        if t.byte(i) == 58 {
+            last_colon = i
+        }
+    }
+    if last_colon >= t.len() || last_colon == 0 || last_colon + 1 >= t.len() {
+        return (t, "")
+    }
+    let base = t[0..last_colon].trim()
+    let suffix = ascii_lower(t[(last_colon + 1)..t.len()].trim())
+    if !base.is_empty() && is_valid_thinking_level(suffix) {
+        (base, suffix)
+    } else {
+        (t, "")
+    }
+}
+
+pub fn parse_model_spec(spec: str, current_provider: str) -> (str, str) {
+    let t = spec.trim()
+    let idx = t.find("/") catch { NotFound { .. } => return (current_provider.clone(), t) }
+    let prov = t[0..idx].trim()
+    let mdl = t[(idx + 1)..t.len()].trim()
+    if prov.is_empty() {
+        (current_provider.clone(), mdl)
+    } else {
+        (prov, mdl)
+    }
+}
+
+pub fn resolve_effective_provider_model(
+    cli_provider: str,
+    cli_model: str,
+    settings_provider: str,
+    settings_model: str,
+) -> (str, str) {
+    let cp = cli_provider.trim()
+    let cm = cli_model.trim()
+    let sp = settings_provider.trim()
+    let sm = settings_model.trim()
+    let cp_low = ascii_lower(cp)
+    let sp_low = ascii_lower(sp)
+
+    let eff_provider = if !cp.is_empty() { cp.clone() } else { sp.clone() }
+
+    if !cm.is_empty() {
+        if cp.is_empty() && cm.contains("/") {
+            return parse_model_spec(cm, eff_provider)
+        }
+        return (eff_provider, cm)
+    }
+
+    if sm.is_empty() {
+        return (eff_provider, "")
+    }
+    if cp.is_empty() {
+        return (eff_provider, sm)
+    }
+    if !sp.is_empty() && sp_low == cp_low {
+        return (eff_provider, sm)
+    }
+    if sp.is_empty() {
+        let prefix = "$cp_low/"
+        if ascii_lower(sm).starts_with(prefix) && sm.len() > prefix.len() {
+            return (eff_provider, sm[prefix.len()..sm.len()].trim())
+        }
+    }
+    // Explicit CLI provider differs from settings provider (or settings model has unknown owner):
+    // do not inherit an incompatible default model.
+    (eff_provider, "")
+}
+
+pub fn estimate_tokens(text: str) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    (text.len() + 3) / 4
+}
+
+pub fn anthropic_thinking_budget(effort: str) -> u64 {
+    match ascii_lower(effort.trim()) {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 4096,
+        "high" => 8192,
+        "xhigh" => 12288,
+        "max" => 16384,
+        _ => 0,
+    }
+}
+
+pub fn gemini_thinking_budget(effort: str) -> i64 {
+    match ascii_lower(effort.trim()) {
+        "off" => 0,
+        "minimal" => 512,
+        "low" => 1024,
+        "medium" => 4096,
+        "high" => 8192,
+        "xhigh" => 12288,
+        "max" => 16384,
+        _ => -1,
+    }
+}
+
+pub fn build_anthropic_payload(s: AppState, active: [Message], stream: bool = true) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, s.model)
+    let budget = anthropic_thinking_budget(s.reasoning_effort)
+    let max_tokens: u64 = if budget > 0 { budget + 4096 } else { 4096 }
+    b.push_str(",\"max_tokens\":$max_tokens")
+    if budget > 0 {
+        b.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$budget}")
+    }
+    b.push_str(",\"stream\":")
+    b.push_str(if stream { "true" } else { "false" })
+    b.push_str(",\"system\":")
+    std.json.push_str(mut b, s.system_prompt)
+    b.push_str(",\"tools\":")
+    b.push_str(anthropic_tools_with_mcp(s))
+    b.push_str(",\"messages\":[")
+    let first = true
+    for m in active {
+        match m.role {
+            .User => {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"user\",\"content\":")
+                if m.images.is_empty() {
+                    std.json.push_str(mut b, m.content)
+                } else {
+                    b.push_str("[")
+                    for img in m.images {
+                        b.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                        std.json.push_str(mut b, image_media_type(img))
+                        b.push_str(",\"data\":")
+                        std.json.push_str(mut b, image_data(img))
+                        b.push_str("}},")
+                    }
+                    b.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    b.push_str("}]")
+                }
+                b.push_str("}")
+            }
+            .Assistant => {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"assistant\",\"content\":[")
+                let cfirst = true
+                if !m.content.is_empty() {
+                    b.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    b.push_str("}")
+                    cfirst = false
+                }
+                for tc in m.tool_calls {
+                    if !cfirst { b.push_str(",") }
+                    cfirst = false
+                    b.push_str("{\"type\":\"tool_use\",\"id\":")
+                    std.json.push_str(mut b, tc.id)
+                    b.push_str(",\"name\":")
+                    std.json.push_str(mut b, tc.name)
+                    b.push_str(",\"input\":")
+                    b.push_str(tool_args_json_str(tc))
+                    b.push_str("}")
+                }
+                if cfirst {
+                    b.push_str("{\"type\":\"text\",\"text\":\"\"}")
+                }
+                b.push_str("]}")
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    if !first { b.push_str(",") }
+                    first = false
+                    b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+                    std.json.push_str(mut b, tr.tool_call_id)
+                    b.push_str(",\"is_error\":")
+                    b.push_str(if tr.is_error { "true" } else { "false" })
+                    b.push_str(",\"content\":")
+                    std.json.push_str(mut b, tr.output)
+                    b.push_str("}]}")
+                }
+            }
+            .System => ()
+        }
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn parse_anthropic_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from Anthropic: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let msg = json_str_field(err_obj, "message")
+        if msg.is_empty() {
+            msg = err_obj.encode()
+        }
+        return ProviderReply {
+            text: "Anthropic API error: $msg",
+            is_error: true,
+        }
+    }
+    let text = ""
+    let thinking = ""
+    let calls: Vec<ToolCall> = []
+    if doc.get_view("content") is .Some(arr) {
+        for i in 0..arr.len() {
+            let .Some(block) = arr.at_view(i) else { continue }
+            let kind = json_str_field(block, "type")
+            if kind == "text" {
+                let t = json_str_field(block, "text")
+                if !text.is_empty() && !t.is_empty() {
+                    text.push("\n")
+                }
+                text.push(t)
+            } else if kind == "thinking" {
+                let th = json_str_field(block, "thinking")
+                if !thinking.is_empty() && !th.is_empty() {
+                    thinking.push("\n")
+                }
+                thinking.push(th)
+            } else if kind == "tool_use" {
+                let id = json_str_field(block, "id")
+                let name = json_str_field(block, "name")
+                if block.get_view("input") is .Some(inp) {
+                    calls.push(tool_call_from_json(id, name, inp.clone()))
+                } else {
+                    calls.push(ToolCall { id, name })
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    if doc.get_view("usage") is .Some(u) {
+        tin = json_u64_field(u, "input_tokens")
+        tout = json_u64_field(u, "output_tokens")
+    }
+    ProviderReply {
+        thinking,
+        text,
+        tool_calls: calls,
+        tokens_in: tin,
+        tokens_out: tout,
+        stop_reason: json_str_field(doc, "stop_reason"),
+    }
+}
+
+// GLM models accept only low, high and max.
+fn provider_effort(provider: str, effort: str) -> str {
+    if provider != "zai" && provider != "zai-coding-cn" { return effort.clone() }
+    match effort {
+        "minimal" | "low" => "low",
+        "xhigh" | "max" => "max",
+        _ => "high",
+    }
+}
+
+pub fn build_openai_payload(s: AppState, active: [Message], stream: bool = true) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, s.model)
+    b.push_str(",\"stream\":")
+    b.push_str(if stream { "true" } else { "false" })
+    // xAI reports token counts on a stream only when asked.
+    if stream && (s.provider == "xai" || s.provider == "grok") { b.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    let eff = ascii_lower(s.reasoning_effort.trim())
+    if !eff.is_empty() && eff != "off" {
+        b.push_str(",\"reasoning_effort\":")
+        std.json.push_str(mut b, provider_effort(s.provider, eff))
+    }
+    b.push_str(",\"tools\":")
+    b.push_str(openai_tools_with_mcp(s))
+    b.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    std.json.push_str(mut b, s.system_prompt)
+    b.push_str("}")
+    for m in active {
+        match m.role {
+            .User => {
+                b.push_str(",{\"role\":\"user\",\"content\":")
+                if m.images.is_empty() {
+                    std.json.push_str(mut b, m.content)
+                } else {
+                    b.push_str("[{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    b.push_str("}")
+                    for img in m.images {
+                        b.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                        std.json.push_str(mut b, image_data_url(img))
+                        b.push_str("}}")
+                    }
+                    b.push_str("]")
+                }
+                b.push_str("}")
+            }
+            .Assistant => {
+                b.push_str(",{\"role\":\"assistant\",\"content\":")
+                std.json.push_str(mut b, m.content)
+                if !m.tool_calls.is_empty() {
+                    b.push_str(",\"tool_calls\":[")
+                    for i in 0..m.tool_calls.len() {
+                        if i > 0 { b.push_str(",") }
+                        let tc = m.tool_calls[i]
+                        b.push_str("{\"id\":")
+                        std.json.push_str(mut b, tc.id)
+                        b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                        std.json.push_str(mut b, tc.name)
+                        b.push_str(",\"arguments\":")
+                        std.json.push_str(mut b, tool_args_json_str(tc))
+                        b.push_str("}}")
+                    }
+                    b.push_str("]")
+                }
+                b.push_str("}")
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    b.push_str(",{\"role\":\"tool\",\"tool_call_id\":")
+                    std.json.push_str(mut b, tr.tool_call_id)
+                    b.push_str(",\"content\":")
+                    std.json.push_str(mut b, tr.output)
+                    b.push_str("}")
+                }
+            }
+            .System => ()
+        }
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// A base URL may already name its API version (".../v1", ".../paas/v4").
+pub fn chat_url(base: str) -> str {
+    let trimmed = base.clone()
+    while trimmed.ends_with("/") { trimmed = trimmed[0..(trimmed.len() - 1)].clone() }
+    let digits: u64 = 0
+    while digits < trimmed.len() {
+        let c = trimmed.byte(trimmed.len() - 1 - digits)
+        if c < 48 || c > 57 { break }
+        digits += 1
+    }
+    let versioned = digits > 0 && trimmed.len() >= digits + 2 && trimmed[(trimmed.len() - digits - 2)..(trimmed.len() - digits)] == "/v"
+    if versioned { "$trimmed/chat/completions" } else { "$trimmed/v1/chat/completions" }
+}
+
+// The status and the upstream reason, which routers put beside a vague message.
+// The status also tells the retry logic that a 429 or 503 is worth another try.
+fn error_detail(e: std.json.Value) -> str {
+    let out = ""
+    let code = json_u64_field(e, "code")
+    if code > 0 { out.push(" (HTTP $code)") }
+    if e.get_view("metadata") is .Some(m) {
+        let raw = json_str_field(m, "raw")
+        if !raw.is_empty() { out.push(": ${truncate_text(raw, 200)}") }
+    }
+    out
+}
+
+fn error_body_message(raw: str) -> str {
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    if doc.get_view("error") is .Some(e) { return "${json_str_field(e, "message")}${error_detail(e.to_owned())}" }
+    json_str_field(doc, "message")
+}
+
+// A response with nothing in it is usually an error body that was not a stream.
+pub fn explain_empty_reply(reply: ProviderReply, raw: str) -> ProviderReply {
+    if reply.is_error || !reply.text.is_empty() || !reply.tool_calls.is_empty() || !reply.thinking.is_empty() { return reply.clone() }
+    if raw.trim().is_empty() || raw.contains("data:") { return reply.clone() }
+    let message = ""
+    message = error_body_message(raw)
+    if message.is_empty() { message = truncate_text(raw.trim(), 300) }
+    ProviderReply { text: "API error: $message", is_error: true }
+}
+
+pub fn parse_openai_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from OpenAI: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let msg = json_str_field(err_obj, "message")
+        if msg.is_empty() {
+            msg = err_obj.encode()
+        }
+        msg = "$msg${error_detail(err_obj.to_owned())}"
+        return ProviderReply {
+            text: "OpenAI API error: $msg",
+            is_error: true,
+        }
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let stop_reason = ""
+    if doc.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            stop_reason = json_str_field(c0, "finish_reason")
+            if c0.get_view("message") is .Some(msg) {
+                text = json_str_field(msg, "content")
+                if msg.get_view("tool_calls") is .Some(tcs) {
+                    for i in 0..tcs.len() {
+                        let .Some(tc_val) = tcs.at_view(i) else { continue }
+                        let id = json_str_field(tc_val, "id")
+                        if tc_val.get_view("function") is .Some(fn_val) {
+                            let name = json_str_field(fn_val, "name")
+                            let args_str = json_str_field(fn_val, "arguments")
+                            let args_val = std.json.Value.parse(args_str) catch {
+                                std.json.Bad { .. } => std.json.Value.Null
+                            }
+                            calls.push(tool_call_from_json(id, name, args_val))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    if doc.get_view("usage") is .Some(u) {
+        tin = json_u64_field(u, "prompt_tokens")
+        tout = json_u64_field(u, "completion_tokens")
+    }
+    ProviderReply {
+        text,
+        tool_calls: calls,
+        tokens_in: tin,
+        tokens_out: tout,
+        stop_reason,
+    }
+}
+
+pub fn build_gemini_payload(s: AppState, active: [Message]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    std.json.push_str(mut b, s.system_prompt)
+    b.push_str("}]},\"tools\":")
+    b.push_str(gemini_tools_with_mcp(s))
+    let gbudget = gemini_thinking_budget(s.reasoning_effort)
+    if gbudget >= 0 {
+        b.push_str(",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":$gbudget}}")
+    }
+    b.push_str(",\"contents\":[")
+    let first = true
+    for m in active {
+        match m.role {
+            .User => {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+                std.json.push_str(mut b, m.content)
+                b.push_str("}")
+                for img in m.images {
+                    b.push_str(",{\"inlineData\":{\"mimeType\":")
+                    std.json.push_str(mut b, image_media_type(img))
+                    b.push_str(",\"data\":")
+                    std.json.push_str(mut b, image_data(img))
+                    b.push_str("}}")
+                }
+                b.push_str("]}")
+            }
+            .Assistant => {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"model\",\"parts\":[")
+                let pfirst = true
+                if !m.content.is_empty() {
+                    b.push_str("{\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    b.push_str("}")
+                    pfirst = false
+                }
+                for tc in m.tool_calls {
+                    if !pfirst { b.push_str(",") }
+                    pfirst = false
+                    b.push_str("{\"functionCall\":{\"name\":")
+                    std.json.push_str(mut b, tc.name)
+                    b.push_str(",\"args\":")
+                    b.push_str(tool_args_json_str(tc))
+                    b.push_str("}}")
+                }
+                b.push_str("]}")
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    if !first { b.push_str(",") }
+                    first = false
+                    b.push_str("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":")
+                    std.json.push_str(mut b, tr.name)
+                    b.push_str(",\"response\":{\"output\":")
+                    std.json.push_str(mut b, tr.output)
+                    b.push_str("}}}]}")
+                }
+            }
+            .System => ()
+        }
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn parse_gemini_response(raw: str) -> ProviderReply {
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return ProviderReply {
+            text: "error: invalid JSON from Gemini: ${truncate_text(raw, 200)}",
+            is_error: true,
+        }
+    }
+    if doc.get_view("error") is .Some(err_obj) {
+        let msg = json_str_field(err_obj, "message")
+        if msg.is_empty() {
+            msg = err_obj.encode()
+        }
+        return ProviderReply {
+            text: "Gemini API error: $msg",
+            is_error: true,
+        }
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let stop_reason = ""
+    if doc.get_view("candidates") is .Some(cands) {
+        if cands.at_view(0) is .Some(c0) {
+            stop_reason = json_str_field(c0, "finishReason")
+            if c0.get_view("content") is .Some(content) {
+                if content.get_view("parts") is .Some(parts) {
+                    for i in 0..parts.len() {
+                        let .Some(pt) = parts.at_view(i) else { continue }
+                        if pt.get_view("text") is .Some(tv) {
+                            let t = tv.as_str() ?? ""
+                            if !text.is_empty() && !t.is_empty() {
+                                text.push("\n")
+                            }
+                            text.push(t)
+                        }
+                        if pt.get_view("functionCall") is .Some(fc) {
+                            let name = json_str_field(fc, "name")
+                            let id = "gem-call-$i"
+                            if fc.get_view("args") is .Some(args_val) {
+                                calls.push(tool_call_from_json(id, name, args_val.clone()))
+                            } else {
+                                calls.push(ToolCall { id, name })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tin: u64 = 0
+    let tout: u64 = 0
+    if doc.get_view("usageMetadata") is .Some(u) {
+        tin = json_u64_field(u, "promptTokenCount")
+        tout = json_u64_field(u, "candidatesTokenCount")
+    }
+    ProviderReply {
+        text,
+        tool_calls: calls,
+        tokens_in: tin,
+        tokens_out: tout,
+        stop_reason,
+    }
+}
+
+pub fn http_stream_post_json(
+    provider: str,
+    url: str,
+    headers: [str],
+    payload: str,
+    emit_stdout: bool = false,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let tmp = "/tmp/blood_pi_req_${std.sys.Process.pid()}.json"
+    std.sys.write_text(tmp, payload) catch {
+        std.sys.IoError { kind, .. } => return ProviderReply {
+            text: "error writing request payload: ${kind.message()}",
+            is_error: true,
+        }
+    }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-N")
+    std.sys.arg(mut cmd, "--no-buffer")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "120")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    for h in headers {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, h)
+    }
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$tmp")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => () }
+            return ProviderReply {
+                text: "error spawning curl: ${kind.message()}",
+                is_error: true,
+            }
+        }
+    }
+    child.close_stdin()
+
+    let st = StreamState.new(provider)
+    let head = ""
+    let buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        let n = child.read_stdout_some(mut buf) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0 {
+            break
+        }
+        let chunk = buf.to_str() catch { std.Malformed { .. } => "" }
+        if !chunk.is_empty() {
+            if head.len() < 4000 { head.push(chunk) }
+            let events = feed_sse_chunk(mut st, chunk)
+            if emit_stdout {
+                for ev in events {
+                    if ev is .TextDelta { text } {
+                        let _ = std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+                            std.sys.IoError { .. } => ()
+                        }
+                    }
+                }
+            }
+        }
+        if st.cancelled || st.done {
+            break
+        }
+    }
+    let _ = child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+    let exit_res = child.close_exit() catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown
+    }
+    let _ = std.sys.Fs.remove(tmp) catch { std.sys.IoError { .. } => () }
+
+    let reply = finalize_stream(mut st)
+    if !reply.is_error && !st.cancelled && !(exit_res is .Code(0)) && reply.text.is_empty() && reply.tool_calls.is_empty() {
+        let stderr_str = err_buf.to_str() catch { std.Malformed { .. } => "" }
+        return ProviderReply {
+            text: "curl failed: ${stderr_str.trim()}",
+            is_error: true,
+        }
+    }
+    explain_empty_reply(reply, head)
+}
+
+pub fn stream_child_with_cancel(
+    provider: str,
+    cmd: std.sys.Command,
+    cancel_flag: std.sync.Atomic<bool>,
+    sink: std.sync.Sink<StreamMsg>,
+    tmp_to_remove: str = "",
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => {
+            if !tmp_to_remove.is_empty() {
+                let _ = std.sys.Fs.remove(tmp_to_remove) catch { std.sys.IoError { .. } => () }
+            }
+            let rep = ProviderReply {
+                text: "error spawning stream process: ${kind.message()}",
+                is_error: true,
+            }
+            let _ = sink.try_send(StreamMsg.Finished { reply: rep.clone() })
+            return rep
+        }
+    }
+    child.close_stdin()
+
+    let st = StreamState.new(provider)
+    let head = ""
+    let buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    while true {
+        if cancel_flag.load(.Acquire) {
+            cancel_stream(mut st)
+            child.abort()
+            if !tmp_to_remove.is_empty() {
+                let _ = std.sys.Fs.remove(tmp_to_remove) catch { std.sys.IoError { .. } => () }
+            }
+            let cancelled_rep = finalize_stream(mut st)
+            let _ = sink.try_send(StreamMsg.Finished { reply: cancelled_rep.clone() })
+            return cancelled_rep
+        }
+        buf.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut buf, 25_000_000)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                let chunk = buf.to_str() catch { std.Malformed { .. } => "" }
+                if !chunk.is_empty() {
+                    if head.len() < 4000 { head.push(chunk) }
+                    let events = feed_sse_chunk(mut st, chunk)
+                    for ev in events {
+                        match ev {
+                            .TextDelta { text } => {
+                                let _ = sink.try_send(StreamMsg.Chunk { text: text.clone(), thinking: "" })
+                            }
+                            .ThinkingDelta { text } => {
+                                let _ = sink.try_send(StreamMsg.Chunk { text: "", thinking: text.clone() })
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                if st.cancelled || st.done {
+                    break
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.TimedOut {
+                    continue
+                }
+                break
+            }
+        }
+    }
+
+    let _ = child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+    let exit_res = child.close_exit() catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown
+    }
+    if !tmp_to_remove.is_empty() {
+        let _ = std.sys.Fs.remove(tmp_to_remove) catch { std.sys.IoError { .. } => () }
+    }
+
+    let reply = finalize_stream(mut st)
+    if !reply.is_error && !st.cancelled && !(exit_res is .Code(0)) && reply.text.is_empty() && reply.tool_calls.is_empty() {
+        let stderr_str = err_buf.to_str() catch { std.Malformed { .. } => "" }
+        let err_rep = ProviderReply {
+            text: "stream process failed: ${stderr_str.trim()}",
+            is_error: true,
+        }
+        let _ = sink.try_send(StreamMsg.Finished { reply: err_rep.clone() })
+        return err_rep
+    }
+    let explained = explain_empty_reply(reply, head)
+    let _ = sink.try_send(StreamMsg.Finished { reply: explained.clone() })
+    explained
+}
+
+pub fn stream_provider_with_cancel(
+    s: AppState,
+    active: [Message],
+    cancel_flag: std.sync.Atomic<bool>,
+    sink: std.sync.Sink<StreamMsg>,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process } {
+    if !s.stream_cmd.is_empty() {
+        let prov = if s.provider.is_empty() || s.provider == "local" {
+            "openai"
+        } else {
+            s.provider.clone()
+        }
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, s.stream_cmd)
+        return stream_child_with_cancel(prov, cmd, cancel_flag, sink)
+    }
+
+    if s.provider == "amazon-bedrock" {
+        let rep = call_bedrock(s, active, cancel_flag)
+        let _ = sink.try_send(StreamMsg.Finished { reply: rep.clone() })
+        return rep
+    }
+
+    let prov = ""
+    let url = ""
+    let headers: Vec<str> = []
+    let payload = ""
+    match s.provider {
+        "anthropic" => {
+            let base = if s.base_url.is_empty() { "https://api.anthropic.com" } else { s.base_url }
+            prov = "anthropic"
+            url = "$base/v1/messages"
+            headers.push("x-api-key: ${s.api_key}")
+            headers.push("anthropic-version: 2023-06-01")
+            payload = build_anthropic_payload(s, active, true)
+        }
+        "openai" | "grok" | "ollama" | "xai" | "openrouter" | "deepseek" | "groq" | "mistral" | "together" | "fireworks" | "cerebras" | "zai" | "zai-coding-cn" => {
+            let base = if !s.base_url.is_empty() {
+                s.base_url
+            } else if s.provider == "ollama" {
+                "http://localhost:11434"
+            } else if s.provider == "grok" {
+                GROK_PROXY
+            } else if s.provider == "xai" {
+                "https://api.x.ai"
+            } else if s.provider == "openrouter" {
+                "https://openrouter.ai/api"
+            } else if s.provider == "deepseek" {
+                "https://api.deepseek.com"
+            } else if s.provider == "groq" {
+                "https://api.groq.com/openai"
+            } else if s.provider == "mistral" {
+                "https://api.mistral.ai"
+            } else if s.provider == "together" {
+                "https://api.together.xyz"
+            } else if s.provider == "fireworks" {
+                "https://api.fireworks.ai/inference"
+            } else if s.provider == "cerebras" {
+                "https://api.cerebras.ai"
+            } else if s.provider == "zai" {
+                "https://api.z.ai/api/coding/paas/v4"
+            } else if s.provider == "zai-coding-cn" {
+                "https://open.bigmodel.cn/api/coding/paas/v4"
+            } else {
+                "https://api.openai.com"
+            }
+            prov = "openai"
+            url = chat_url(base)
+            headers.push("Authorization: Bearer ${s.api_key}")
+            if s.provider == "grok" {
+                for h in grok_headers(s.model, grok_version(s.home)) { headers.push(h.clone()) }
+            }
+            payload = build_openai_payload(s, active, true)
+        }
+        "google" => {
+            let base = if s.base_url.is_empty() { "https://generativelanguage.googleapis.com" } else { s.base_url }
+            prov = "google"
+            url = "$base/v1beta/models/${s.model}:streamGenerateContent?alt=sse&key=${s.api_key}"
+            payload = build_gemini_payload(s, active)
+        }
+        "azure" | "azure-openai-responses" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
+            let req = cloud_openai_request(s, active)
+            prov = "openai"
+            url = req.url
+            headers = req.headers
+            payload = req.payload
+        }
+        _ => {
+            let rep = ProviderReply {
+                text: "No live provider configured.",
+                is_error: true,
+            }
+            let _ = sink.try_send(StreamMsg.Finished { reply: rep.clone() })
+            return rep
+        }
+    }
+
+    let tmp = "/tmp/blood_pi_req_${std.sys.Process.pid()}.json"
+    std.sys.write_text(tmp, payload) catch {
+        std.sys.IoError { kind, .. } => {
+            let rep = ProviderReply {
+                text: "error writing request payload: ${kind.message()}",
+                is_error: true,
+            }
+            let _ = sink.try_send(StreamMsg.Finished { reply: rep.clone() })
+            return rep
+        }
+    }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "-N")
+    std.sys.arg(mut cmd, "--no-buffer")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "120")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-H")
+    std.sys.arg(mut cmd, "Content-Type: application/json")
+    for h in headers {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, h)
+    }
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$tmp")
+    std.sys.arg(mut cmd, url)
+    stream_child_with_cancel(prov, cmd, cancel_flag, sink, tmp)
+}
+
+pub fn call_live_provider(
+    s: AppState,
+    active: [Message],
+    emit_stdout: bool = false,
+) -> ProviderReply needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match s.provider {
+        "anthropic" => {
+            let base = if s.base_url.is_empty() { "https://api.anthropic.com" } else { s.base_url }
+            let url = "$base/v1/messages"
+            let headers = [
+                "x-api-key: ${s.api_key}",
+                "anthropic-version: 2023-06-01",
+            ]
+            let payload = build_anthropic_payload(s, active, true)
+            http_stream_post_json("anthropic", url, headers, payload, emit_stdout)
+        }
+        "openai" | "grok" | "ollama" | "xai" | "openrouter" | "deepseek" | "groq" | "mistral" | "together" | "fireworks" | "cerebras" | "zai" | "zai-coding-cn" => {
+            let base = if !s.base_url.is_empty() {
+                s.base_url
+            } else if s.provider == "ollama" {
+                "http://localhost:11434"
+            } else if s.provider == "grok" {
+                GROK_PROXY
+            } else if s.provider == "xai" {
+                "https://api.x.ai"
+            } else if s.provider == "openrouter" {
+                "https://openrouter.ai/api"
+            } else if s.provider == "deepseek" {
+                "https://api.deepseek.com"
+            } else if s.provider == "groq" {
+                "https://api.groq.com/openai"
+            } else if s.provider == "mistral" {
+                "https://api.mistral.ai"
+            } else if s.provider == "together" {
+                "https://api.together.xyz"
+            } else if s.provider == "fireworks" {
+                "https://api.fireworks.ai/inference"
+            } else if s.provider == "cerebras" {
+                "https://api.cerebras.ai"
+            } else if s.provider == "zai" {
+                "https://api.z.ai/api/coding/paas/v4"
+            } else if s.provider == "zai-coding-cn" {
+                "https://open.bigmodel.cn/api/coding/paas/v4"
+            } else {
+                "https://api.openai.com"
+            }
+            let url = chat_url(base)
+            let headers: Vec<str> = ["Authorization: Bearer ${s.api_key}"]
+            if s.provider == "grok" {
+                for h in grok_headers(s.model, grok_version(s.home)) { headers.push(h.clone()) }
+            }
+            let payload = build_openai_payload(s, active, true)
+            http_stream_post_json("openai", url, headers, payload, emit_stdout)
+        }
+        "google" => {
+            let base = if s.base_url.is_empty() { "https://generativelanguage.googleapis.com" } else { s.base_url }
+            let url = "$base/v1beta/models/${s.model}:streamGenerateContent?alt=sse&key=${s.api_key}"
+            let headers: [str; 0] = []
+            let payload = build_gemini_payload(s, active)
+            http_stream_post_json("google", url, headers, payload, emit_stdout)
+        }
+        "azure" | "azure-openai-responses" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" => {
+            let req = cloud_openai_request(s, active)
+            http_stream_post_json("openai", req.url, req.headers.view_of(), req.payload, emit_stdout)
+        }
+        "amazon-bedrock" => {
+            let reply = call_bedrock(s, active, std.sync.Atomic.new(false))
+            if emit_stdout && !reply.is_error {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str(reply.text).view_of()) catch {
+                    std.sys.IoError { .. } => ()
+                }
+            }
+            reply
+        }
+        _ => ProviderReply {
+            text: "No live provider configured.",
+            is_error: true,
+        },
+    }
+}
+
+pub fn parse_local_tool_intent(prompt: str) -> Option<ToolCall> {
+    let t = prompt.trim()
+    let parts = split_first_word(t)
+    let verb = ascii_lower(parts.0)
+    let rest = parts.1.trim()
+    match verb {
+        "read" | "cat" => {
+            if rest.is_empty() { return .None }
+            .Some(ToolCall { id: "local-read", name: "read", path: rest })
+        }
+        "bash" | "run" | "sh" | "exec" => {
+            if rest.is_empty() { return .None }
+            .Some(ToolCall { id: "local-bash", name: "bash", command: rest })
+        }
+        "ls" => {
+            .Some(ToolCall { id: "local-ls", name: "ls", path: rest })
+        }
+        "find" => {
+            .Some(ToolCall { id: "local-find", name: "find", pattern: rest })
+        }
+        "grep" => {
+            let gp = split_first_word(rest)
+            if gp.0.is_empty() { return .None }
+            let target = if gp.1.is_empty() { "." } else { gp.1 }
+            .Some(ToolCall { id: "local-grep", name: "grep", pattern: gp.0, path: target })
+        }
+        "pwd" => {
+            .Some(ToolCall { id: "local-bash", name: "bash", command: "pwd" })
+        }
+        _ => {
+            if t.starts_with("!") && t.len() > 1 {
+                let cmd = t[1..t.len()].trim()
+                if !cmd.is_empty() {
+                    return .Some(ToolCall { id: "local-bash", name: "bash", command: cmd })
+                }
+            }
+            .None
+        }
+    }
+}
+
+pub fn run_local_turn(prompt: str, s: AppState) -> ProviderReply {
+    let tin = estimate_tokens(prompt)
+    let intent = parse_local_tool_intent(prompt)
+    if intent is .Some(tc) {
+        let calls: Vec<ToolCall> = [tc.clone()]
+        return ProviderReply {
+            thinking: "Dispatching local tool '${tc.name}' directly inside the Blood runtime.",
+            text: "Running `${tool_summary(tc)}`...",
+            tool_calls: calls,
+            tokens_in: tin,
+            tokens_out: 18,
+            stop_reason: "tool_use",
+        }
+    }
+    let reply = "Pi (${s.provider}/${s.model}) received: \"$prompt\"\n\n"
+    reply.push("Running in local mode (no API key required). Direct commands:\n")
+    reply.push("  read <path>           inspect a file with line numbers\n")
+    reply.push("  ls [dir]              list directory contents\n")
+    reply.push("  find <pattern>        find files matching pattern\n")
+    reply.push("  grep <pat> <file>     search text in a file\n")
+    reply.push("  !<command>            run any shell command via bash\n")
+    reply.push("  /help                 show all slash commands\n")
+    reply.push("\nSet ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or ~/.pi/agent/auth.json for live streaming tool-calling.")
+    ProviderReply {
+        thinking: "No external API key active; responding with local Blood engine.",
+        text: reply,
+        tokens_in: tin,
+        tokens_out: estimate_tokens(reply),
+        stop_reason: "end_turn",
+    }
+}
+
+test "the grok login is read from xAI's entry and stays on xAI or this machine" {
+    let doc = std.json.Value.parse("{\"https://other::a\":{\"key\":\"no\"},\"https://auth.x.ai::b\":{\"key\":\"tok\"}}") catch { std.json.Bad { .. } => .Null }
+    assert grok_token(doc) == "tok"
+    assert grok_base_allowed(GROK_PROXY) && grok_base_allowed("http://127.0.0.1:9/v1")
+    assert !grok_base_allowed("https://cli-chat-proxy.grok.com.evil.example/v1") && !grok_base_allowed("https://api.example.com")
+}

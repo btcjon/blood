@@ -1,0 +1,333 @@
+// Sign in with ChatGPT for open-source and locally hosted apps:
+// https://developers.openai.com/siwc/token-sharing-open-source/sign-in
+
+pub const APP_NAME: str = "Blood Engine"
+pub const RESOURCE: str = "https://api.openai.com/v1"
+pub const PLAN_SCOPE: str = "chatgpt.tokens.use.direct"
+pub const SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    (t.ns / 1_000_000_000).to_u64()
+}
+
+priv fn random_token(bytes: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    let raw = std.sys.Random.bytes(bytes) catch { _ => fail AuthError.Bad { message: "no random source" } }
+    b64url_encode(raw.view_of())
+}
+
+pub fn pkce_challenge(verifier: str) -> str {
+    let raw = std.bytes.of_str(verifier)
+    let digest = std.crypto.sha256(raw.view_of())
+    b64url_encode(digest)
+}
+
+priv fn new_host_id() -> str needs { std.sys.Random } fails { AuthError } {
+    let raw = std.sys.Random.bytes(16u64) catch { _ => fail AuthError.Bad { message: "no random source" } }
+    let hex = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b = raw[i]
+        if i == 6u64 { b = (b & 15u8) | 64u8 }
+        if i == 8u64 { b = (b & 63u8) | 128u8 }
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push(45u8) }
+        out.push(std.text.byte(hex, (b >> 4u8).to_u64()))
+        out.push(std.text.byte(hex, (b & 15u8).to_u64()))
+        i += 1u64
+    }
+    let uuid = std.text.from_utf8_lossy(out.view_of())
+    "urn:uuid:$uuid"
+}
+
+priv fn verify_id_token(token: str, client_id: str, nonce: str) -> std.json.Value needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env
+} fails { AuthError } {
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3u64 { fail AuthError.Bad { message: "malformed ID token" } }
+    let header_bytes = b64url_decode(parts[0u64])?
+    let header = parse_json(std.text.from_utf8_lossy(header_bytes.view_of()))?
+    if json_str(header, "alg") != "RS256" { fail AuthError.Bad { message: "ID token is not RS256" } }
+    let kid = json_str(header, "kid")
+
+    let issuer = endpoints().issuer
+    let reply = fetch("$issuer/.well-known/jwks.json", "", "", "")?
+    if reply.status != 200u16 { fail AuthError.Bad { message: "cannot read the signing keys" } }
+    let jwks = parse_json(reply.body)?
+    let n = ""
+    let e = ""
+    if jwks.get_view("keys") is .Some(keys) {
+        let i: u64 = 0u64
+        while true {
+            let key: Option<std.json.Value> = try { .Some(keys.at(i)?) } catch { std.NotFound { .. } => .None }
+            match key {
+                .Some(k) => {
+                    if json_str(k, "kid") == kid && json_str(k, "kty") == "RSA" {
+                        n = json_str(k, "n")
+                        e = json_str(k, "e")
+                        break
+                    }
+                }
+                .None => break,
+            }
+            i += 1u64
+        }
+    }
+    if n.is_empty() { fail AuthError.Bad { message: "ID token is signed by an unknown key" } }
+    let head = parts[0u64].clone()
+    let body = parts[1u64].clone()
+    let signed = std.bytes.of_str("$head.$body")
+    let digest = std.crypto.sha256(signed.view_of())
+    let modulus = b64url_decode(n)?
+    let exponent = b64url_decode(e)?
+    let signature = b64url_decode(parts[2u64])?
+    let good = try {
+        tls.rsa_pkcs1_verify(modulus.view_of(), exponent.view_of(), tls.HashAlg.Sha256, digest, signature.view_of())?
+        true
+    } catch { tls.BadSignature { .. } => false }
+    if !good { fail AuthError.Bad { message: "ID token signature is wrong" } }
+
+    let claim_bytes = b64url_decode(body)?
+    let claims = parse_json(std.text.from_utf8_lossy(claim_bytes.view_of()))?
+    if json_str(claims, "iss") != issuer { fail AuthError.Bad { message: "ID token has the wrong issuer" } }
+    let audience = if claims.get_view("aud") is .Some(a) { a.encode() } else { "" }
+    let wanted = quote(client_id)
+    if audience != wanted && !(audience.starts_with("[") && audience.contains(wanted)) {
+        fail AuthError.Bad { message: "ID token is for another app" }
+    }
+    if json_u64(claims, "exp") + 60u64 < now_secs() { fail AuthError.Bad { message: "ID token has expired" } }
+    if !nonce.is_empty() && json_str(claims, "nonce") != nonce {
+        fail AuthError.Bad { message: "ID token does not match this sign-in" }
+    }
+    claims
+}
+
+priv fn token_request(form: str) -> std.json.Value needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env
+} fails { AuthError } {
+    let issuer = endpoints().issuer
+    let reply = fetch("$issuer/api/accounts/oauth/token", "", "application/x-www-form-urlencoded", form)?
+    if reply.status != 200u16 {
+        // The error code is safe to show; the body is not echoed.
+        let doc = parse_json(reply.body) catch { _ => std.json.Value.Null }
+        let code = json_str(doc, "error")
+        let status = reply.status
+        fail AuthError.Bad { message: "sign-in server refused ($status $code)" }
+    }
+    parse_json(reply.body)?
+}
+
+priv fn drop_refused_child(move refused: std.sys.IoDetachError) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move refused.child)
+}
+
+priv fn close_socket(move socket: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close(move socket) catch { _ => {} }
+}
+
+/// Serves the loopback address until the callback arrives, then closes it.
+/// Returns the callback's query string, or "" when accepting failed.
+priv fn read_callback(move listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Fs } {
+    let query = ""
+    while query.is_empty() {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(client) = accepted else { break }
+        let buffer = std.bytes.Bytes.with_capacity(8192u64)
+        while buffer.len() < 8192u64 {
+            let got = std.sys.Net.recv_upto(client, mut buffer, 8192u64 - buffer.len()) catch { _ => 0u64 }
+            if got == 0u64 { break }
+            let seen = std.text.from_utf8_lossy(buffer.view_of())
+            if seen.contains("\r\n\r\n") { break }
+        }
+        let request = std.text.from_utf8_lossy(buffer.view_of())
+        let words = std.text.split(request, " ")
+        let target = if words.len() > 1u64 { words[1u64].clone() } else { "" }
+        let ours = target.starts_with("/auth/callback?")
+        let status = if ours { "200 OK" } else { "404 Not Found" }
+        let page = if ours { "Sign-in received. You can close this tab and return to the terminal." } else { "Not found." }
+        let length = page.len()
+        let response = std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: $length\r\nConnection: close\r\n\r\n$page")
+        std.sys.Net.send(client, response.view_of()) catch { _ => {} }
+        close_socket(move client)
+        if ours { query = target[15u64..target.len()].clone() }
+    }
+    close_socket(move listener)
+    query
+}
+
+pub fn login() -> Account needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio
+} fails { AuthError } {
+    let saved = load_account()
+    let host_id = if saved.host_id.is_empty() { new_host_id()? } else { saved.host_id.clone() }
+    let state = random_token(24u64)?
+    let nonce = random_token(24u64)?
+    let verifier = random_token(48u64)?
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+        std.sys.ListenOptions {}
+    ) catch { _ => fail AuthError.Bad { message: "cannot listen on 127.0.0.1" } }
+    // Port 0 means the lookup failed; the listener is closed below before reporting it.
+    let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+    if port == 0u16 {
+        close_socket(move listener)
+        fail AuthError.Bad { message: "no callback port" }
+    }
+    let redirect = "http://127.0.0.1:$port/auth/callback"
+
+    let params: Vec<(str, str)> = []
+    let first_time = saved.client_id.is_empty()
+    params.push(("client_id", if first_time { "dynamic_agent_client" } else { saved.client_id.clone() }))
+    if first_time {
+        params.push(("agent_name_hint", APP_NAME.clone()))
+    } else if !saved.id_token.is_empty() {
+        params.push(("id_token_hint", saved.id_token.clone()))
+    }
+    params.push(("ext_agent_host_id", host_id.clone()))
+    params.push(("response_type", "code"))
+    params.push(("redirect_uri", redirect.clone()))
+    params.push(("scope", SCOPE.clone()))
+    params.push(("resource", RESOURCE.clone()))
+    params.push(("state", state.clone()))
+    params.push(("nonce", nonce.clone()))
+    params.push(("code_challenge_method", "S256"))
+    params.push(("code_challenge", pkce_challenge(verifier)))
+    let issuer = endpoints().issuer
+    let query = form_encode(params.view_of())
+    let url = "$issuer/api/accounts/authorize?$query"
+
+    // The address may carry an ID token hint, so it goes to the browser and is not printed.
+    std.sys.Stdio.eprintln("Opening your browser to sign in with ChatGPT. Waiting for you to approve...")
+    let opener = std.sys.Env.var_non_empty("BLOOD_ENGINE_BROWSER") ?? "/usr/bin/open"
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, url.clone())
+    let started = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Inherit,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+        // The browser outlives us; nothing to wait for.
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(refused) => {
+                drop_refused_child(move refused)
+                true
+            }
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !started {
+        close_socket(move listener)
+        fail AuthError.Bad { message: "cannot start the browser" }
+    }
+
+    let callback = read_callback(move listener)
+    if callback.is_empty() { fail AuthError.Bad { message: "callback failed" } }
+    if query_param(callback, "state") != state { fail AuthError.Bad { message: "sign-in state did not match" } }
+    let refusal = query_param(callback, "error")
+    if !refusal.is_empty() { fail AuthError.Bad { message: "sign-in was not approved ($refusal)" } }
+    let code = query_param(callback, "code")
+    if code.is_empty() { fail AuthError.Bad { message: "no authorization code came back" } }
+    let issued = query_param(callback, "client_id")
+    let client_id = if first_time {
+        if issued.is_empty() || issued == "dynamic_agent_client" {
+            fail AuthError.Bad { message: "registration is incomplete: no client ID was issued" }
+        }
+        issued
+    } else {
+        if !issued.is_empty() && issued != saved.client_id {
+            fail AuthError.Bad { message: "a different client ID came back" }
+        }
+        saved.client_id.clone()
+    }
+
+    let form: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id.clone()),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("redirect_uri", redirect),
+        ("resource", RESOURCE.clone()),
+    ]
+    let tokens = token_request(form_encode(form.view_of()))?
+    let id_token = json_str(tokens, "id_token")
+    let claims = verify_id_token(id_token, client_id, nonce)?
+    let subject = json_str(claims, "sub")
+    if !saved.subject.is_empty() && saved.subject != subject {
+        fail AuthError.Bad { message: "that is a different account; run `logout --forget` first" }
+    }
+    let granted = json_str(tokens, "scope")
+    let has_plan = std.text.split(granted, " ").contains(PLAN_SCOPE.clone())
+    if !has_plan { fail AuthError.Bad { message: "ChatGPT plan use was not granted" } }
+
+    let account = Account {
+        client_id: client_id
+        host_id: host_id
+        subject: subject
+        email: json_str(claims, "email")
+        id_token: id_token
+        access_token: json_str(tokens, "access_token")
+        refresh_token: json_str(tokens, "refresh_token")
+        expires_at: now_secs() + json_u64(tokens, "expires_in")
+    }
+    save_account(account)?
+    account
+}
+
+/// The saved account, with a token good for at least three more minutes.
+pub fn fresh_account() -> Account needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc
+} fails { AuthError } {
+    let account = load_account()
+    if account.refresh_token.is_empty() { fail AuthError.Bad { message: "not signed in; run `login`" } }
+    if account.expires_at > now_secs() + 180u64 { return account }
+    let form: Vec<(str, str)> = [
+        ("grant_type", "refresh_token"),
+        ("client_id", account.client_id.clone()),
+        ("refresh_token", account.refresh_token.clone()),
+        ("resource", RESOURCE.clone()),
+    ]
+    let tokens = token_request(form_encode(form.view_of()))?
+    let next_refresh = json_str(tokens, "refresh_token")
+    let next_id = json_str(tokens, "id_token")
+    account.access_token = json_str(tokens, "access_token")
+    if account.access_token.is_empty() { fail AuthError.Bad { message: "refresh returned no access token" } }
+    // Refresh tokens rotate: keep the newest.
+    if !next_refresh.is_empty() { account.refresh_token = next_refresh }
+    if !next_id.is_empty() { account.id_token = next_id }
+    account.expires_at = now_secs() + json_u64(tokens, "expires_in")
+    save_account(account)?
+    account
+}
+
+/// Revokes the session and drops the tokens; the registration is kept unless `forget`.
+pub fn logout(forget: bool) -> bool needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc
+} fails { AuthError } {
+    let account = load_account()
+    let revoked = true
+    if !account.refresh_token.is_empty() {
+        let form: Vec<(str, str)> = [
+            ("token", account.refresh_token.clone()),
+            ("token_type_hint", "refresh_token"),
+            ("client_id", account.client_id.clone()),
+        ]
+        let issuer = endpoints().issuer
+        let status = try {
+            fetch("$issuer/api/accounts/oauth/revoke", "", "application/x-www-form-urlencoded", form_encode(form.view_of()))?.status
+        } catch { _ => 0u16 }
+        revoked = status == 200u16
+    }
+    let kept = if forget {
+        Account { host_id: account.host_id.clone() }
+    } else {
+        Account { client_id: account.client_id.clone(), host_id: account.host_id.clone(), subject: account.subject.clone(), email: account.email.clone() }
+    }
+    save_account(kept)?
+    revoked
+}

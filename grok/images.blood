@@ -1,0 +1,154 @@
+namespace blood_pi
+
+// Image attachments. Each is stored in the message as "mime;base64data" so
+// sessions stay self-contained.
+
+pub fn image_mime(path: str) -> str {
+    let low = ascii_lower(path)
+    if low.ends_with(".png") { return "image/png" }
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return "image/jpeg" }
+    if low.ends_with(".gif") { return "image/gif" }
+    if low.ends_with(".webp") { return "image/webp" }
+    ""
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity((data.len() + 2) / 3 * 4)
+    let i: u64 = 0
+    while i < data.len() {
+        let left = data.len() - i
+        let n = data[i].to_u64() * 65536
+        if left > 1 { n += data[i + 1].to_u64() * 256 }
+        if left > 2 { n += data[i + 2].to_u64() }
+        let a = n / 262144
+        let b = (n / 4096) % 64
+        let c = (n / 64) % 64
+        let d = n % 64
+        out.push_str(table[a..(a + 1)])
+        out.push_str(table[b..(b + 1)])
+        out.push_str(if left > 1 { table[c..(c + 1)] } else { "=" })
+        out.push_str(if left > 2 { table[d..(d + 1)] } else { "=" })
+        i += 3
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn image_media_type(image: str) -> str {
+    let at = image.find(";") catch { NotFound { .. } => return "" }
+    image[0..at].clone()
+}
+
+pub fn image_data(image: str) -> str {
+    let at = image.find(";") catch { NotFound { .. } => return "" }
+    image[(at + 1)..image.len()].clone()
+}
+
+pub fn image_data_url(image: str) -> str {
+    "data:${image_media_type(image)};base64,${image_data(image)}"
+}
+
+pub const MAX_IMAGE_BYTES: u64 = 5_000_000
+
+pub fn load_image(cwd: str, rel: str) -> Result<str, str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(resolve_path(cwd, rel)) catch {
+        std.sys.IoError { kind, .. } => return .Err("error: could not read image '$rel': ${kind.message()}")
+    }
+    if data.len() > MAX_IMAGE_BYTES {
+        return .Err("error: image '$rel' is over 5 MB; resize it first")
+    }
+    .Ok("${image_mime(rel)};${base64_encode(data.view_of())}")
+}
+
+// @image references typed in a prompt. Accepts @path, @"path with spaces" and
+// backslash-escaped spaces, as produced by dragging a file into a terminal.
+pub fn image_refs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quoted = false
+    let cur = ""
+    let inside = false
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < text.len() {
+        let c = text[i..(i + 1)]
+        if !inside {
+            if c == "@" && (i == 0 || text[(i - 1)..i] == " " || text[(i - 1)..i] == "\n") {
+                inside = true
+                cur = ""
+                if i + 1 < text.len() && text[(i + 1)..(i + 2)] == "\"" {
+                    quoted = true
+                    i += 1
+                }
+                start = i + 1
+            }
+        } else if quoted && c == "\"" {
+            cur.push(text[start..i])
+            if !image_mime(cur).is_empty() { out.push(cur.clone()) }
+            inside = false
+            quoted = false
+        } else if !quoted && c == "\\" && i + 1 < text.len() && text[(i + 1)..(i + 2)] == " " {
+            cur.push(text[start..i])
+            start = i + 1
+            i += 1
+        } else if !quoted && (c == " " || c == "\n") {
+            cur.push(text[start..i])
+            if !image_mime(cur).is_empty() { out.push(cur.clone()) }
+            inside = false
+        }
+        i += 1
+    }
+    if inside && !quoted {
+        cur.push(text[start..text.len()])
+        if !image_mime(cur).is_empty() { out.push(cur.clone()) }
+    }
+    out
+}
+
+// Queue images named in a typed prompt; the next user message carries them.
+pub fn attach_inline_images(mut s: AppState, text: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let count: u64 = 0
+    for rel in image_refs(text) {
+        let exists = std.sys.Fs.exists(resolve_path(s.cwd, rel)) catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        match load_image(s.cwd, rel) {
+            .Ok(img) => {
+                s.pending_images.push(img.clone())
+                count += 1
+            }
+            .Err(why) => return .Err(why),
+        }
+    }
+    .Ok(count)
+}
+
+// CLI @file arguments: images are attached, text files are inlined.
+pub fn attach_at_files(mut s: AppState, files: [str], prompt: str) -> Result<str, str> needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    let tags = ""
+    for rel in files {
+        if image_mime(rel).is_empty() {
+            texts.push(rel.clone())
+            continue
+        }
+        match load_image(s.cwd, rel) {
+            .Ok(img) => s.pending_images.push(img.clone()),
+            .Err(why) => return .Err(why),
+        }
+        tags.push("<file name=\"$rel\"></file>\n")
+    }
+    match expand_at_files(s.cwd, texts.view_of(), prompt) {
+        .Ok(body) => {
+            let out = tags.clone()
+            out.push(body)
+            .Ok(out)
+        }
+        .Err(why) => .Err(why),
+    }
+}
+
+pub fn message_images(s: AppState, id: u64) -> Vec<str> {
+    if find_message_index(s.messages.view_of(), id) is .Some(i) {
+        return s.messages[i].images.clone()
+    }
+    []
+}

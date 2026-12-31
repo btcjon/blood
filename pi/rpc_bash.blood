@@ -1,0 +1,150 @@
+namespace blood_pi
+
+// The `bash` RPC command: run by the user, streamed, abortable, and recorded as
+// pi's bashExecution message.
+
+// Bytes up to the last complete UTF-8 character.
+fn utf8_boundary(data: [u8]) -> u64 {
+    let n = data.len()
+    let back: u64 = 1
+    while back <= 3 && back <= n {
+        let b = data[n - back]
+        if b >= 192u8 {
+            let need: u64 = if b >= 240u8 { 4 } else if b >= 224u8 { 3 } else { 2 }
+            return if need > back { n - back } else { n }
+        }
+        if b < 128u8 { break }
+        back += 1
+    }
+    n
+}
+
+// pi keeps the last 2000 lines or 50KB.
+fn output_tail(data: [u8]) -> (str, bool) {
+    let start: u64 = if data.len() > 51200 { data.len() - 51200 } else { 0 }
+    let lines: u64 = 0
+    let i = data.len()
+    while i > start {
+        i -= 1
+        if data[i] == 10u8 && i + 1 < data.len() {
+            lines += 1
+            if lines == 2000 {
+                start = i + 1
+                break
+            }
+        }
+    }
+    while start < data.len() && data[start] >= 128u8 && data[start] < 192u8 { start += 1 }
+    (decode_utf8_bytes_lossy(data[start..data.len()]).clone(), start > 0)
+}
+
+// Runs `command`, emitting output as it arrives. Commands that arrive meanwhile
+// are served, except those that must wait for this one, which stay in io.pending.
+pub fn run_rpc_bash(id: str, command: str, exclude: bool, mut s: AppState, mut io: RpcIo) needs { StdioProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // The same shell, PATH and PI_* variables as the bash tool.
+    let ctx = tool_context(s)
+    let shell = if ctx.shell.is_empty() { "/bin/bash" } else { ctx.shell.clone() }
+    let script = if ctx.prefix.is_empty() { command.clone() } else { "${ctx.prefix}\n$command" }
+    for entry in ctx.env {
+        if entry.starts_with("PATH=") { 
+            let path = entry[5..entry.len()].clone().replace("'", "'\\''")
+            script = "export PATH='$path'\n$script"
+        }
+    }
+    // The command gets its own process group so that aborting stops all of it.
+    let wrapper = "exec 2>&1\nset -m\n\"$$0\" -c \"$$1\" </dev/null &\np=$$!\nexec 2>/dev/null\ntrap 'kill -TERM -- -$$p 2>/dev/null; sleep 0.1; kill -KILL -- -$$p 2>/dev/null; exit 130' TERM\nwait $$p"
+    let child = spawn_child([shell.clone(), "-c", wrapper, shell.clone(), script], s.cwd) catch {
+        ProcError.SpawnFailed { detail } => {
+            refuse(id, "bash", detail)
+            return
+        }
+        _ => {
+            refuse(id, "bash", "could not start $shell")
+            return
+        }
+    }
+    let data: Vec<u8> = []
+    let sent: u64 = 0
+    let code: i32 = 0
+    let exited = false
+    let cancelled = false
+    let chunk: Vec<u8> = []
+    for _ in 0..4096 { chunk.push(0u8) }
+    while true {
+        let wait = if exited { 0i32 } else { 20i32 }
+        let n = StdioProcSys.bc_read_fd(child.stdout_fd, mut chunk.slice_mut(0u64, 4096u64), wait)
+        if n > 0i64 {
+            for i in 0..n.to_u64() { data.push(chunk[i]) }
+            let end = utf8_boundary(data.view_of())
+            if end > sent {
+                let delta = decode_utf8_bytes_lossy(data.view_of()[sent..end]).clone()
+                let head = if id.is_empty() { "" } else { "\"id\":${q(id)}," }
+                emit("{\"type\":\"bash_execution_update\",$head\"delta\":${q(delta)}}")
+                sent = end
+            }
+        } else if n < 0i64 || exited {
+            break
+        }
+        if !exited {
+            let status = poll_child_exit(child)
+            if status != 0i32 {
+                exited = true
+                code = if status >= 1000i32 { status - 1000i32 } else { 128i32 - status }
+            }
+        }
+        if !io.eof {
+            for line in rpc_read_lines(mut io, 0i32) { io.pending.push(line.clone()) }
+        }
+        let lines = io.pending.clone()
+        io.pending = []
+        for line in lines {
+            let v = std.json.Value.parse(line) catch {
+                std.json.Bad { .. } => {
+                    let _ = rpc_command(line, mut s, false)
+                    continue
+                }
+            }
+            let kind = json_str_field(v, "type")
+            if kind == "abort_bash" {
+                reply(json_str_field(v, "id"), kind, "")
+                cancelled = true
+            } else if kind == "prompt" || kind == "bash" || kind == "new_session" || kind == "switch_session" || kind == "fork" || kind == "clone" || kind == "compact" || kind == "quit" || kind == "exit" {
+                io.pending.push(line.clone())
+            } else if !line.is_empty() {
+                let _ = rpc_command(line, mut s, false)
+            }
+        }
+        if cancelled && !exited { break }
+    }
+    if exited { child.pid = -1i64 }
+    let status = stop_child(mut child, 15i32)
+    if !exited && status >= 0i32 { code = status }
+
+    let (output, truncated) = output_tail(data.view_of())
+    let full = ""
+    if truncated {
+        refresh_clock(mut s)
+        full = std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "pi-bash-${s.clock_ms}.log")
+        let _ = std.sys.write_text(full, decode_utf8_bytes_lossy(data.view_of()).clone()) catch {
+            std.sys.IoError { .. } => full = ""
+        }
+    }
+    let exit_code: u64 = if code < 0i32 { 1 } else { code.to_u64() }
+    let record = BashRecord {
+        command: command.clone(),
+        output: output.clone(),
+        exit_code,
+        cancelled,
+        truncated,
+        full_output_path: full.clone(),
+    }
+    if !exclude {
+        refresh_clock(mut s)
+        let at = s.add_message(.User, bash_context_text(record))
+        if find_message_index(s.messages.view_of(), at) is .Some(i) { s.messages[i].bash = .Some(record) }
+        save_rpc(s)
+    }
+    let status_field = if cancelled { "" } else { ",\"exitCode\":$exit_code" }
+    let path_field = if full.is_empty() { "" } else { ",\"fullOutputPath\":${q(full)}" }
+    reply(id, "bash", "{\"output\":${q(output)}$status_field,\"cancelled\":$cancelled,\"truncated\":$truncated$path_field}")
+}

@@ -1,0 +1,962 @@
+namespace blood_pi
+
+// Official Codex app-server stdio JSON-RPC protocol client (JSONL transport).
+// Per https://developers.openai.com/blog/codex-as-a-platform:
+// omits "jsonrpc":"2.0" on the wire and delegates auth, tools, sandboxing, and approvals
+// to the installed official `codex app-server` process. Never reads ~/.codex/auth.json.
+
+pub const DEFAULT_CODEX_BIN: str = "codex"
+pub const DEFAULT_CODEX_MODEL: str = ""
+pub const DEFAULT_CODEX_REASONING_EFFORT: str = ""
+
+pub const CODEX_SIG_TERM: i32 = 15i32
+pub const CODEX_SIG_KILL: i32 = 9i32
+
+pub fn detect_codex_bin(preferred: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !preferred.is_empty() {
+        return preferred.clone()
+    }
+    if std.sys.Env.var_non_empty("BLOOD_PI_CODEX_BIN") is .Some(b) {
+        return b
+    }
+    let hb = "/opt/homebrew/bin/codex"
+    if std.sys.Fs.exists(hb) catch { std.sys.IoError { .. } => false } {
+        return hb
+    }
+    let usr = "/usr/local/bin/codex"
+    if std.sys.Fs.exists(usr) catch { std.sys.IoError { .. } => false } {
+        return usr
+    }
+    ""
+}
+
+pub fn codex_app_server_argv(codex_bin: str) -> Vec<str> {
+    let bin = if std.text.len(codex_bin) > 0u64 { codex_bin.clone() } else { DEFAULT_CODEX_BIN.clone() }
+    [bin, "app-server", "--listen", "stdio://"]
+}
+
+// Official codex-cli 0.180.0 AskForApproval semantics:
+//   "on-request" -> defaults approvalsReviewer to auto_review
+//   "untrusted"  -> defaults approvalsReviewer to user
+//   "never"      -> defaults approvalsReviewer to user (never prompt; does not
+//                   authorize auto-accepting unexpected requestApproval RPCs)
+pub fn codex_approval_policy_wire(pol: ApprovalPolicy) -> str {
+    match pol {
+        .AllowAll => "never",
+        .Ask => "on-request",
+        .DenyMutating => "untrusted",
+    }
+}
+
+pub fn codex_approval_decision_str(decision: ApprovalDecision) -> str {
+    match decision {
+        .AllowOnce => "accept",
+        .AllowSession => "acceptForSession",
+        .Deny => "decline",
+    }
+}
+
+// --- JSON-RPC Request & Notification Encoders ---
+
+pub fn codex_encode_initialize(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", "blood_pi")
+    w.field_str("title", "blood-pi")
+    w.field_str("version", PI_VERSION)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_initialized() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("method", "initialized")
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_account_read(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "account/read")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_thread_start(
+    id: u64,
+    cwd: str,
+    model: str,
+    sandbox: str,
+    approval_policy: str,
+    base_instructions: str = "",
+    developer_instructions: str = "",
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/start")
+    w.key("params")
+    w.begin_object()
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        w.field_str("sandbox", sandbox)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    if std.text.len(base_instructions) > 0u64 {
+        w.field_str("baseInstructions", base_instructions)
+    }
+    if std.text.len(developer_instructions) > 0u64 {
+        w.field_str("developerInstructions", developer_instructions)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_thread_resume(
+    id: u64,
+    thread_id: str,
+    cwd: str,
+    model: str,
+    sandbox: str,
+    approval_policy: str,
+    base_instructions: str = "",
+    developer_instructions: str = "",
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/resume")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        w.field_str("sandbox", sandbox)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    if std.text.len(base_instructions) > 0u64 {
+        w.field_str("baseInstructions", base_instructions)
+    }
+    if std.text.len(developer_instructions) > 0u64 {
+        w.field_str("developerInstructions", developer_instructions)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_thread_fork(
+    id: u64,
+    thread_id: str,
+    cwd: str,
+    model: str,
+    sandbox: str,
+    approval_policy: str,
+    base_instructions: str = "",
+    developer_instructions: str = "",
+    before_turn_id: str = "",
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/fork")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    if !before_turn_id.is_empty() {
+        w.field_str("beforeTurnId", before_turn_id)
+    }
+    if std.text.len(cwd) > 0u64 {
+        w.field_str("cwd", cwd)
+    }
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(sandbox) > 0u64 {
+        w.field_str("sandbox", sandbox)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    if std.text.len(base_instructions) > 0u64 {
+        w.field_str("baseInstructions", base_instructions)
+    }
+    if std.text.len(developer_instructions) > 0u64 {
+        w.field_str("developerInstructions", developer_instructions)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_thread_list(id: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "thread/list")
+    w.key("params")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_turn_start(
+    id: u64,
+    thread_id: str,
+    prompt: str,
+    model: str,
+    effort: str,
+    approval_policy: str = "",
+    images: [str] = [],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/start")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", prompt)
+    w.end_object()
+    for img in images {
+        w.begin_object()
+        w.field_str("type", "image")
+        w.field_str("url", image_data_url(img))
+        w.end_object()
+    }
+    w.end_array()
+    if std.text.len(model) > 0u64 {
+        w.field_str("model", model)
+    }
+    if std.text.len(effort) > 0u64 {
+        w.field_str("effort", effort)
+    }
+    if std.text.len(approval_policy) > 0u64 {
+        w.field_str("approvalPolicy", approval_policy)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_turn_interrupt(id: u64, thread_id: str, turn_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/interrupt")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("turnId", turn_id)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn codex_is_ascii_uint(s: str) -> bool {
+    let n = std.text.len(s)
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ch = std.text.byte(s, i)
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn codex_write_rpc_id(mut w: std.json.Writer, req_id: str) {
+    if codex_is_ascii_uint(req_id) {
+        let parsed = std.text.parse_u64(req_id) catch { _ => 0u64 }
+        w.field_u64("id", parsed)
+    } else {
+        w.field_str("id", req_id)
+    }
+}
+
+pub fn codex_encode_approval_response(req_id: str, decision: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    codex_write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("decision", decision)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_mcp_elicitation_decline(req_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    codex_write_rpc_id(mut w, req_id)
+    w.key("result")
+    w.begin_object()
+    w.field_str("action", "decline")
+    w.field_null("content")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+pub fn codex_encode_method_not_found(req_id: str, method: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    codex_write_rpc_id(mut w, req_id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", -32601i64)
+    w.field_str("message", "Unsupported server request: $method")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// --- JSON-RPC Frame & Event Parsing ---
+
+pub enum CodexRpcFrame {
+    Response { id: str, ok: bool, line: str, error_msg: str },
+    ServerRequest { id: str, method: str, line: str },
+    Notification { method: str, line: str },
+    Invalid { detail: str },
+}
+
+pub enum CodexEvent {
+    AgentDelta { text: str },
+    ReasoningDelta { text: str },
+    CommandOutputDelta { text: str },
+    ItemStarted { item_type: str, summary: str },
+    ItemCompleted { item_type: str, text: str, summary: str, status: str },
+    ApprovalRequired { id: str, kind: str, summary: str, preview: str },
+    McpElicitationRequired { id: str, server_name: str, message: str },
+    UnknownServerRequest { id: str, method: str },
+    TurnCompleted { turn_id: str, status: str, input_tokens: u64, output_tokens: u64 },
+    TurnFailed { message: str },
+    TurnCancelled,
+    ServerError { message: str },
+}
+
+priv fn codex_read_id_string(root: std.json.Cursor) -> Option<str> {
+    let id_opt = root.opt_field("id") catch { _ => return .None }
+    match id_opt {
+        .None => .None,
+        .Some(c) => {
+            let s = c.as_str() catch { _ => "" }
+            if std.text.len(s) > 0u64 {
+                return .Some(s)
+            }
+            let n = c.as_u64() catch { _ => return .None }
+            .Some("$n")
+        }
+    }
+}
+
+pub fn codex_parse_rpc_frame(line: str) -> CodexRpcFrame {
+    let trimmed = std.text.trim(line)
+    if std.text.len(trimmed) == 0u64 {
+        return CodexRpcFrame.Invalid { detail: "empty line" }
+    }
+    let doc = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return CodexRpcFrame.Invalid { detail: "invalid json" },
+    }
+    let id_opt: Option<str> = match doc.get_view("id") {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                if !s.is_empty() { .Some(s) } else { .None }
+            } else if v.as_u64() is .Some(n) {
+                .Some("$n")
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let method = json_str_field(doc, "method")
+
+    if std.text.len(method) > 0u64 {
+        match id_opt {
+            .Some(id) => return CodexRpcFrame.ServerRequest { id, method, line: trimmed },
+            .None => return CodexRpcFrame.Notification { method, line: trimmed },
+        }
+    }
+
+    match id_opt {
+        .Some(id) => {
+            match doc.get_view("error") {
+                .Some(ev) => {
+                    let msg = json_str_field(ev, "message")
+                    let final_msg = if msg.is_empty() { "RPC error" } else { msg }
+                    return CodexRpcFrame.Response { id, ok: false, line: trimmed, error_msg: final_msg }
+                }
+                .None => {
+                    return CodexRpcFrame.Response { id, ok: true, line: trimmed, error_msg: "" }
+                }
+            }
+        }
+        .None => CodexRpcFrame.Invalid { detail: "missing both method and id" },
+    }
+}
+
+pub fn codex_extract_thread_id(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r,
+        .None => return "",
+    }
+    match res.opt_field("thread") catch { _ => .None } {
+        .Some(t) => t.str_or("id", "") catch { _ => "" },
+        .None => res.str_or("threadId", "") catch { _ => "" },
+    }
+}
+
+pub fn codex_extract_turn_id(line: str) -> str {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r,
+        .None => return "",
+    }
+    match res.opt_field("turn") catch { _ => .None } {
+        .Some(t) => t.str_or("id", "") catch { _ => "" },
+        .None => res.str_or("turnId", "") catch { _ => "" },
+    }
+}
+
+pub fn codex_display_model(provider: str, model: str) -> str {
+    if provider == "codex" && model.is_empty() {
+        "default"
+    } else {
+        model.clone()
+    }
+}
+
+pub fn codex_extract_account_badge(line: str) -> str {
+    let doc = std.json.Value.parse(line) catch {
+        std.json.Bad { .. } => return "Codex app-server",
+    }
+    let .Some(res) = doc.get_view("result") else { return "Codex app-server" }
+    let .Some(acc) = res.get_view("account") else { return "Codex app-server" }
+    let kind = json_str_field(acc, "type")
+    let plan = json_str_field(acc, "planType")
+    if kind == "chatgpt" && !plan.is_empty() {
+        return "ChatGPT ($plan)"
+    }
+    if kind == "chatgpt" {
+        return "ChatGPT Sub"
+    }
+    if kind == "apiKey" {
+        return "API Key"
+    }
+    if !kind.is_empty() {
+        return kind
+    }
+    "Codex app-server"
+}
+
+pub fn codex_extract_thread_list(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let res = match root.opt_field("result") catch { _ => .None } {
+        .Some(r) => r,
+        .None => return out,
+    }
+    let arr_opt = res.opt_field("data") catch { _ => .None }
+    match arr_opt {
+        .Some(arr) => {
+            let cur = arr
+            while true {
+                match cur.next_elem() catch { _ => .None } {
+                    .Some(elem) => {
+                        let id = elem.str_or("id", "") catch { _ => "" }
+                        if std.text.len(id) > 0u64 {
+                            out.push(id)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn codex_summarize_item(item: std.json.Cursor, item_type: str) -> str {
+    if item_type == "commandExecution" {
+        let cmd = item.str_or("command", "") catch { _ => "" }
+        if std.text.len(cmd) > 0u64 {
+            return "command: $cmd"
+        }
+        return "command execution"
+    }
+    if item_type == "fileChange" {
+        let changes_opt = item.opt_field("changes") catch { _ => .None }
+        match changes_opt {
+            .Some(arr) => {
+                let cur = arr
+                let out = std.text.Builder.new()
+                let count: u64 = 0u64
+                while true {
+                    match cur.next_elem() catch { _ => .None } {
+                        .Some(c) => {
+                            let path = c.str_or("path", "") catch { _ => "" }
+                            let kind = c.str_or("kind", "update") catch { _ => "update" }
+                            if count > 0u64 {
+                                out.push_str(", ")
+                            }
+                            out.push_str("$kind $path")
+                            count += 1u64
+                        }
+                        .None => break,
+                    }
+                }
+                if count > 0u64 {
+                    return "fileChange: ${out.finish()}"
+                }
+            }
+            .None => {}
+        }
+        return "file change"
+    }
+    if item_type == "mcpToolCall" {
+        let tool = item.str_or("tool", "") catch { _ => "" }
+        let server = item.str_or("server", "") catch { _ => "" }
+        if std.text.len(server) > 0u64 {
+            return "mcp $server.$tool"
+        }
+        if std.text.len(tool) > 0u64 {
+            return "mcp $tool"
+        }
+        return "mcp tool call"
+    }
+    if item_type == "webSearch" {
+        let q = item.str_or("query", "") catch { _ => "" }
+        return "webSearch: $q"
+    }
+    item_type.clone()
+}
+
+pub fn codex_parse_notification_event(method: str, line: str) -> Option<CodexEvent> {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let params_opt = root.opt_field("params") catch { _ => .None }
+    let params = match params_opt {
+        .Some(p) => p,
+        .None => return .None,
+    }
+
+    if method == "item/agentMessage/delta" {
+        let d = params.str_or("delta", "") catch { _ => "" }
+        if std.text.len(d) > 0u64 {
+            return .Some(CodexEvent.AgentDelta { text: d })
+        }
+        return .None
+    }
+    if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta" {
+        let d = params.str_or("delta", "") catch { _ => "" }
+        if std.text.len(d) > 0u64 {
+            return .Some(CodexEvent.ReasoningDelta { text: d })
+        }
+        return .None
+    }
+    if method == "item/commandExecution/outputDelta" {
+        let d = params.str_or("delta", "") catch { _ => "" }
+        if std.text.len(d) > 0u64 {
+            return .Some(CodexEvent.CommandOutputDelta { text: d })
+        }
+        return .None
+    }
+    if method == "item/started" {
+        match params.opt_field("item") catch { _ => .None } {
+            .Some(item) => {
+                let itype = item.str_or("type", "") catch { _ => "" }
+                return .Some(CodexEvent.ItemStarted {
+                    item_type: itype.clone(),
+                    summary: codex_summarize_item(item, itype),
+                })
+            }
+            .None => return .None,
+        }
+    }
+    if method == "item/completed" {
+        match params.opt_field("item") catch { _ => .None } {
+            .Some(item) => {
+                let itype = item.str_or("type", "") catch { _ => "" }
+                let text = item.str_or("text", "") catch { _ => "" }
+                let status = item.str_or("status", "completed") catch { _ => "completed" }
+                return .Some(CodexEvent.ItemCompleted {
+                    item_type: itype.clone(),
+                    text,
+                    summary: codex_summarize_item(item, itype),
+                    status,
+                })
+            }
+            .None => return .None,
+        }
+    }
+    if method == "turn/completed" {
+        let turn_id = ""
+        let status = "completed"
+        let in_tok: u64 = 0u64
+        let out_tok: u64 = 0u64
+        match params.opt_field("turn") catch { _ => .None } {
+            .Some(t) => {
+                turn_id = t.str_or("id", "") catch { _ => "" }
+                status = t.str_or("status", "completed") catch { _ => "completed" }
+                match t.opt_field("usage") catch { _ => .None } {
+                    .Some(u) => {
+                        in_tok = u.u64_or("inputTokens", u.u64_or("input_tokens", 0u64) catch { _ => 0u64 }) catch { _ => 0u64 }
+                        out_tok = u.u64_or("outputTokens", u.u64_or("output_tokens", 0u64) catch { _ => 0u64 }) catch { _ => 0u64 }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if status == "interrupted" || status == "cancelled" {
+            return .Some(CodexEvent.TurnCancelled)
+        }
+        if status == "failed" {
+            let err_msg = match params.opt_field("turn") catch { _ => .None } {
+                .Some(t2) => match t2.opt_field("error") catch { _ => .None } {
+                    .Some(e) => e.str_or("message", "") catch { _ => "" },
+                    .None => "",
+                },
+                .None => "",
+            }
+            if err_msg.is_empty() {
+                err_msg = match params.opt_field("error") catch { _ => .None } {
+                    .Some(e) => e.str_or("message", "turn failed") catch { _ => "turn failed" },
+                    .None => "turn failed (status=failed)",
+                }
+            }
+            return .Some(CodexEvent.TurnFailed { message: err_msg })
+        }
+        return .Some(CodexEvent.TurnCompleted {
+            turn_id,
+            status,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+        })
+    }
+    if method == "turn/failed" {
+        let msg = match params.opt_field("error") catch { _ => .None } {
+            .Some(e) => e.str_or("message", "turn failed") catch { _ => "turn failed" },
+            .None => params.str_or("message", "turn failed") catch { _ => "turn failed" },
+        }
+        return .Some(CodexEvent.TurnFailed { message: msg })
+    }
+    if method == "turn/cancelled" {
+        return .Some(CodexEvent.TurnCancelled)
+    }
+    if method == "error" {
+        let msg = match params.opt_field("error") catch { _ => .None } {
+            .Some(e) => e.str_or("message", "server error") catch { _ => "server error" },
+            .None => params.str_or("message", "server error") catch { _ => "server error" },
+        }
+        return .Some(CodexEvent.ServerError { message: msg })
+    }
+    .None
+}
+
+pub fn codex_parse_server_request_event(id: str, method: str, line: str) -> Option<CodexEvent> {
+    let b = std.text.Builder.from_str(line)
+    let root = std.json.Cursor.new(b.view_of())
+    let params = match root.opt_field("params") catch { _ => .None } {
+        .Some(p) => p,
+        .None => return .None,
+    }
+
+    if method == "item/commandExecution/requestApproval" {
+        let cmd = params.str_or("command", "") catch { _ => "" }
+        let cwd = params.str_or("cwd", "") catch { _ => "" }
+        let reason = params.str_or("reason", "") catch { _ => "" }
+        let summary = if std.text.len(cmd) > 0u64 { "command: $cmd" } else { "command execution" }
+        let pb = std.text.Builder.new()
+        if std.text.len(cmd) > 0u64 {
+            pb.push_line("$ $cmd")
+        }
+        if std.text.len(cwd) > 0u64 {
+            pb.push_line("cwd: $cwd")
+        }
+        if std.text.len(reason) > 0u64 {
+            pb.push_str("reason: $reason")
+        }
+        return .Some(CodexEvent.ApprovalRequired {
+            id: id.clone(),
+            kind: "commandExecution",
+            summary,
+            preview: std.text.trim(pb.finish()),
+        })
+    }
+
+    if method == "item/fileChange/requestApproval" {
+        let reason = params.str_or("reason", "") catch { _ => "" }
+        let pb = std.text.Builder.new()
+        match params.opt_field("changes") catch { _ => .None } {
+            .Some(arr) => {
+                let cur = arr
+                while true {
+                    match cur.next_elem() catch { _ => .None } {
+                        .Some(c) => {
+                            let path = c.str_or("path", "") catch { _ => "" }
+                            let kind = c.str_or("kind", "update") catch { _ => "update" }
+                            pb.push_line("$kind: $path")
+                        }
+                        .None => break,
+                    }
+                }
+            }
+            .None => {}
+        }
+        if std.text.len(reason) > 0u64 {
+            pb.push_str("reason: $reason")
+        }
+        return .Some(CodexEvent.ApprovalRequired {
+            id: id.clone(),
+            kind: "fileChange",
+            summary: "file change approval",
+            preview: std.text.trim(pb.finish()),
+        })
+    }
+
+    if method == "mcpServer/elicitation/request" {
+        let sname = params.str_or("serverName", "mcp") catch { _ => "mcp" }
+        let msg = params.str_or("message", "") catch { _ => "" }
+        return .Some(CodexEvent.McpElicitationRequired {
+            id: id.clone(),
+            server_name: sname,
+            message: msg,
+        })
+    }
+
+    .Some(CodexEvent.UnknownServerRequest {
+        id: id.clone(),
+        method: method.clone(),
+    })
+}
+
+pub struct CodexSession {
+    pub child: ChildProc,
+    pub thread_id: str = "",
+    pub active_turn_id: str = "",
+    pub account_badge: str = "Codex app-server",
+    pub approval_policy_wire: str = "",
+    pub next_rpc_id: u64 = 1u64,
+    pub started: bool = false,
+}
+
+pub fn CodexSession.new_empty() -> CodexSession {
+    CodexSession {
+        child: ChildProc {},
+        thread_id: "",
+        active_turn_id: "",
+        account_badge: "Codex app-server",
+        approval_policy_wire: "",
+        next_rpc_id: 1u64,
+        started: false,
+    }
+}
+
+pub fn codex_next_id(mut cs: CodexSession) -> u64 {
+    let id = cs.next_rpc_id
+    cs.next_rpc_id += 1u64
+    id
+}
+
+pub fn codex_wait_response(mut cs: CodexSession, want_id: str, timeout_loops: u64 = 200u64) -> Option<(bool, str, str)> needs { StdioProcSys } {
+    let loops: u64 = 0u64
+    while loops < timeout_loops {
+        loops += 1u64
+        match read_child_line(mut cs.child, 50i32) {
+            .Line { text } => {
+                match codex_parse_rpc_frame(text) {
+                    .Response { id, ok, line, error_msg } => {
+                        if id == want_id {
+                            return .Some((ok, line, error_msg))
+                        }
+                    }
+                    .ServerRequest { id, method, .. } => {
+                        let _ = write_child_line(cs.child, codex_encode_method_not_found(id, method))
+                    }
+                    .Notification { .. } | .Invalid { .. } => {}
+                }
+            }
+            .Timeout => continue,
+            .Eof | .Err { .. } => return .None,
+        }
+    }
+    .None
+}
+
+pub fn codex_ensure_session(
+    mut cs: CodexSession,
+    codex_bin: str,
+    cwd: str,
+    model: str,
+    approval_policy: ApprovalPolicy,
+    resume_thread_id: str,
+    base_instructions: str = "",
+    developer_instructions: str = "",
+    fork_thread_id: str = "",
+    fork_before_turn_id: str = "",
+) -> Result<str, str> needs { StdioProcSys } {
+    if cs.started && !cs.child.closed && !cs.thread_id.is_empty() {
+        return .Ok(cs.thread_id.clone())
+    }
+    let argv = codex_app_server_argv(codex_bin)
+    let child = spawn_child(argv.view_of(), cwd) catch {
+        ProcError.SpawnFailed { detail } | ProcError.Io { detail } => {
+            return .Err("failed to start codex app-server: $detail")
+        }
+    }
+    cs.child = child
+    cs.started = true
+    cs.next_rpc_id = 1u64
+
+    // 1. initialize
+    let init_id = codex_next_id(mut cs)
+    if !write_child_line(cs.child, codex_encode_initialize(init_id)) {
+        let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+        cs.started = false
+        return .Err("failed to send initialize to codex app-server")
+    }
+    match codex_wait_response(mut cs, "$init_id") {
+        .Some((true, _, _)) => {}
+        .Some((false, _, err_msg)) => {
+            let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+            cs.started = false
+            return .Err("codex initialize failed: $err_msg")
+        }
+        .None => {
+            let err_tail = drain_child_stderr(cs.child, 50i32)
+            let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+            cs.started = false
+            let msg = if err_tail.is_empty() { "codex initialize timed out" } else { "codex initialize failed: $err_tail" }
+            return .Err(msg)
+        }
+    }
+    let _ = write_child_line(cs.child, codex_encode_initialized())
+
+    // 2. account/read (best-effort badge)
+    let acc_id = codex_next_id(mut cs)
+    if write_child_line(cs.child, codex_encode_account_read(acc_id)) {
+        match codex_wait_response(mut cs, "$acc_id", 60u64) {
+            .Some((ok, acc_line, _)) => {
+                if ok {
+                    cs.account_badge = codex_extract_account_badge(acc_line)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // 3. thread/fork, thread/resume, or thread/start
+    let pol_wire = codex_approval_policy_wire(approval_policy)
+    cs.approval_policy_wire = pol_wire.clone()
+    let th_id_req = codex_next_id(mut cs)
+    let th_payload = if !fork_thread_id.is_empty() {
+        codex_encode_thread_fork(th_id_req, fork_thread_id, cwd, model, "workspace-write", pol_wire, base_instructions, developer_instructions, fork_before_turn_id)
+    } else if !resume_thread_id.is_empty() {
+        codex_encode_thread_resume(th_id_req, resume_thread_id, cwd, model, "workspace-write", pol_wire, base_instructions, developer_instructions)
+    } else {
+        codex_encode_thread_start(th_id_req, cwd, model, "workspace-write", pol_wire, base_instructions, developer_instructions)
+    }
+    if !write_child_line(cs.child, th_payload) {
+        let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+        cs.started = false
+        return .Err("failed to start/resume codex thread")
+    }
+    match codex_wait_response(mut cs, "$th_id_req") {
+        .Some((true, th_line, _)) => {
+            let tid = codex_extract_thread_id(th_line)
+            if tid.is_empty() {
+                let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+                cs.started = false
+                return .Err("codex app-server did not return a threadId")
+            }
+            cs.thread_id = tid.clone()
+            .Ok(tid)
+        }
+        .Some((false, _, err_msg)) => {
+            let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+            cs.started = false
+            .Err("codex thread error: $err_msg")
+        }
+        .None => {
+            let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+            cs.started = false
+            .Err("codex thread start/resume timed out")
+        }
+    }
+}
+
+pub fn codex_shutdown(mut cs: CodexSession) needs { StdioProcSys } {
+    if cs.started && !cs.child.closed {
+        let _ = stop_child(mut cs.child, CODEX_SIG_TERM)
+    }
+    cs.started = false
+    cs.active_turn_id = ""
+}
+
+// Add input to the turn that is already running (app-server turn/steer).
+pub fn codex_encode_turn_steer(id: u64, thread_id: str, turn_id: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("id", id)
+    w.field_str("method", "turn/steer")
+    w.key("params")
+    w.begin_object()
+    w.field_str("threadId", thread_id)
+    w.field_str("expectedTurnId", turn_id)
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

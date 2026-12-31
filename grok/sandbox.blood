@@ -1,0 +1,129 @@
+namespace blood_pi
+
+// Grok Build's sandbox profiles. File tools are checked here; shell commands run
+// under macOS `sandbox-exec`.
+
+@derive(Eq, Show)
+pub struct Sandbox {
+    pub name: str = "",
+    pub write_roots: Vec<str> = [],
+    // Empty means everything may be read.
+    pub read_roots: Vec<str> = [],
+    pub read_only: Vec<str> = [],
+    pub deny: Vec<str> = [],
+    pub network: bool = true,
+}
+
+// The real location of a path, following links, even when the last parts do not exist.
+pub fn real_path(path: str) -> str needs { std.sys.Process } {
+    let script = "use Cwd 'realpath'; my $$p = shift; my @tail; while (!-e $$p && $$p ne '/' && $$p ne '.') { if (-l $$p) { $$p = readlink($$p) =~ m{^/} ? readlink($$p) : ($$p =~ s{[^/]*$$}{}r) . readlink($$p); next } unshift @tail, ($$p =~ m{([^/]*)/*$$})[0]; $$p =~ s{/*[^/]*/*$$}{}; $$p = '.' if $$p eq '' } my $$r = realpath($$p) // $$p; print join('/', $$r, @tail)"
+    let cmd = std.sys.command("/usr/bin/perl")
+    for a in ["-e", script, "--", path.clone()] { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return path.clone() }
+    let out = res.stdout.trim()
+    if out.is_empty() { path.clone() } else { out.clone() }
+}
+
+fn under(path: str, root: str) -> bool {
+    path == root || path.starts_with("$root/")
+}
+
+fn abs_in(cwd: str, home: str, raw: str) -> str {
+    if raw == "~" { return home.clone() }
+    if raw.starts_with("~/") {
+        let rest = raw[2..raw.len()].clone()
+        return std.path.join(home, rest)
+    }
+    resolve_path(cwd, raw)
+}
+
+// Build a profile: `workspace`, `read-only`, `strict`, `off`, or one from sandbox.toml.
+pub fn sandbox_profile(name: str, home: str, cwd: str, add_dirs: [str]) -> Option<Sandbox> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let base_name = name.clone()
+    let custom: Vec<TomlEntry> = []
+    let table = "profiles.$name"
+    if name != "workspace" && name != "read-only" && name != "strict" && name != "off" {
+        custom = parse_toml(read_or_empty("${grok_home(home)}/sandbox.toml"))
+        if toml_table_json(custom.view_of(), table).is_empty() { return .None }
+        base_name = "workspace"
+        for e in custom {
+            if e.table == table && e.key == "extends" { base_name = strip_quotes(e.value) }
+        }
+    }
+    if base_name == "off" { return .Some(Sandbox { name: "off" }) }
+    let temp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let scratch: Vec<str> = ["/tmp", "/private/tmp", temp.clone(), state_dir(home), "/dev"]
+    let box = Sandbox { name: name.clone() }
+    for p in scratch { box.write_roots.push(real_path(p)) }
+    box.write_roots.push("/dev")
+    if base_name == "workspace" || base_name == "strict" {
+        box.write_roots.push(real_path(cwd))
+        for d in add_dirs { box.write_roots.push(real_path(resolve_path(cwd, d))) }
+    }
+    if base_name != "workspace" { box.network = false }
+    if base_name == "strict" {
+        for p in ["/usr", "/bin", "/sbin", "/System", "/Library", "/private/etc", "/private/var/db", "/opt/homebrew", "/dev", "/Applications/Xcode.app"] { box.read_roots.push(p.clone()) }
+        for p in box.write_roots { box.read_roots.push(p.clone()) }
+        box.read_roots.push(real_path(cwd))
+    }
+    for p in toml_string_list(custom.view_of(), table, "read_write") { box.write_roots.push(real_path(abs_in(cwd, home, p))) }
+    for p in toml_string_list(custom.view_of(), table, "read_only") { box.read_only.push(real_path(abs_in(cwd, home, p))) }
+    for p in toml_string_list(custom.view_of(), table, "deny") { box.deny.push(real_path(abs_in(cwd, home, p))) }
+    for e in custom {
+        if e.table == table && e.key == "restrict_network" { box.network = e.value != "true" }
+    }
+    .Some(box)
+}
+
+pub fn sandbox_refuses(box: Sandbox, path: str, writing: bool) -> bool {
+    if box.name.is_empty() || box.name == "off" { return false }
+    for d in box.deny {
+        if under(path, d) { return true }
+    }
+    if writing {
+        for r in box.read_only {
+            if under(path, r) { return true }
+        }
+        for w in box.write_roots {
+            if under(path, w) { return false }
+        }
+        return true
+    }
+    if box.read_roots.is_empty() { return false }
+    for r in box.read_roots {
+        if under(path, r) { return false }
+    }
+    true
+}
+
+fn quoted(path: str) -> str {
+    "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn subpaths(paths: [str]) -> str {
+    let out = ""
+    for p in paths { out.push(" (subpath ${quoted(p)})") }
+    out
+}
+
+// The seatbelt profile for shell commands. Later rules override earlier ones.
+pub fn seatbelt(box: Sandbox) -> str {
+    let out = "(version 1)(allow default)(deny file-write*)"
+    out.push("(allow file-write*${subpaths(box.write_roots.view_of())})")
+    if !box.read_roots.is_empty() {
+        out.push("(deny file-read-data (subpath \"/\"))(allow file-read-data (literal \"/\")${subpaths(box.read_roots.view_of())})")
+    }
+    if !box.read_only.is_empty() { out.push("(deny file-write*${subpaths(box.read_only.view_of())})") }
+    if !box.deny.is_empty() { out.push("(deny file-read* file-write*${subpaths(box.deny.view_of())})") }
+    if !box.network { out.push("(deny network*)") }
+    out
+}
+
+pub fn shell_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+pub fn sandboxed_command(box: Sandbox, command: str) -> str {
+    if box.name.is_empty() || box.name == "off" { return command.clone() }
+    "exec /usr/bin/sandbox-exec -p ${shell_quote(seatbelt(box))} /bin/sh -c ${shell_quote(command)}"
+}

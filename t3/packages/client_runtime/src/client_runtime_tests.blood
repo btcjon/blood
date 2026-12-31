@@ -1,0 +1,37 @@
+namespace client_runtime
+
+test "unavailable environment settings never fall back" {
+    let rt = ClientRuntime.new()
+    rt.connect("env-a")
+    rt.connect("env-b")
+    rt.envs[0].settings = .Some(contracts.EnvironmentSettings { environment_id: "env-a" })
+    rt.disconnect("env-b")
+
+    let got_a = rt.settings_for("env-a")?
+    assert got_a.environment_id == "env-a"
+
+    let fell_back = try {
+        let _ = rt.settings_for("env-b")?
+        true
+    } catch {
+        ClientError.EnvironmentUnavailable => false
+        _ => true
+    }
+    assert !fell_back
+}
+
+test "apply_event deduplicates by sequence number" {
+    let rt = ClientRuntime.new()
+    rt.connect("local")
+    let ev = contracts.DomainEvent.ThreadCreated {
+        seq: 1
+        thread_id: "thr-1"
+        workspace_path: "/repo"
+        provider_instance_id: "inst-claude-default"
+        permission_mode: .Ask
+    }
+    rt.apply_event("local", ev.clone())?
+    rt.apply_event("local", ev)?
+    assert rt.envs[0].threads.len() == 1
+    assert rt.envs[0].last_seq == 1
+}

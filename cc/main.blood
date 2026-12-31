@@ -1,0 +1,2966 @@
+namespace claude_code_blood
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+    ToolResultOk,
+    ToolResultErr,
+    System,
+    Error,
+}
+
+pub struct TranscriptEntry {
+    pub role: Role,
+    pub text: str,
+}
+
+pub struct PendingPermission {
+    pub id: str,
+    pub name: str,
+    pub summary: str,
+}
+
+pub struct AppState {
+    pub cfg: BackendConfig,
+    pub mode: BackendMode,
+    pub permission_mode: PermissionMode,
+    pub entries: Vec<TranscriptEntry>,
+    pub input: tui.TextInputState,
+    pub session_id: str,
+    pub active_model: str,
+    pub streaming: bool,
+    pub stopping: bool,
+    pub cancel_requested: bool,
+    pub quit_armed: bool,
+    // Lines ended with `\` waiting for the rest, and `!` output the model has not seen.
+    pub pending_lines: str,
+    pub shell_context: str,
+    pub scroll_y: u32,
+    pub auto_scroll: bool,
+    pub turn_count: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub last_cost: str,
+    pub history: Vec<str>,
+    pub history_idx: Option<u64>,
+    pub pending_prompt: Option<PromptRequest>,
+    pub pending_permission: Option<PendingPermission>,
+    pub pending_perm_decision: Option<PermissionDecision>,
+    pub needs_history_reset: bool,
+    pub slash_menu_idx: u64,
+    pub pending_auth_check: bool,
+    pub pending_cli_job: Option<CliJob>,
+    pub pending_handoff: Option<TerminalHandoff>,
+    pub effort: str,
+    pub autocompact: str,
+    pub add_dirs: Vec<str>,
+    pub fork_next_turn: bool,
+    pub session_name: str,
+    pub active_theme: ui.tokens.Theme,
+    pub pending_init_confirm: bool,
+    pub pending_init_overwrite: bool,
+    pub vim_enabled: bool,
+    pub vim_insert: bool,
+    pub queued_prompts: Vec<str>,
+    pub resume_picker_open: bool,
+    pub resume_picker_items: Vec<str>,
+    pub resume_picker_idx: u64,
+    pub accent_color: str,
+    pub focus_mode: bool,
+    pub output_style: str,
+    pub notifications_enabled: bool,
+}
+
+pub fn initial_state(cfg: BackendConfig, resume_id: str) -> AppState {
+    let entries: Vec<TranscriptEntry> = []
+    entries.push(TranscriptEntry {
+        role: Role.System,
+        text: "blood-cc ${APP_VERSION}  ·  ${mode_label(cfg.mode)}  ·  ${if cfg.model.is_empty() { "default model" } else { cfg.model.clone() }}  ·  cwd=${cfg.cwd}",
+    })
+    entries.push(TranscriptEntry {
+        role: Role.System,
+        text: "Type a coding task or / for the slash-command menu (/auth, /login, /status, /model, /permissions, /plan, /theme, /skills, /hooks, /init, /compact, /help).",
+    })
+    if !resume_id.is_empty() {
+        entries.push(TranscriptEntry {
+            role: Role.System,
+            text: "Resuming session: ${resume_id}",
+        })
+    }
+    AppState {
+        mode: cfg.mode,
+        permission_mode: cfg.permission_mode,
+        active_model: cfg.model.clone(),
+        cfg: cfg.clone(),
+        entries: entries,
+        input: tui.TextInputState.single_line(),
+        session_id: resume_id.clone(),
+        streaming: false,
+        stopping: false,
+        cancel_requested: false,
+        quit_armed: false,
+        pending_lines: "",
+        shell_context: "",
+        scroll_y: 0u32,
+        auto_scroll: true,
+        turn_count: 0u64,
+        total_input_tokens: 0u64,
+        total_output_tokens: 0u64,
+        last_cost: "",
+        history: [],
+        history_idx: .None,
+        pending_prompt: .None,
+        pending_permission: .None,
+        pending_perm_decision: .None,
+        needs_history_reset: false,
+        slash_menu_idx: 0u64,
+        pending_auth_check: false,
+        pending_cli_job: .None,
+        pending_handoff: .None,
+        effort: cfg.effort.clone(),
+        autocompact: cfg.autocompact.clone(),
+        add_dirs: clone_str_vec(cfg.add_dirs),
+        fork_next_turn: false,
+        session_name: cfg.session_name.clone(),
+        active_theme: ui.tokens.Theme.Dark,
+        pending_init_confirm: false,
+        pending_init_overwrite: false,
+        vim_enabled: false,
+        vim_insert: true,
+        queued_prompts: [],
+        resume_picker_open: false,
+        resume_picker_items: [],
+        resume_picker_idx: 0u64,
+        accent_color: "",
+        focus_mode: false,
+        output_style: "",
+        notifications_enabled: false,
+    }
+}
+
+priv fn estimate_entry_lines(text: str) -> u64 {
+    let lines: u64 = 1u64
+    let col: u64 = 0u64
+    let bytes = std.text.into_bytes(text.clone())
+    let bv = bytes.view_of()
+    let i: u64 = 0u64
+    while i < bv.len() {
+        let ch = bv[i]
+        if ch == 10u8 {
+            lines = lines + 1u64
+            col = 0u64
+        } else {
+            col = col + 1u64
+            if col >= 96u64 {
+                lines = lines + 1u64
+                col = 0u64
+            }
+        }
+        i = i + 1u64
+    }
+    lines
+}
+
+priv fn bump_tail_scroll(mut s: AppState) {
+    if s.auto_scroll {
+        let total_lines: u64 = 0u64
+        let i: u64 = 0u64
+        let n = s.entries.len()
+        while i < n {
+            match s.entries.get_view(i) {
+                .Some(e) => {
+                    let extra: u64 = if e.role == Role.User || e.role == Role.Error { 3u64 } else if e.role == Role.Assistant { 2u64 } else { 1u64 }
+                    total_lines = total_lines + estimate_entry_lines(e.text) + extra
+                },
+                .None => {},
+            }
+            i = i + 1u64
+        }
+        if total_lines > 12u64 {
+            s.scroll_y = (total_lines - 12u64).to_u32()
+        } else {
+            s.scroll_y = 0u32
+        }
+    }
+}
+
+pub fn apply_msg(mut s: AppState, msg: AppMsg) -> tui.Action {
+    match msg {
+        .SessionInit { session_id, model } => {
+            if !session_id.is_empty() {
+                s.session_id = session_id.clone()
+            }
+            if !model.is_empty() {
+                s.active_model = model.clone()
+            }
+            tui.Action.Redraw
+        },
+        .TextDelta { text } => {
+            let n = s.entries.len()
+            if n > 0u64 {
+                let last_idx = n - 1u64
+                match s.entries.get_view(last_idx) {
+                    .Some(last) => {
+                        if last.role == Role.Assistant {
+                            let merged = "${last.text}${text}"
+                            s.entries.set(last_idx, TranscriptEntry { role: Role.Assistant, text: merged.clone() }) catch {
+                                NotFound => s.entries.push(TranscriptEntry { role: Role.Assistant, text: merged }),
+                            }
+                            bump_tail_scroll(mut s)
+                            return tui.Action.Redraw
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            s.entries.push(TranscriptEntry { role: Role.Assistant, text: text.clone() })
+            bump_tail_scroll(mut s)
+            tui.Action.Redraw
+        },
+        .ToolUse { summary, .. } => {
+            s.entries.push(TranscriptEntry { role: Role.Tool, text: "Tool: ${summary}" })
+            bump_tail_scroll(mut s)
+            tui.Action.Redraw
+        },
+        .ToolResult { summary, is_error } => {
+            let role = if is_error { Role.ToolResultErr } else { Role.ToolResultOk }
+            let prefix = if is_error { "✗ " } else { "↳ " }
+            s.entries.push(TranscriptEntry { role: role, text: "${prefix}${summary}" })
+            bump_tail_scroll(mut s)
+            tui.Action.Redraw
+        },
+        .PermissionRequest { id, name, summary } => {
+            s.pending_permission = .Some(PendingPermission {
+                id: id.clone(),
+                name: name.clone(),
+                summary: summary.clone(),
+            })
+            tui.Action.Redraw
+        },
+        .Usage { input_tokens, output_tokens } => {
+            s.total_input_tokens = s.total_input_tokens + input_tokens
+            s.total_output_tokens = s.total_output_tokens + output_tokens
+            tui.Action.Redraw
+        },
+        .TurnDone { session_id, cost_usd, input_tokens, output_tokens } => {
+            s.stopping = false
+            if !session_id.is_empty() {
+                s.session_id = session_id.clone()
+            }
+            if !cost_usd.is_empty() {
+                s.last_cost = cost_usd.clone()
+            }
+            s.total_input_tokens = s.total_input_tokens + input_tokens
+            s.total_output_tokens = s.total_output_tokens + output_tokens
+            s.turn_count = s.turn_count + 1u64
+            s.streaming = false
+            s.pending_permission = .None
+            if !s.queued_prompts.is_empty() {
+                let next_prompt = (s.queued_prompts.get_view(0u64) ?? "").to_owned()
+                let remaining: Vec<str> = []
+                let qi: u64 = 1u64
+                while qi < s.queued_prompts.len() {
+                    match s.queued_prompts.get_view(qi) {
+                        .Some(qp) => remaining.push(qp.to_owned()),
+                        .None => {},
+                    }
+                    qi = qi + 1u64
+                }
+                s.queued_prompts = remaining
+                if !next_prompt.is_empty() {
+                    s.entries.push(TranscriptEntry { role: Role.User, text: next_prompt.clone() })
+                    s.entries.push(TranscriptEntry { role: Role.Assistant, text: "" })
+                    s.streaming = true
+                    s.auto_scroll = true
+                    s.pending_prompt = .Some(PromptRequest {
+                        prompt: next_prompt,
+                        session_id: s.session_id.clone(),
+                        mode: s.mode,
+                        model: s.active_model.clone(),
+                        effort: s.effort.clone(),
+                        autocompact: s.autocompact.clone(),
+                        permission_mode: s.permission_mode,
+                        add_dirs: clone_str_vec(s.add_dirs),
+                        output_style: s.output_style.clone(),
+                        fork_session: s.fork_next_turn,
+                        reset_history: false,
+                        auth_only: false,
+                        cli_job: .None,
+                    })
+                    s.fork_next_turn = false
+                }
+            }
+            bump_tail_scroll(mut s)
+            tui.Action.Redraw
+        },
+        .SystemNote { text } => {
+            add_system_note(mut s, text)
+            tui.Action.Redraw
+        },
+        .Error { message } => {
+            s.stopping = false
+            s.streaming = false
+            s.pending_permission = .None
+            s.entries.push(TranscriptEntry { role: Role.Error, text: message.clone() })
+            bump_tail_scroll(mut s)
+            tui.Action.Redraw
+        },
+    }
+}
+
+priv fn add_system_note(mut s: AppState, text: str) {
+    s.entries.push(TranscriptEntry { role: Role.System, text: text.clone() })
+    bump_tail_scroll(mut s)
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        match src.get_view(i) {
+            .Some(v) => out.push(v.to_owned()),
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn queue_claude_cli_job(mut s: AppState, label: str, args: Vec<str>) -> tui.Action {
+    s.pending_cli_job = .Some(CliJob {
+        label: label.clone(),
+        bin: s.cfg.claude_bin.clone(),
+        args: clone_str_vec(args),
+    })
+    add_system_note(mut s, "Running ${label}…")
+    tui.Action.Redraw
+}
+
+priv fn queue_handoff(mut s: AppState, label: str, args: Vec<str>, check_auth_first: bool) -> tui.Action {
+    s.pending_handoff = .Some(TerminalHandoff {
+        label: label.clone(),
+        args: clone_str_vec(args),
+        check_auth_first: check_auth_first,
+    })
+    tui.Action.Quit
+}
+
+priv fn format_active_cli_flags(s: AppState) -> str {
+    let parts: Vec<str> = []
+    if !s.cfg.allowed_tools.is_empty() {
+        parts.push("allowedTools=${std.text.join(s.cfg.allowed_tools, ",")}")
+    }
+    if !s.cfg.disallowed_tools.is_empty() {
+        parts.push("disallowedTools=${std.text.join(s.cfg.disallowed_tools, ",")}")
+    }
+    if !s.add_dirs.is_empty() {
+        parts.push("add_dirs=${std.text.join(s.add_dirs, ",")}")
+    }
+    if !s.cfg.settings.is_empty() {
+        parts.push("settings=${s.cfg.settings}")
+    }
+    if !s.cfg.setting_sources.is_empty() {
+        parts.push("setting_sources=${s.cfg.setting_sources}")
+    }
+    if !s.cfg.fallback_model.is_empty() {
+        parts.push("fallback_model=${s.cfg.fallback_model}")
+    }
+    if !s.session_name.is_empty() {
+        parts.push("name=${s.session_name}")
+    }
+    if !s.cfg.session_id.is_empty() {
+        parts.push("session_id_flag=${s.cfg.session_id}")
+    }
+    if s.cfg.no_session_persistence {
+        parts.push("no_session_persistence=true")
+    }
+    if !s.cfg.mcp_configs.is_empty() {
+        parts.push("mcp_configs=${s.cfg.mcp_configs.len()}")
+    }
+    if s.cfg.strict_mcp_config {
+        parts.push("strict_mcp_config=true")
+    }
+    if !s.cfg.agent.is_empty() {
+        parts.push("agent=${s.cfg.agent}")
+    }
+    if !s.cfg.agents.is_empty() {
+        parts.push("agents=set")
+    }
+    if !s.cfg.plugin_dirs.is_empty() {
+        parts.push("plugin_dirs=${s.cfg.plugin_dirs.len()}")
+    }
+    if !s.cfg.max_budget_usd.is_empty() {
+        parts.push("max_budget_usd=${s.cfg.max_budget_usd}")
+    }
+    if !s.cfg.output_format.is_empty() {
+        parts.push("output_format=${s.cfg.output_format}")
+    }
+    if !s.cfg.input_format.is_empty() {
+        parts.push("input_format=${s.cfg.input_format}")
+    }
+    if !s.cfg.json_schema.is_empty() {
+        parts.push("json_schema=set")
+    }
+    if s.cfg.verbose { parts.push("verbose=true") }
+    if s.cfg.bare { parts.push("bare=true") }
+    if s.cfg.restricted { parts.push("restricted=true") }
+    if s.cfg.safe_mode { parts.push("safe_mode=true") }
+    if s.cfg.disable_slash_commands { parts.push("disable_slash_commands=true") }
+    if s.cfg.brief { parts.push("brief=true") }
+    if s.cfg.worktree {
+        let wt = if s.cfg.worktree_name.is_empty() { "true" } else { s.cfg.worktree_name }
+        parts.push("worktree=${wt}")
+    }
+    if !s.cfg.tmux_mode.is_empty() {
+        parts.push("tmux=${s.cfg.tmux_mode}")
+    }
+    if s.cfg.from_pr {
+        let pr = if s.cfg.from_pr_value.is_empty() { "true" } else { s.cfg.from_pr_value }
+        parts.push("from_pr=${pr}")
+    }
+    if s.cfg.chrome { parts.push("chrome=true") }
+    if s.cfg.no_chrome { parts.push("no_chrome=true") }
+    if parts.is_empty() {
+        return "none"
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn official_resume_args(s: AppState) -> Vec<str> {
+    let args: Vec<str> = []
+    if !s.session_id.is_empty() {
+        args.push("--resume")
+        args.push(s.session_id.clone())
+    }
+    if !s.active_model.is_empty() && s.active_model != "claude-sonnet-5-6" {
+        args.push("--model")
+        args.push(s.active_model.clone())
+    }
+    if !s.effort.is_empty() {
+        args.push("--effort")
+        args.push(s.effort.clone())
+    }
+    if !s.autocompact.is_empty() {
+        args.push("--autocompact")
+        args.push(s.autocompact.clone())
+    }
+    if s.permission_mode != PermissionMode.Default {
+        args.push("--permission-mode")
+        args.push(permission_mode_label(s.permission_mode))
+    }
+    let di: u64 = 0u64
+    let dn = s.add_dirs.len()
+    while di < dn {
+        match s.add_dirs.get_view(di) {
+            .Some(d) => {
+                args.push("--add-dir")
+                args.push(d.to_owned())
+            },
+            .None => {},
+        }
+        di = di + 1u64
+    }
+    let ati: u64 = 0u64
+    let atn = s.cfg.allowed_tools.len()
+    while ati < atn {
+        match s.cfg.allowed_tools.get_view(ati) {
+            .Some(t) => {
+                args.push("--allowedTools")
+                args.push(t.to_owned())
+            },
+            .None => {},
+        }
+        ati = ati + 1u64
+    }
+    let dti: u64 = 0u64
+    let dtn = s.cfg.disallowed_tools.len()
+    while dti < dtn {
+        match s.cfg.disallowed_tools.get_view(dti) {
+            .Some(t) => {
+                args.push("--disallowedTools")
+                args.push(t.to_owned())
+            },
+            .None => {},
+        }
+        dti = dti + 1u64
+    }
+    if !s.cfg.settings.is_empty() {
+        args.push("--settings")
+        args.push(s.cfg.settings.clone())
+    }
+    if !s.cfg.setting_sources.is_empty() {
+        args.push("--setting-sources")
+        args.push(s.cfg.setting_sources.clone())
+    }
+    if !s.cfg.fallback_model.is_empty() {
+        args.push("--fallback-model")
+        args.push(s.cfg.fallback_model.clone())
+    }
+    let mci: u64 = 0u64
+    let mcn = s.cfg.mcp_configs.len()
+    while mci < mcn {
+        match s.cfg.mcp_configs.get_view(mci) {
+            .Some(mc) => {
+                args.push("--mcp-config")
+                args.push(mc.to_owned())
+            },
+            .None => {},
+        }
+        mci = mci + 1u64
+    }
+    if s.cfg.strict_mcp_config {
+        args.push("--strict-mcp-config")
+    }
+    if !s.cfg.agent.is_empty() {
+        args.push("--agent")
+        args.push(s.cfg.agent.clone())
+    }
+    if !s.cfg.agents.is_empty() {
+        args.push("--agents")
+        args.push(s.cfg.agents.clone())
+    }
+    let pdi: u64 = 0u64
+    let pdn = s.cfg.plugin_dirs.len()
+    while pdi < pdn {
+        match s.cfg.plugin_dirs.get_view(pdi) {
+            .Some(pd) => {
+                args.push("--plugin-dir")
+                args.push(pd.to_owned())
+            },
+            .None => {},
+        }
+        pdi = pdi + 1u64
+    }
+    if s.cfg.bare {
+        args.push("--bare")
+    }
+    if s.cfg.restricted {
+        args.push("--restricted")
+    }
+    if s.cfg.safe_mode {
+        args.push("--safe-mode")
+    }
+    if s.cfg.disable_slash_commands {
+        args.push("--disable-slash-commands")
+    }
+    if s.cfg.brief {
+        args.push("--brief")
+    }
+    if s.cfg.worktree {
+        args.push("--worktree")
+        if !s.cfg.worktree_name.is_empty() {
+            args.push(s.cfg.worktree_name.clone())
+        }
+    }
+    if s.cfg.tmux_mode == "classic" {
+        args.push("--tmux=classic")
+    } else if !s.cfg.tmux_mode.is_empty() {
+        args.push("--tmux")
+    }
+    if s.cfg.from_pr {
+        args.push("--from-pr")
+        if !s.cfg.from_pr_value.is_empty() {
+            args.push(s.cfg.from_pr_value.clone())
+        }
+    }
+    if s.cfg.chrome {
+        args.push("--chrome")
+    }
+    if s.cfg.no_chrome {
+        args.push("--no-chrome")
+    }
+    args
+}
+
+priv fn append_str_vec(mut dst: Vec<str>, src: Vec<str>) {
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        match src.get_view(i) {
+            .Some(v) => dst.push(v.to_owned()),
+            .None => {},
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn run_slash_command(mut s: AppState, cmd: SlashCmd) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    match cmd {
+        .Help => {
+            add_system_note(mut s, "Slash commands (type / to open interactive autocomplete menu):")
+            let lines = format_slash_help_lines()
+            let i: u64 = 0u64
+            let n = lines.len()
+            while i < n {
+                match lines.get_view(i) {
+                    .Some(line) => add_system_note(mut s, line.to_owned()),
+                    .None => {},
+                }
+                i = i + 1u64
+            }
+            add_system_note(mut s, "Keys: Enter=Send  Tab=Complete  Up/Down=Menu/Scroll  PgUp/PgDn=Scroll  Ctrl+P/N=History  Ctrl+L=Clear  Esc=Stop answer  Ctrl+C twice=Quit  Shift+Tab=Mode  !cmd=Shell  \\+Enter=New line  (Permission: y=Allow a=Always n=Deny)")
+            tui.Action.Redraw
+        },
+        .Auth => {
+            s.pending_auth_check = true
+            add_system_note(mut s, "Checking account status via '${s.cfg.claude_bin} auth status --text'…")
+            tui.Action.Redraw
+        },
+        .Login { method } => {
+            let args: Vec<str> = ["auth", "login"]
+            if method == "console" {
+                args.push("--console")
+            } else if method == "sso" {
+                args.push("--sso")
+            } else if method == "claudeai" {
+                args.push("--claudeai")
+            }
+            queue_handoff(mut s, "claude auth login", args, true)
+        },
+        .Logout => {
+            let args: Vec<str> = ["auth", "logout"]
+            queue_handoff(mut s, "claude auth logout", args, false)
+        },
+        .Clear => {
+            s.entries = []
+            s.scroll_y = 0u32
+            s.auto_scroll = true
+            s.session_id = ""
+            s.needs_history_reset = true
+            add_system_note(mut s, "Cleared transcript and started a fresh session.")
+            tui.Action.Redraw
+        },
+        .Resume { id } => {
+            if id.is_empty() {
+                let items = list_local_sessions(s.cfg.cwd)
+                if !s.session_id.is_empty() {
+                    let already = false
+                    let li: u64 = 0u64
+                    while li < items.len() {
+                        match items.get_view(li) {
+                            .Some(row) => {
+                                if extract_session_id(row) == s.session_id {
+                                    already = true
+                                    break
+                                }
+                            },
+                            .None => {},
+                        }
+                        li = li + 1u64
+                    }
+                    if !already {
+                        let cur_row = if s.session_name.is_empty() {
+                            s.session_id.clone()
+                        } else {
+                            "${s.session_id}  (${s.session_name})"
+                        }
+                        items.push(cur_row)
+                    }
+                }
+                if items.is_empty() {
+                    add_system_note(mut s, "No local sessions found in ${s.cfg.cwd}. Pass `/resume <id>` or run `/handoff` for the official session picker.")
+                } else {
+                    s.resume_picker_items = items
+                    s.resume_picker_idx = 0u64
+                    s.resume_picker_open = true
+                    add_system_note(mut s, "Opened local session picker (${s.resume_picker_items.len()} session(s)). ↑/↓ select · Enter switch · o official handoff · Esc close.")
+                }
+            } else {
+                s.session_id = id.clone()
+                s.needs_history_reset = false
+                record_session_entry(s.cfg.cwd, id, s.session_name)
+                add_system_note(mut s, "Active session set to: ${id}")
+            }
+            tui.Action.Redraw
+        },
+        .Rename { name } => {
+            if name.is_empty() {
+                let cur = if s.session_name.is_empty() { "(unnamed)" } else { s.session_name }
+                add_system_note(mut s, "Session name: ${cur} (usage: /rename <name>)")
+                return tui.Action.Redraw
+            }
+            s.session_name = name.clone()
+            if !s.session_id.is_empty() {
+                record_session_entry(s.cfg.cwd, s.session_id, name)
+            }
+            if s.mode == BackendMode.ClaudeSub && !s.session_id.is_empty() {
+                let prompt = "/rename ${name}"
+                s.entries.push(TranscriptEntry { role: Role.System, text: "Renaming session via official CLI: ${name}" })
+                s.entries.push(TranscriptEntry { role: Role.Assistant, text: "" })
+                s.streaming = true
+                s.auto_scroll = true
+                bump_tail_scroll(mut s)
+                s.pending_prompt = .Some(PromptRequest {
+                    prompt: prompt,
+                    session_id: s.session_id.clone(),
+                    mode: s.mode,
+                    model: s.active_model.clone(),
+                    effort: s.effort.clone(),
+                    autocompact: s.autocompact.clone(),
+                    permission_mode: s.permission_mode,
+                    add_dirs: clone_str_vec(s.add_dirs),
+                        output_style: s.output_style.clone(),
+                    fork_session: false,
+                    reset_history: false,
+                    auth_only: false,
+                    cli_job: .None,
+                })
+            } else {
+                add_system_note(mut s, "Session display name set to: ${name}")
+            }
+            tui.Action.Redraw
+        },
+        .Branch { name } => {
+            if s.session_id.is_empty() {
+                s.fork_next_turn = false
+                if !name.is_empty() {
+                    s.session_name = name.clone()
+                    add_system_note(mut s, "No active session to fork yet (--fork-session requires --resume/--continue). Saved display name '${name}'; start a turn or run `/resume <id>` first.")
+                } else {
+                    add_system_note(mut s, "No active session to fork yet (--fork-session requires --resume/--continue). Start a turn or run `/resume <id>` first.")
+                }
+                return tui.Action.Redraw
+            }
+            s.fork_next_turn = true
+            if !name.is_empty() {
+                s.session_name = name.clone()
+                add_system_note(mut s, "Next turn will fork session ${s.session_id} (--fork-session) as '${name}'.")
+            } else {
+                add_system_note(mut s, "Next turn will fork session ${s.session_id} (--fork-session).")
+            }
+            tui.Action.Redraw
+        },
+        .AddDir { path } => {
+            if path.is_empty() {
+                if s.add_dirs.is_empty() {
+                    add_system_note(mut s, "No extra directories added (usage: /add-dir <path>).")
+                } else {
+                    add_system_note(mut s, "Added dirs: ${std.text.join(s.add_dirs, ", ")}")
+                }
+            } else if s.mode == BackendMode.AnthropicHttp {
+                add_system_note(mut s, "Cannot add '${path}': --add-dir is only enforced on the subscription CLI backend (/backend cli).")
+            } else {
+                s.add_dirs.push(path.clone())
+                add_system_note(mut s, "Added working directory (--add-dir): ${path}")
+            }
+            tui.Action.Redraw
+        },
+        .Effort { level } => {
+            let lv = level.lower()
+            if lv.is_empty() {
+                let cur = if s.effort.is_empty() { "(default)" } else { s.effort }
+                add_system_note(mut s, "Effort level: ${cur}")
+            } else if lv == "low" || lv == "medium" || lv == "high" || lv == "xhigh" || lv == "max" {
+                s.effort = lv.clone()
+                add_system_note(mut s, "Effort level set to: ${lv} (--effort ${lv})")
+            } else {
+                add_system_note(mut s, "Unknown effort '${level}'. Use: low | medium | high | xhigh | max")
+            }
+            tui.Action.Redraw
+        },
+        .Model { name } => {
+            if name.is_empty() {
+                add_system_note(mut s, "Active model: ${s.active_model}")
+            } else {
+                s.active_model = name.clone()
+                add_system_note(mut s, "Switched model to: ${name}")
+            }
+            tui.Action.Redraw
+        },
+        .Mode { raw } => {
+            if raw.is_empty() {
+                add_system_note(mut s, "Permission mode: ${permission_mode_label(s.permission_mode)}")
+            } else {
+                match parse_permission_mode(raw) {
+                    .Some(pm) => {
+                        if s.mode == BackendMode.AnthropicHttp && !permission_mode_supported_http(pm) {
+                            let mlabel = permission_mode_label(pm)
+                            add_system_note(mut s, "Permission mode '${mlabel}' is only supported on the subscription CLI backend (/backend cli); direct HTTP mode cannot emulate official ${mlabel} semantics.")
+                        } else {
+                            s.permission_mode = pm
+                            add_system_note(mut s, "Permission mode set to: ${permission_mode_label(pm)}")
+                        }
+                    },
+                    .None => {
+                        add_system_note(mut s, "Unknown mode '${raw}'. Use: default | acceptEdits | auto | manual | dontAsk | plan | bypassPermissions")
+                    },
+                }
+            }
+            tui.Action.Redraw
+        },
+        .Plan => {
+            s.permission_mode = PermissionMode.Plan
+            add_system_note(mut s, "Permission mode set to: plan (--permission-mode plan; mutating tools require approval).")
+            tui.Action.Redraw
+        },
+        .Theme { name } => {
+            let t = name.lower()
+            if t.is_empty() {
+                match s.active_theme {
+                    .Dark => {
+                        s.active_theme = ui.tokens.Theme.Light
+                        add_system_note(mut s, "Theme switched to: light")
+                    },
+                    .Light => {
+                        s.active_theme = ui.tokens.Theme.Dark
+                        add_system_note(mut s, "Theme switched to: dark")
+                    },
+                }
+            } else if t == "dark" {
+                s.active_theme = ui.tokens.Theme.Dark
+                add_system_note(mut s, "Theme switched to: dark")
+            } else if t == "light" {
+                s.active_theme = ui.tokens.Theme.Light
+                add_system_note(mut s, "Theme switched to: light")
+            } else {
+                add_system_note(mut s, "Unknown theme '${name}'. Use: dark | light")
+            }
+            tui.Action.Redraw
+        },
+        .Backend { raw } => {
+            if raw.is_empty() {
+                add_system_note(mut s, "Active backend: ${mode_label(s.mode)}")
+            } else if raw == "cli" {
+                s.mode = BackendMode.ClaudeSub
+                add_system_note(mut s, "Switched backend to: ${mode_label(s.mode)}")
+            } else if raw == "http" {
+                if s.cfg.api_key.is_empty() {
+                    add_system_note(mut s, "Cannot switch to HTTP backend: ANTHROPIC_API_KEY is not set.")
+                } else if !permission_mode_supported_http(s.permission_mode) {
+                    let mlabel = permission_mode_label(s.permission_mode)
+                    add_system_note(mut s, "Cannot switch to HTTP backend while permission mode is '${mlabel}'. Run `/permissions default|manual|acceptEdits|plan|bypassPermissions` first.")
+                } else if !s.add_dirs.is_empty() || !s.cfg.allowed_tools.is_empty() || !s.cfg.disallowed_tools.is_empty() || !s.cfg.settings.is_empty() || !s.cfg.setting_sources.is_empty() || !s.cfg.fallback_model.is_empty() || !s.effort.is_empty() || !s.autocompact.is_empty() || !s.cfg.session_name.is_empty() || !s.cfg.session_id.is_empty() || s.cfg.no_session_persistence || !s.cfg.mcp_configs.is_empty() || s.cfg.strict_mcp_config || !s.cfg.agent.is_empty() || !s.cfg.agents.is_empty() || !s.cfg.plugin_dirs.is_empty() || !s.cfg.max_budget_usd.is_empty() || !s.cfg.output_format.is_empty() || !s.cfg.input_format.is_empty() || !s.cfg.json_schema.is_empty() || s.cfg.verbose || s.cfg.bare || s.cfg.restricted || s.cfg.safe_mode || s.cfg.disable_slash_commands || s.cfg.brief || s.cfg.worktree || !s.cfg.tmux_mode.is_empty() || s.cfg.from_pr || s.cfg.chrome || s.cfg.no_chrome {
+                    add_system_note(mut s, "Cannot switch to HTTP backend while CLI-only options are active (tool/dir/settings/effort/session/mcp/agent/plugin/budget/format/execution flags).")
+                } else {
+                    s.mode = BackendMode.AnthropicHttp
+                    add_system_note(mut s, "Switched backend to: ${mode_label(s.mode)}")
+                }
+            } else {
+                add_system_note(mut s, "Unknown backend '${raw}'. Use: cli | http")
+            }
+            tui.Action.Redraw
+        },
+        .Status => {
+            let sid = if s.session_id.is_empty() { "(new)" } else { s.session_id }
+            let eff = if s.effort.is_empty() { "default" } else { s.effort }
+            let flags_s = format_active_cli_flags(s)
+            add_system_note(
+                mut s,
+                "Status: ${mode_label(s.mode)} | model=${s.active_model} | effort=${eff} | mode=${permission_mode_label(s.permission_mode)} | session=${sid} | dirs=${s.add_dirs.len()} | turns=${s.turn_count} | flags=${flags_s} | cwd=${s.cfg.cwd}",
+            )
+            if s.mode == BackendMode.ClaudeSub {
+                s.pending_auth_check = true
+            }
+            tui.Action.Redraw
+        },
+        .Context => {
+            let n = s.entries.len()
+            let total_chars: u64 = 0u64
+            let i: u64 = 0u64
+            while i < n {
+                match s.entries.get_view(i) {
+                    .Some(e) => total_chars = total_chars + e.text.len(),
+                    .None => {},
+                }
+                i = i + 1u64
+            }
+            let claude_md = load_claude_md(s.cfg.cwd)
+            let mem_note = if claude_md.is_empty() { "none" } else { "${claude_md.len()} bytes" }
+            let sid = if s.session_id.is_empty() { "(new)" } else { s.session_id }
+            add_system_note(
+                mut s,
+                "Context: ${n} transcript entries (~${total_chars} chars) | CLAUDE.md=${mem_note} | session=${sid} | cwd=${s.cfg.cwd}",
+            )
+            tui.Action.Redraw
+        },
+        .Memory { open } => {
+            if open {
+                return queue_handoff(mut s, "claude interactive (/memory)", official_resume_args(s), false)
+            }
+            let claude_md = load_claude_md(s.cfg.cwd)
+            if claude_md.is_empty() {
+                add_system_note(mut s, "Memory: no CLAUDE.md found in ${s.cfg.cwd} (use `/memory open` for official editor)")
+            } else {
+                add_system_note(mut s, "Memory (CLAUDE.md, read-only, ${claude_md.len()} bytes): ${truncate_line(claude_md, 400u64)} (use `/memory open` for official editor)")
+            }
+            tui.Action.Redraw
+        },
+        .Skills { open } => {
+            if open {
+                return queue_handoff(mut s, "claude interactive (/skills)", official_resume_args(s), false)
+            }
+            add_system_note(mut s, "${inspect_skills_inventory(s.cfg.cwd, s.cfg.home)} (use `/skills open` for official TUI)")
+            tui.Action.Redraw
+        },
+        .Hooks { open } => {
+            if open {
+                return queue_handoff(mut s, "claude interactive (/hooks)", official_resume_args(s), false)
+            }
+            add_system_note(mut s, "${inspect_hooks_inventory(s.cfg.cwd, s.cfg.home)} (use `/hooks open` for official editor)")
+            tui.Action.Redraw
+        },
+        .Init => {
+            s.pending_init_confirm = true
+            s.pending_init_overwrite = claude_md_exists(s.cfg.cwd)
+            if s.pending_init_overwrite {
+                add_system_note(mut s, "CLAUDE.md already exists in ${s.cfg.cwd}. Confirm overwrite? [y/Enter] Overwrite · [n/Esc] Cancel")
+            } else {
+                add_system_note(mut s, "Create starter CLAUDE.md in ${s.cfg.cwd}? [y/Enter] Create · [n/Esc] Cancel")
+            }
+            tui.Action.Redraw
+        },
+        .Rewind { mode } => {
+            if mode.lower() == "local" {
+                let popped: u64 = 0u64
+                while popped < 2u64 && !s.entries.is_empty() {
+                    let last_idx = s.entries.len() - 1u64
+                    let is_conv = match s.entries.get_view(last_idx) {
+                        .Some(e) => e.role == Role.User || e.role == Role.Assistant,
+                        .None => false,
+                    }
+                    if !is_conv {
+                        break
+                    }
+                    let _ = s.entries.pop() catch { std.NotFound { .. } => break }
+                    popped = popped + 1u64
+                }
+                add_system_note(mut s, "Rewound ${popped} local transcript entry(ies) — view-only; filesystem changes were NOT undone. Run `/rewind` for official checkpoint handoff.")
+                return tui.Action.Redraw
+            }
+            queue_handoff(mut s, "claude interactive (/rewind)", official_resume_args(s), false)
+        },
+        .Cost => {
+            let cost = if s.last_cost.is_empty() { "n/a" } else { s.last_cost }
+            add_system_note(
+                mut s,
+                "Usage: in=${s.total_input_tokens} tokens, out=${s.total_output_tokens} tokens, last_cost=${cost}",
+            )
+            tui.Action.Redraw
+        },
+        .Diff { mode } => {
+            let dm = mode.lower()
+            if dm == "patch" || dm == "full" {
+                let args: Vec<str> = ["diff"]
+                s.pending_cli_job = .Some(CliJob { label: "git diff", bin: "git", args: args })
+                add_system_note(mut s, "Checking git diff (full patch)…")
+            } else if dm == "staged" {
+                let args: Vec<str> = ["diff", "--staged"]
+                s.pending_cli_job = .Some(CliJob { label: "git diff --staged", bin: "git", args: args })
+                add_system_note(mut s, "Checking git diff --staged…")
+            } else if dm == "head" {
+                let args: Vec<str> = ["diff", "HEAD"]
+                s.pending_cli_job = .Some(CliJob { label: "git diff HEAD", bin: "git", args: args })
+                add_system_note(mut s, "Checking git diff HEAD…")
+            } else if dm == "status" {
+                let args: Vec<str> = ["status", "--short"]
+                s.pending_cli_job = .Some(CliJob { label: "git status --short", bin: "git", args: args })
+                add_system_note(mut s, "Checking git status --short…")
+            } else {
+                let args: Vec<str> = ["diff", "--stat"]
+                s.pending_cli_job = .Some(CliJob { label: "git diff --stat", bin: "git", args: args })
+                add_system_note(mut s, "Checking git diff --stat… (use /diff patch|staged|head|status for more views)")
+            }
+            tui.Action.Redraw
+        },
+        .Vim { arg } => {
+            let va = arg.lower()
+            if va == "open" {
+                return queue_handoff(mut s, "claude interactive (/vim)", official_resume_args(s), false)
+            }
+            if va == "on" {
+                s.vim_enabled = true
+                s.vim_insert = true
+                add_system_note(mut s, "Vim mode enabled (INSERT). Press Esc for NORMAL mode (h/l/0/$ move, x/D delete, i/a/I/A/C/S insert).")
+            } else if va == "off" {
+                s.vim_enabled = false
+                s.vim_insert = true
+                add_system_note(mut s, "Vim mode disabled.")
+            } else {
+                s.vim_enabled = !s.vim_enabled
+                s.vim_insert = true
+                let state_str = if s.vim_enabled { "enabled (INSERT)" } else { "disabled" }
+                add_system_note(mut s, "Vim mode ${state_str}. (Use /vim open for official Claude Code Vim mode.)")
+            }
+            tui.Action.Redraw
+        },
+        .Keybindings { open } => {
+            if open {
+                return queue_handoff(mut s, "claude interactive (/keybindings)", official_resume_args(s), false)
+            }
+            add_system_note(mut s, inspect_keybindings(s.cfg.cwd, s.cfg.home))
+            tui.Action.Redraw
+        },
+        .Export { filename } => {
+            let fname = if filename.is_empty() {
+                "blood-cc-transcript.txt"
+            } else {
+                filename.clone()
+            }
+            let lines: Vec<str> = []
+            let ei: u64 = 0u64
+            while ei < s.entries.len() {
+                match s.entries.get_view(ei) {
+                    .Some(e) => {
+                        let tag = match e.role {
+                            .User => "You",
+                            .Assistant => "Claude",
+                            .Tool => "Tool",
+                            .ToolResultOk => "Result",
+                            .ToolResultErr => "ResultError",
+                            .System => "System",
+                            .Error => "Error",
+                        }
+                        lines.push("[${tag}] ${e.text}")
+                    },
+                    .None => {},
+                }
+                ei = ei + 1u64
+            }
+            match export_transcript_file(s.cfg.cwd, fname, std.text.join(lines, "\n\n")) {
+                .Ok(path) => add_system_note(mut s, "Exported transcript to ${path}"),
+                .Err(e) => add_system_note(mut s, e),
+            }
+            tui.Action.Redraw
+        },
+        .Cd { path } => {
+            if path.is_empty() {
+                add_system_note(mut s, "Working directory: ${s.cfg.cwd} (usage: /cd <path>)")
+                return tui.Action.Redraw
+            }
+            let resolved = match resolve_workspace_path(s.cfg.cwd, path) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    add_system_note(mut s, e)
+                    return tui.Action.Redraw
+                },
+            }
+            if !dir_exists(resolved) {
+                add_system_note(mut s, "Directory does not exist: ${resolved}")
+                return tui.Action.Redraw
+            }
+            s.cfg.cwd = resolved.clone()
+            add_system_note(mut s, "Changed working directory to: ${resolved}")
+            tui.Action.Redraw
+        },
+        .Tasks => {
+            let args: Vec<str> = ["agents", "--json"]
+            queue_claude_cli_job(mut s, "claude agents --json", args)
+        },
+        .ReloadSkills => {
+            add_system_note(mut s, "Re-scanned skills/commands — ${inspect_skills_inventory(s.cfg.cwd, s.cfg.home)}")
+            tui.Action.Redraw
+        },
+        .Copy { arg } => {
+            let ca = arg.lower()
+            if ca == "open" {
+                return queue_handoff(mut s, "claude interactive (/copy)", official_resume_args(s), false)
+            }
+            let target_rank: u64 = if ca.is_empty() {
+                1u64
+            } else {
+                let parsed = std.num.parse_u64(ca) catch {
+                    std.Malformed { .. } => {
+                        add_system_note(mut s, "Usage: /copy [N|open] (where N=1 is the latest assistant reply)")
+                        return tui.Action.Redraw
+                    },
+                    std.Overflow { .. } => {
+                        add_system_note(mut s, "Usage: /copy [N|open] (index too large)")
+                        return tui.Action.Redraw
+                    },
+                }
+                if parsed == 0u64 { 1u64 } else { parsed }
+            }
+            let seen: u64 = 0u64
+            let chosen = ""
+            let idx = s.entries.len()
+            while idx > 0u64 {
+                idx = idx - 1u64
+                match s.entries.get_view(idx) {
+                    .Some(e) => {
+                        if e.role == Role.Assistant && !std.text.trim(e.text).is_empty() {
+                            seen = seen + 1u64
+                            if seen == target_rank {
+                                chosen = e.text.clone()
+                                break
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if chosen.is_empty() {
+                if seen == 0u64 {
+                    add_system_note(mut s, "Nothing to copy: no assistant reply in this session yet.")
+                } else {
+                    add_system_note(mut s, "Nothing to copy: only ${seen} assistant reply(ies) available.")
+                }
+                return tui.Action.Redraw
+            }
+            match copy_to_clipboard(chosen) {
+                .Ok(msg) => add_system_note(mut s, "Copy #${target_rank}: ${msg}"),
+                .Err(err) => add_system_note(mut s, "Copy failed: ${err}"),
+            }
+            tui.Action.Redraw
+        },
+        .Color { name } => {
+            let cn = name.lower()
+            if cn == "open" {
+                return queue_handoff(mut s, "claude interactive (/color)", official_resume_args(s), false)
+            }
+            if cn.is_empty() {
+                let cur = if s.accent_color.is_empty() { "default" } else { s.accent_color }
+                add_system_note(mut s, "Accent color: ${cur} (options: accent | green | amber | rose | blue | muted | default | open)")
+                return tui.Action.Redraw
+            }
+            if cn == "default" || cn == "reset" || cn == "accent" {
+                s.accent_color = ""
+                add_system_note(mut s, "Accent color set to: default (theme accent)")
+            } else if cn == "green" || cn == "teal" || cn == "ok" {
+                s.accent_color = "green"
+                add_system_note(mut s, "Accent color set to: green")
+            } else if cn == "amber" || cn == "yellow" || cn == "warn" {
+                s.accent_color = "amber"
+                add_system_note(mut s, "Accent color set to: amber")
+            } else if cn == "rose" || cn == "red" || cn == "danger" {
+                s.accent_color = "rose"
+                add_system_note(mut s, "Accent color set to: rose")
+            } else if cn == "blue" || cn == "focus" {
+                s.accent_color = "blue"
+                add_system_note(mut s, "Accent color set to: blue")
+            } else if cn == "muted" || cn == "gray" {
+                s.accent_color = "muted"
+                add_system_note(mut s, "Accent color set to: muted")
+            } else {
+                add_system_note(mut s, "Unknown color '${name}'. Use: default | green | amber | rose | blue | muted | open")
+            }
+            tui.Action.Redraw
+        },
+        .Focus { arg } => {
+            let fa = arg.lower()
+            if fa == "open" {
+                return queue_handoff(mut s, "claude interactive (/focus)", official_resume_args(s), false)
+            }
+            if fa == "on" {
+                s.focus_mode = true
+                add_system_note(mut s, "Focus view enabled (hints hidden, compact padding).")
+            } else if fa == "off" {
+                s.focus_mode = false
+                add_system_note(mut s, "Focus view disabled.")
+            } else {
+                s.focus_mode = !s.focus_mode
+                let fstate = if s.focus_mode { "enabled" } else { "disabled" }
+                add_system_note(mut s, "Focus view ${fstate}.")
+            }
+            tui.Action.Redraw
+        },
+        .Config { open } => {
+            if open {
+                return queue_handoff(mut s, "claude interactive (/config)", official_resume_args(s), false)
+            }
+            let cur_color = if s.accent_color.is_empty() { "default" } else { s.accent_color }
+            let cur_style = if s.output_style.is_empty() { "default" } else { s.output_style }
+            let cur_eff = if s.effort.is_empty() { "default" } else { s.effort }
+            let cur_ac = if s.autocompact.is_empty() { "default" } else { s.autocompact }
+            let flags_s = format_active_cli_flags(s)
+            let runtime_summary = "Runtime: backend=${mode_label(s.mode)} | model=${s.active_model} | effort=${cur_eff} | mode=${permission_mode_label(s.permission_mode)} | autocompact=${cur_ac} | style=${cur_style} | theme=${theme_name(s.active_theme)} | color=${cur_color} | focus=${s.focus_mode} | vim=${s.vim_enabled} | notifications=${s.notifications_enabled} | flags=${flags_s} | cwd=${s.cfg.cwd}"
+            let files_summary = inspect_settings_inventory(s.cfg.cwd, s.cfg.home)
+            add_system_note(mut s, "Config (read-only) — ${runtime_summary} || ${files_summary} (use `/config open` to edit official settings)")
+            tui.Action.Redraw
+        },
+        .OutputStyle { style } => {
+            let st = style.lower()
+            if st == "open" {
+                return queue_handoff(mut s, "claude interactive (/output-style)", official_resume_args(s), false)
+            }
+            if st.is_empty() {
+                let cur = if s.output_style.is_empty() { "default" } else { s.output_style }
+                add_system_note(mut s, "Output style: ${cur} (options: concise | explanatory | detailed | default | open)")
+            } else if st == "default" || st == "reset" || st == "normal" {
+                s.output_style = ""
+                add_system_note(mut s, "Output style reset to: default")
+            } else if st == "concise" || st == "explanatory" || st == "detailed" {
+                s.output_style = st.clone()
+                add_system_note(mut s, "Output style set to: ${st} (applied via --append-system-prompt / system prompt)")
+            } else {
+                add_system_note(mut s, "Unknown output style '${style}'. Use: concise | explanatory | detailed | default | open")
+            }
+            tui.Action.Redraw
+        },
+        .CodeReview { mode } => {
+            let rm = mode.lower()
+            if rm == "open" {
+                return queue_handoff(mut s, "claude interactive (/code-review)", official_resume_args(s), false)
+            }
+            if rm == "staged" {
+                let args: Vec<str> = ["diff", "--staged"]
+                s.pending_cli_job = .Some(CliJob { label: "code-review (git diff --staged)", bin: "git", args: args })
+                add_system_note(mut s, "Reviewing staged changes (local git diff --staged; use `/code-review open` for official AI review)…")
+            } else if rm == "head" {
+                let args: Vec<str> = ["diff", "HEAD"]
+                s.pending_cli_job = .Some(CliJob { label: "code-review (git diff HEAD)", bin: "git", args: args })
+                add_system_note(mut s, "Reviewing changes vs HEAD (use `/code-review open` for official AI review)…")
+            } else if rm == "patch" || rm == "full" {
+                let args: Vec<str> = ["diff"]
+                s.pending_cli_job = .Some(CliJob { label: "code-review (git diff)", bin: "git", args: args })
+                add_system_note(mut s, "Reviewing unstaged patch (use `/code-review open` for official AI review)…")
+            } else {
+                let args: Vec<str> = ["status", "--short", "--branch"]
+                s.pending_cli_job = .Some(CliJob { label: "code-review (git status --short --branch)", bin: "git", args: args })
+                add_system_note(mut s, "Local review overview (use `/code-review staged|head|patch` or `/code-review open` for official AI review)…")
+            }
+            tui.Action.Redraw
+        },
+        .Notifications { arg } => {
+            let na = arg.lower()
+            if na == "open" {
+                return queue_handoff(mut s, "claude interactive (/notifications)", official_resume_args(s), false)
+            }
+            if na == "on" {
+                s.notifications_enabled = true
+                add_system_note(mut s, "Local notifications enabled (terminal bell on turn done / permission request).")
+            } else if na == "off" {
+                s.notifications_enabled = false
+                add_system_note(mut s, "Local notifications disabled.")
+            } else {
+                s.notifications_enabled = !s.notifications_enabled
+                let nstate = if s.notifications_enabled { "enabled" } else { "disabled" }
+                add_system_note(mut s, "Local notifications ${nstate}.")
+            }
+            tui.Action.Redraw
+        },
+        .ReloadPlugins { open: _ } => {
+            add_system_note(
+                mut s,
+                "No headless `claude plugin reload` subcommand exists in Claude Code 2.1.358 (`plugin list` only inspects). Launching official `claude` with session continuity — run `/reload-plugins` inside (or use `/plugin list` to inspect).",
+            )
+            queue_handoff(mut s, "claude interactive (/reload-plugins)", official_resume_args(s), false)
+        },
+        .Btw { question } => {
+            let qt = std.text.trim(question)
+            if qt.lower() == "open" {
+                return queue_handoff(mut s, "claude interactive (/btw)", official_resume_args(s), false)
+            }
+            if qt.is_empty() {
+                add_system_note(mut s, "Usage: /btw <question> | open (runs an ephemeral side question via --fork-session without modifying your active session)")
+                return tui.Action.Redraw
+            }
+            if s.mode != BackendMode.ClaudeSub {
+                add_system_note(mut s, "Ephemeral /btw uses the official CLI (--fork-session). Switch with `/backend cli` or run `/btw open`.")
+                return tui.Action.Redraw
+            }
+            let args: Vec<str> = ["-p", "--output-format", "text"]
+            if !s.session_id.is_empty() {
+                args.push("--resume")
+                args.push(s.session_id.clone())
+                args.push("--fork-session")
+            }
+            if !s.active_model.is_empty() {
+                args.push("--model")
+                args.push(s.active_model.clone())
+            }
+            if !s.effort.is_empty() {
+                args.push("--effort")
+                args.push(s.effort.clone())
+            }
+            if s.permission_mode != PermissionMode.Default {
+                args.push("--permission-mode")
+                args.push(permission_mode_label(s.permission_mode))
+            }
+            let bdi: u64 = 0u64
+            let bdn = s.add_dirs.len()
+            while bdi < bdn {
+                match s.add_dirs.get_view(bdi) {
+                    .Some(d) => {
+                        args.push("--add-dir")
+                        args.push(d.to_owned())
+                    },
+                    .None => {},
+                }
+                bdi = bdi + 1u64
+            }
+            args.push(qt)
+            queue_claude_cli_job(mut s, "btw (side question)", args)
+        },
+        .Background { open } => {
+            let args: Vec<str> = ["--bg"]
+            append_str_vec(mut args, official_resume_args(s))
+            if open {
+                return queue_handoff(mut s, "claude --bg", args, false)
+            }
+            queue_claude_cli_job(mut s, "claude --bg", args)
+        },
+        .ListAgents { rest } => {
+            let parts = std.text.split_whitespace(rest)
+            let sub = if parts.is_empty() { "" } else { (parts.get_view(0u64) ?? "").lower() }
+            if sub == "open" {
+                let args: Vec<str> = ["agents"]
+                return queue_handoff(mut s, "claude agents", args, false)
+            }
+            let args: Vec<str> = ["agents", "--json"]
+            if sub == "--all" || sub == "all" {
+                args.push("--all")
+            }
+            queue_claude_cli_job(mut s, "claude agents --json", args)
+        },
+        .Ide { open: _ } => {
+            let args: Vec<str> = ["--ide"]
+            append_str_vec(mut args, official_resume_args(s))
+            queue_handoff(mut s, "claude --ide", args, false)
+        },
+        .Debug { filter } => {
+            let ft = std.text.trim(filter)
+            let args: Vec<str> = if ft.is_empty() || ft.lower() == "open" {
+                ["--debug"]
+            } else {
+                ["--debug", ft]
+            }
+            append_str_vec(mut args, official_resume_args(s))
+            queue_handoff(mut s, "claude --debug", args, false)
+        },
+        .Desktop { open: _ } => {
+            let args: Vec<str> = ["--desktop"]
+            append_str_vec(mut args, official_resume_args(s))
+            queue_handoff(mut s, "claude --desktop", args, false)
+        },
+        .Teleport { session } => {
+            let st = std.text.trim(session)
+            let args: Vec<str> = if st.is_empty() || st.lower() == "open" {
+                ["--teleport"]
+            } else {
+                ["--teleport", st]
+            }
+            queue_handoff(mut s, "claude --teleport", args, false)
+        },
+        .Recap { open } => {
+            if open {
+                return queue_handoff(mut s, "claude interactive (/recap)", official_resume_args(s), false)
+            }
+            let sid = if s.session_id.is_empty() { "(new)" } else { s.session_id }
+            let sname = if s.session_name.is_empty() { "" } else { " (${s.session_name})" }
+            let last_u = ""
+            let last_a = ""
+            let ri = s.entries.len()
+            while ri > 0u64 {
+                ri = ri - 1u64
+                match s.entries.get_view(ri) {
+                    .Some(e) => {
+                        if last_u.is_empty() && e.role == Role.User {
+                            last_u = truncate_line(e.text, 64u64)
+                        }
+                        if last_a.is_empty() && e.role == Role.Assistant && !std.text.trim(e.text).is_empty() {
+                            last_a = truncate_line(e.text, 64u64)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let u_part = if last_u.is_empty() { "none" } else { last_u }
+            let a_part = if last_a.is_empty() { "none" } else { last_a }
+            let cost_s = if s.last_cost.is_empty() { "n/a" } else { s.last_cost }
+            add_system_note(
+                mut s,
+                "Local session recap (deterministic): session=${sid}${sname} | model=${s.active_model} | mode=${permission_mode_label(s.permission_mode)} | turns=${s.turn_count} | tokens=${s.total_input_tokens}in/${s.total_output_tokens}out | cost=${cost_s} | queued=${s.queued_prompts.len()} | last_prompt='${u_part}' | last_reply='${a_part}' (use `/recap open` for official AI recap)",
+            )
+            tui.Action.Redraw
+        },
+        .Compact { focus } => {
+            if s.mode == BackendMode.ClaudeSub {
+                let label = if focus.is_empty() {
+                    "claude interactive (/compact)"
+                } else {
+                    "claude interactive (/compact ${focus})"
+                }
+                let compact_cmd = if focus.is_empty() { "/compact" } else { "/compact ${focus}" }
+                add_system_note(
+                    mut s,
+                    "Manual /compact is interactive in official Claude Code 2.1.358 (not documented for -p). Handing off with session continuity — run `${compact_cmd}` inside the official client, or use `/trim-view` for view-only trim.",
+                )
+                return queue_handoff(mut s, label, official_resume_args(s), false)
+            }
+            add_system_note(
+                mut s,
+                "Semantic /compact requires the official interactive CLI (/backend cli). Use /trim-view to trim only displayed transcript entries.",
+            )
+            tui.Action.Redraw
+        },
+        .Autocompact { value } => {
+            if value.is_empty() {
+                let cur = if s.autocompact.is_empty() { "(default)" } else { s.autocompact }
+                add_system_note(mut s, "Autocompact threshold (--autocompact): ${cur}")
+            } else {
+                s.autocompact = value.clone()
+                add_system_note(mut s, "Autocompact set to: ${value} (--autocompact ${value})")
+            }
+            tui.Action.Redraw
+        },
+        .TrimView => {
+            let n = s.entries.len()
+            if n <= 6u64 {
+                add_system_note(mut s, "View is already short (${n} entries). (View-only; conversation context unchanged.)")
+                return tui.Action.Redraw
+            }
+            let keep: Vec<TranscriptEntry> = []
+            keep.push(TranscriptEntry { role: Role.System, text: "[trimmed ${n - 6u64} earlier visible entries — view-only, conversation context unchanged]" })
+            let i = n - 6u64
+            while i < n {
+                match s.entries.get_view(i) {
+                    .Some(e) => keep.push(TranscriptEntry { role: e.role, text: e.text.clone() }),
+                    .None => {},
+                }
+                i = i + 1u64
+            }
+            s.entries = keep
+            s.scroll_y = 0u32
+            s.auto_scroll = true
+            tui.Action.Redraw
+        },
+        .Mcp { rest } => {
+            let parts = std.text.split_whitespace(rest)
+            let sub = if parts.is_empty() { "list" } else { (parts.get_view(0u64) ?? "list").lower() }
+            if sub == "open" {
+                return queue_handoff(mut s, "claude (MCP handoff)", official_resume_args(s), false)
+            }
+            if sub == "login" || sub == "logout" {
+                let args: Vec<str> = ["mcp", sub.clone()]
+                let pi: u64 = 1u64
+                while pi < parts.len() {
+                    args.push((parts.get_view(pi) ?? "").to_owned())
+                    pi = pi + 1u64
+                }
+                return queue_handoff(mut s, "claude mcp ${sub}", args, false)
+            }
+            let args: Vec<str> = ["mcp"]
+            if parts.is_empty() {
+                args.push("list")
+            } else {
+                let pi: u64 = 0u64
+                while pi < parts.len() {
+                    args.push((parts.get_view(pi) ?? "").to_owned())
+                    pi = pi + 1u64
+                }
+            }
+            queue_claude_cli_job(mut s, "claude mcp ${sub}", args)
+        },
+        .Plugin { rest } => {
+            let parts = std.text.split_whitespace(rest)
+            let sub = if parts.is_empty() { "list" } else { (parts.get_view(0u64) ?? "list").lower() }
+            let args: Vec<str> = ["plugin"]
+            if parts.is_empty() {
+                args.push("list")
+            } else {
+                let pi: u64 = 0u64
+                while pi < parts.len() {
+                    args.push((parts.get_view(pi) ?? "").to_owned())
+                    pi = pi + 1u64
+                }
+            }
+            queue_claude_cli_job(mut s, "claude plugin ${sub}", args)
+        },
+        .Agents { rest } => {
+            let parts = std.text.split_whitespace(rest)
+            let sub = if parts.is_empty() { "" } else { (parts.get_view(0u64) ?? "").lower() }
+            if sub == "open" {
+                let args: Vec<str> = ["agents"]
+                return queue_handoff(mut s, "claude agents", args, false)
+            }
+            let args: Vec<str> = ["agents", "--json"]
+            if sub == "--all" || sub == "all" {
+                args.push("--all")
+            }
+            queue_claude_cli_job(mut s, "claude agents --json", args)
+        },
+        .Logs { id } => {
+            if id.is_empty() {
+                add_system_note(mut s, "Usage: /logs <id>")
+                return tui.Action.Redraw
+            }
+            let args: Vec<str> = ["logs", id.clone()]
+            queue_claude_cli_job(mut s, "claude logs ${id}", args)
+        },
+        .Stop { id } => {
+            if id.is_empty() {
+                add_system_note(mut s, "Usage: /stop <id>")
+                return tui.Action.Redraw
+            }
+            let args: Vec<str> = ["stop", id.clone()]
+            queue_claude_cli_job(mut s, "claude stop ${id}", args)
+        },
+        .Rm { id } => {
+            if id.is_empty() {
+                add_system_note(mut s, "Usage: /rm <id>")
+                return tui.Action.Redraw
+            }
+            let args: Vec<str> = ["rm", id.clone()]
+            queue_claude_cli_job(mut s, "claude rm ${id}", args)
+        },
+        .Attach { id } => {
+            if id.is_empty() {
+                add_system_note(mut s, "Usage: /attach <id>")
+                return tui.Action.Redraw
+            }
+            let args: Vec<str> = ["attach", id.clone()]
+            queue_handoff(mut s, "claude attach ${id}", args, false)
+        },
+        .Doctor => {
+            let args: Vec<str> = ["doctor"]
+            queue_claude_cli_job(mut s, "claude doctor", args)
+        },
+        .Update => {
+            let args: Vec<str> = ["update"]
+            queue_handoff(mut s, "claude update", args, false)
+        },
+        .Handoff => {
+            queue_handoff(mut s, "claude interactive handoff", official_resume_args(s), false)
+        },
+        .OfficialTuiOnly { name, open } => {
+            if open {
+                add_system_note(
+                    mut s,
+                    "${name} is only available in the native official Claude Code TUI. Launching `${s.cfg.claude_bin}` with session continuity — run `${name}` inside (or use `${name} info` to view this notice without launching).",
+                )
+                return queue_handoff(mut s, "claude interactive (${name})", official_resume_args(s), false)
+            }
+            add_system_note(
+                mut s,
+                "${name} is only available in the native official Claude Code TUI. Run `${name}` (or `${name} open` / `/handoff`) to launch `${s.cfg.claude_bin}` with session continuity.",
+            )
+            tui.Action.Redraw
+        },
+        .Quit => tui.Action.Quit,
+        .Unknown { cmd: bad } => {
+            add_system_note(mut s, "Unknown command: ${bad} (type /help)")
+            tui.Action.Redraw
+        },
+    }
+}
+
+pub fn submit_prompt(mut s: AppState) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    let typed = std.text.trim(s.input.text())
+    if typed.ends_with("\\") {
+        let line = typed[0..typed.len() - 1u64].clone()
+        add_system_note(mut s, "… $line")
+        s.pending_lines.push("$line\n")
+        s.input.clear()
+        return tui.Action.Redraw
+    }
+    let prompt = if s.pending_lines.is_empty() { typed.clone() } else { std.text.trim("${s.pending_lines}$typed") }
+    if prompt.is_empty() {
+        return tui.Action.None
+    }
+    s.pending_lines = ""
+    s.input.clear()
+    s.slash_menu_idx = 0u64
+    s.history_idx = .None
+    s.history.push(prompt.clone())
+
+    match parse_slash_command(prompt) {
+        .Some(cmd) => return run_slash_command(mut s, cmd),
+        .None => {},
+    }
+
+    if s.streaming {
+        s.queued_prompts.push(prompt.clone())
+        add_system_note(mut s, "Queued prompt (#${s.queued_prompts.len()}): ${truncate_line(prompt, 80u64)} (auto-sends when turn finishes; ↑ recalls when empty)")
+        return tui.Action.Redraw
+    }
+
+    // `!command` runs here, as in Claude Code; the model sees the result with the next message.
+    if prompt.starts_with("!") {
+        let command = std.text.trim(prompt[1..prompt.len()])
+        if command.is_empty() { return tui.Action.Redraw }
+        s.entries.push(TranscriptEntry { role: Role.User, text: prompt.clone() })
+        let out = run_shell_tool(s.cfg.cwd, command)
+        add_system_note(mut s, out.output.clone())
+        s.shell_context.push("<bash-input>$command</bash-input>\n<bash-stdout>${out.output}</bash-stdout>\n")
+        return tui.Action.Redraw
+    }
+
+    s.entries.push(TranscriptEntry { role: Role.User, text: prompt.clone() })
+    s.entries.push(TranscriptEntry { role: Role.Assistant, text: "" })
+    let sent = if s.shell_context.is_empty() { prompt.clone() } else { "${s.shell_context}\n$prompt" }
+    s.shell_context = ""
+    s.streaming = true
+    s.auto_scroll = true
+    bump_tail_scroll(mut s)
+    let reset = s.needs_history_reset
+    s.needs_history_reset = false
+    let do_fork = s.fork_next_turn
+    s.fork_next_turn = false
+    s.pending_prompt = .Some(PromptRequest {
+        prompt: sent,
+        session_id: s.session_id.clone(),
+        mode: s.mode,
+        model: s.active_model.clone(),
+        effort: s.effort.clone(),
+        autocompact: s.autocompact.clone(),
+        permission_mode: s.permission_mode,
+        add_dirs: clone_str_vec(s.add_dirs),
+                        output_style: s.output_style.clone(),
+        fork_session: do_fork,
+        reset_history: reset,
+        auth_only: false,
+        cli_job: .None,
+    })
+    tui.Action.Redraw
+}
+
+pub fn on_event(mut s: AppState, ev: terminal.Event, paste_bytes: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE {
+                return tui.Action.None
+            }
+            if (mods & terminal.MOD_CTRL) != 0u8 && (code == 99u32 || code == 67u32) {
+                if s.quit_armed { return tui.Action.Quit }
+                s.quit_armed = true
+                if s.streaming && !s.stopping {
+                    s.stopping = true
+                    s.cancel_requested = true
+                    s.pending_permission = .None
+                    s.queued_prompts = []
+                }
+                s.input.clear()
+                s.pending_lines = ""
+                s.resume_picker_open = false
+                add_system_note(mut s, "Press Ctrl+C again to exit.")
+                return tui.Action.Redraw
+            }
+            s.quit_armed = false
+
+            if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0u8 {
+                s.permission_mode = match s.permission_mode {
+                    .Default => PermissionMode.AcceptEdits,
+                    .AcceptEdits => PermissionMode.Plan,
+                    _ => PermissionMode.Default,
+                }
+                add_system_note(mut s, "Permission mode: ${permission_mode_label(s.permission_mode)}")
+                return tui.Action.Redraw
+            }
+
+            // Handle active local /resume session picker dialog
+            if s.resume_picker_open {
+                let plen = s.resume_picker_items.len()
+                if plen == 0u64 || code == terminal.KEY_ESCAPE {
+                    s.resume_picker_open = false
+                    return tui.Action.Redraw
+                }
+                let sel = if s.resume_picker_idx < plen { s.resume_picker_idx } else { plen - 1u64 }
+                if code == terminal.KEY_UP {
+                    s.resume_picker_idx = if sel > 0u64 { sel - 1u64 } else { plen - 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN {
+                    s.resume_picker_idx = if sel + 1u64 < plen { sel + 1u64 } else { 0u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    let row = (s.resume_picker_items.get_view(sel) ?? "").to_owned()
+                    let sid = extract_session_id(row)
+                    s.resume_picker_open = false
+                    if !sid.is_empty() {
+                        s.session_id = sid.clone()
+                        s.needs_history_reset = false
+                        add_system_note(mut s, "Switched active session to: ${sid}")
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == 111u32 || code == 79u32 {
+                    let row = (s.resume_picker_items.get_view(sel) ?? "").to_owned()
+                    let sid = extract_session_id(row)
+                    s.resume_picker_open = false
+                    if !sid.is_empty() {
+                        s.session_id = sid.clone()
+                    }
+                    return queue_handoff(mut s, "claude --resume", official_resume_args(s), false)
+                }
+                return tui.Action.None
+            }
+
+            // Handle active /init CLAUDE.md confirmation dialog first
+            if s.pending_init_confirm {
+                if code == 121u32 || code == 89u32 || code == terminal.KEY_ENTER {
+                    let was_overwrite = s.pending_init_overwrite
+                    s.pending_init_confirm = false
+                    s.pending_init_overwrite = false
+                    match write_claude_md(s.cfg.cwd, starter_claude_md(s.cfg.cwd)) {
+                        .Ok(path) => {
+                            let verb = if was_overwrite { "Overwrote" } else { "Created" }
+                            add_system_note(mut s, "${verb} ${path}")
+                        },
+                        .Err(e) => add_system_note(mut s, e),
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == 110u32 || code == 78u32 || code == terminal.KEY_ESCAPE {
+                    s.pending_init_confirm = false
+                    s.pending_init_overwrite = false
+                    add_system_note(mut s, "Cancelled /init (CLAUDE.md unchanged).")
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+
+            // Handle active permission approval dialog first
+            if s.pending_permission.is_some() {
+                if code == 121u32 || code == 89u32 || code == terminal.KEY_ENTER {
+                    s.pending_permission = .None
+                    s.pending_perm_decision = .Some(PermissionDecision.Allow)
+                    return tui.Action.Redraw
+                }
+                if code == 97u32 || code == 65u32 {
+                    // On the plan path "always" means this tool only; the worker remembers it.
+                    if s.mode != BackendMode.ClaudeSub { s.permission_mode = PermissionMode.BypassPermissions }
+                    s.pending_permission = .None
+                    s.pending_perm_decision = .Some(PermissionDecision.AlwaysAllow)
+                    return tui.Action.Redraw
+                }
+                if code == 110u32 || code == 78u32 || code == terminal.KEY_ESCAPE {
+                    s.pending_permission = .None
+                    s.pending_perm_decision = .Some(PermissionDecision.Deny)
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+
+            // Keyboard-navigable slash-command autocomplete menu when typing `/`
+            if !s.streaming {
+                let slash_matches = filter_slash_commands(s.input.text())
+                let mlen = slash_matches.len()
+                if mlen > 0u64 {
+                    let sel = if s.slash_menu_idx < mlen { s.slash_menu_idx } else { mlen - 1u64 }
+                    if code == terminal.KEY_UP {
+                        s.slash_menu_idx = if sel > 0u64 { sel - 1u64 } else { mlen - 1u64 }
+                        return tui.Action.Redraw
+                    }
+                    if code == terminal.KEY_DOWN {
+                        s.slash_menu_idx = if sel + 1u64 < mlen { sel + 1u64 } else { 0u64 }
+                        return tui.Action.Redraw
+                    }
+                    if code == terminal.KEY_TAB {
+                        match slash_matches.get_view(sel) {
+                            .Some(spec) => {
+                                let completed = if spec.args.is_empty() {
+                                    spec.name.clone()
+                                } else {
+                                    "${spec.name} "
+                                }
+                                s.input.set_text(completed)
+                                s.slash_menu_idx = 0u64
+                            },
+                            .None => {},
+                        }
+                        return tui.Action.Redraw
+                    }
+                    if code == terminal.KEY_ENTER {
+                        let cur = std.text.trim(s.input.text()).lower()
+                        match slash_matches.get_view(sel) {
+                            .Some(spec) => {
+                                if cur != spec.name {
+                                    s.input.set_text(spec.name.clone())
+                                }
+                            },
+                            .None => {},
+                        }
+                        return submit_prompt(mut s)
+                    }
+                    if code == terminal.KEY_ESCAPE {
+                        s.input.clear()
+                        s.slash_menu_idx = 0u64
+                        return tui.Action.Redraw
+                    }
+                }
+            }
+
+            // Esc during an answer stops it; it only quits when idle.
+            if code == terminal.KEY_ESCAPE && s.streaming && !(s.vim_enabled && s.vim_insert) {
+                if !s.stopping {
+                    s.stopping = true
+                    s.cancel_requested = true
+                    if !s.queued_prompts.is_empty() {
+                        s.input.set_text(std.text.join(s.queued_prompts, " "))
+                        s.queued_prompts = []
+                    }
+                }
+                return tui.Action.Redraw
+            }
+
+            // Vim modal prompt editing (when enabled)
+            if s.vim_enabled {
+                if s.vim_insert {
+                    if code == terminal.KEY_ESCAPE {
+                        s.vim_insert = false
+                        return tui.Action.Redraw
+                    }
+                } else {
+                    if code == terminal.KEY_ESCAPE {
+                        return tui.Action.Redraw
+                    }
+                    if code == 105u32 || code == 97u32 || code == 111u32 {
+                        s.vim_insert = true
+                        return tui.Action.Redraw
+                    }
+                    if code == 73u32 || code == 48u32 {
+                        let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_HOME, mods: 0u8, kind: terminal.KEY_PRESS })
+                        if code == 73u32 { s.vim_insert = true }
+                        return tui.Action.Redraw
+                    }
+                    if code == 65u32 || code == 36u32 {
+                        let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_END, mods: 0u8, kind: terminal.KEY_PRESS })
+                        if code == 65u32 { s.vim_insert = true }
+                        return tui.Action.Redraw
+                    }
+                    if code == 104u32 {
+                        let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+                        return tui.Action.Redraw
+                    }
+                    if code == 108u32 {
+                        let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_RIGHT, mods: 0u8, kind: terminal.KEY_PRESS })
+                        return tui.Action.Redraw
+                    }
+                    if code == 120u32 {
+                        let _ = s.input.handle_key(tui.KeyEvent { code: terminal.KEY_DELETE, mods: 0u8, kind: terminal.KEY_PRESS })
+                        return tui.Action.Redraw
+                    }
+                    if code == 100u32 || code == 68u32 || code == 67u32 || code == 83u32 {
+                        s.input.clear()
+                        if code == 67u32 || code == 83u32 { s.vim_insert = true }
+                        return tui.Action.Redraw
+                    }
+                    if code == terminal.KEY_ENTER {
+                        return submit_prompt(mut s)
+                    }
+                    return tui.Action.None
+                }
+            }
+
+            // Up on empty input recalls queued prompts back into input box
+            if code == terminal.KEY_UP && std.text.trim(s.input.text()).is_empty() && !s.queued_prompts.is_empty() {
+                let recalled = std.text.join(s.queued_prompts, " ")
+                s.queued_prompts = []
+                s.input.set_text(recalled)
+                add_system_note(mut s, "Recalled queued prompt(s) into input.")
+                return tui.Action.Redraw
+            }
+
+            // As in Claude Code, Esc never exits: it drops a draft. Use Ctrl+C twice or /exit.
+            if code == terminal.KEY_ESCAPE {
+                s.input.clear()
+                s.pending_lines = ""
+                return tui.Action.Redraw
+            }
+            // Ctrl+L clears transcript
+            if (mods & terminal.MOD_CTRL) != 0u8 && (code == 108u32 || code == 76u32) {
+                return run_slash_command(mut s, SlashCmd.Clear)
+            }
+            // Ctrl+P / Ctrl+N prompt history navigation
+            if (mods & terminal.MOD_CTRL) != 0u8 && (code == 112u32 || code == 80u32) {
+                let hlen = s.history.len()
+                if hlen > 0u64 {
+                    let next_idx = match s.history_idx {
+                        .None => hlen - 1u64,
+                        .Some(i) => if i > 0u64 { i - 1u64 } else { 0u64 },
+                    }
+                    s.history_idx = .Some(next_idx)
+                    match s.history.get_view(next_idx) {
+                        .Some(h) => s.input.set_text(h.to_owned()),
+                        .None => {},
+                    }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if (mods & terminal.MOD_CTRL) != 0u8 && (code == 110u32 || code == 78u32) {
+                match s.history_idx {
+                    .Some(i) => {
+                        if i + 1u64 < s.history.len() {
+                            let next_idx = i + 1u64
+                            s.history_idx = .Some(next_idx)
+                            match s.history.get_view(next_idx) {
+                                .Some(h) => s.input.set_text(h.to_owned()),
+                                .None => {},
+                            }
+                        } else {
+                            s.history_idx = .None
+                            s.input.clear()
+                        }
+                        return tui.Action.Redraw
+                    },
+                    .None => return tui.Action.None,
+                }
+            }
+            // Up/Down/PageUp/PageDown scroll transcript
+            if code == terminal.KEY_UP {
+                s.auto_scroll = false
+                if s.scroll_y > 0u32 {
+                    s.scroll_y = s.scroll_y - 1u32
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if code == terminal.KEY_DOWN {
+                s.scroll_y = s.scroll_y + 1u32
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP {
+                s.auto_scroll = false
+                s.scroll_y = if s.scroll_y > 10u32 { s.scroll_y - 10u32 } else { 0u32 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                s.scroll_y = s.scroll_y + 10u32
+                return tui.Action.Redraw
+            }
+
+            let key_ev = tui.KeyEvent { code: code, mods: mods, kind: kind }
+            match s.input.handle_key(key_ev) {
+                .Submit => submit_prompt(mut s),
+                .Changed => {
+                    s.slash_menu_idx = 0u64
+                    tui.Action.Redraw
+                },
+                .Cancel => tui.Action.Quit,
+                .None => tui.Action.None,
+            }
+        },
+        .Paste { .. } => {
+            let pasted = std.text.from_utf8_lossy(paste_bytes)
+            if s.input.paste(pasted) {
+                tui.Action.Redraw
+            } else {
+                tui.Action.None
+            }
+        },
+        _ => tui.Action.None,
+    }
+}
+
+priv fn theme_name(t: ui.tokens.Theme) -> str {
+    match t {
+        .Dark => "dark",
+        .Light => "light",
+    }
+}
+
+priv fn short_session(sid: str) -> str {
+    if sid.is_empty() {
+        return "new"
+    }
+    if sid.len() <= 10u64 {
+        return sid.clone()
+    }
+    let end = sid.floor_char_boundary(10u64)
+    "${sid[0..end]}…"
+}
+
+pub fn draw(mut s: AppState, mut v: tui.View<AppMsg>) {
+    let active_t = tui.Theme.from(s.active_theme, v.theme().depth)
+    tui.View.with_theme(mut v, active_t, { mut v =>
+        draw_inner(mut s, mut v)
+    })
+}
+
+priv fn draw_inner(mut s: AppState, mut v: tui.View<AppMsg>) {
+    let theme = v.theme()
+    let perm_tag = permission_mode_label(s.permission_mode)
+    let tok_info = if s.total_input_tokens > 0u64 || s.total_output_tokens > 0u64 {
+        " · ${s.total_input_tokens}in/${s.total_output_tokens}out"
+    } else {
+        ""
+    }
+    let cost_info = if s.last_cost.is_empty() {
+        ""
+    } else {
+        " · ${s.last_cost}"
+    }
+    let state_pill = if s.streaming {
+        "● Streaming"
+    } else {
+        "○ Ready"
+    }
+    let name_tag = if s.session_name.is_empty() { "" } else { " (${s.session_name})" }
+    let vim_tag = if s.vim_enabled {
+        if s.vim_insert { "  [VIM:I]" } else { "  [VIM:N]" }
+    } else {
+        ""
+    }
+    let focus_tag = if s.focus_mode { "  [FOCUS]" } else { "" }
+    let accent = if s.accent_color == "green" {
+        theme.ok.foreground
+    } else if s.accent_color == "amber" {
+        theme.warn.foreground
+    } else if s.accent_color == "rose" {
+        theme.danger.foreground
+    } else if s.accent_color == "blue" {
+        theme.border_focus
+    } else if s.accent_color == "muted" {
+        theme.border
+    } else {
+        theme.accent.foreground
+    }
+    let status_left = "◆ blood-cc${vim_tag}${focus_tag}  [${mode_label(s.mode)}]  session:${short_session(s.session_id)}${name_tag}" 
+    let status_right = "${state_pill}  ·  ${s.active_model}  ·  ${perm_tag}${cost_info}${tok_info}"
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0u8 }, { mut v =>
+        tui.kit.status_bar(
+            mut v,
+            "header",
+            status_left,
+            status_right,
+        )
+
+        v.scroll(
+            "transcript",
+            tui.Scroll {
+                width: .Fill,
+                height: .Fill,
+                padding: if s.focus_mode {
+                    tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 }
+                } else {
+                    tui.Insets { top: 1u8, right: 2u8, bottom: 1u8, left: 2u8 }
+                },
+                gap: if s.focus_mode { 0u8 } else { 1u8 },
+                offset_y: s.scroll_y,
+                border: .Rounded,
+                border_color: if s.streaming { accent } else { theme.border },
+            },
+            { mut v =>
+                let i: u64 = 0u64
+                let n = s.entries.len()
+                while i < n {
+                    match s.entries.get_view(i) {
+                        .Some(entry) => {
+                            match entry.role {
+                                .User => {
+                                    v.col(
+                                        tui.Box {
+                                            width: .Fill,
+                                            height: .Hug,
+                                            padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+                                            border: .Rounded,
+                                            border_color: accent,
+                                        },
+                                        { mut v =>
+                                            v.text("❯ You", tui.TextOptions { bold: true, foreground: accent })
+                                            v.text_untrusted(entry.text, tui.TextOptions { wrap: true, width: .Fill })
+                                        },
+                                    )
+                                },
+                                .Assistant => {
+                                    let is_active_tail = s.streaming && (i + 1u64 == n)
+                                    let label = if is_active_tail { "◆ Claude  ●" } else { "◆ Claude" }
+                                    v.text(label, tui.TextOptions { bold: true, foreground: theme.ok.foreground })
+                                    let shown = if entry.text.is_empty() && s.streaming {
+                                        "Thinking…"
+                                    } else {
+                                        entry.text
+                                    }
+                                    v.text_untrusted(shown, tui.TextOptions { wrap: true, width: .Fill })
+                                },
+                                .Tool => {
+                                    v.badge(entry.text, tui.Style { foreground: theme.warn.foreground, bold: true })
+                                },
+                                .ToolResultOk => {
+                                    v.text_untrusted(entry.text, tui.TextOptions { dim: true, wrap: true, width: .Fill })
+                                },
+                                .ToolResultErr => {
+                                    v.text_untrusted(entry.text, tui.TextOptions { foreground: theme.danger.foreground, wrap: true, width: .Fill })
+                                },
+                                .System => {
+                                    v.text("· ${entry.text}", tui.TextOptions { dim: true, wrap: true, width: .Fill })
+                                },
+                                .Error => {
+                                    v.col(
+                                        tui.Box {
+                                            width: .Fill,
+                                            height: .Hug,
+                                            padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+                                            border: .Rounded,
+                                            border_color: theme.danger.foreground,
+                                        },
+                                        { mut v =>
+                                            v.text("✗ Error", tui.TextOptions { bold: true, foreground: theme.danger.foreground })
+                                            v.text_untrusted(entry.text, tui.TextOptions { foreground: theme.danger.foreground, wrap: true, width: .Fill })
+                                        },
+                                    )
+                                },
+                            }
+                        },
+                        .None => {},
+                    }
+                    i = i + 1u64
+                }
+            },
+        )
+
+        match s.pending_permission {
+            .Some(perm) => {
+                v.col(
+                    tui.Box {
+                        width: .Fill,
+                        height: .Hug,
+                        padding: tui.Insets { top: 0u8, right: 2u8, bottom: 0u8, left: 2u8 },
+                        border: .Rounded,
+                        border_color: theme.warn.foreground,
+                    },
+                    { mut v =>
+                        v.text("⚠ Permission required — Allow tool: ${perm.summary}?", tui.TextOptions { bold: true, foreground: theme.warn.foreground, width: .Fill, wrap: true })
+                        v.text(if s.mode == BackendMode.ClaudeSub { "[y / Enter] Allow once    [a] Always allow ${perm.name} this session    [n / Esc] Deny" } else { "[y / Enter] Allow once    [a] Always allow this session    [n / Esc] Deny" }, tui.TextOptions { dim: true, width: .Fill, wrap: true })
+                    },
+                )
+            },
+            .None => {},
+        }
+
+        if s.resume_picker_open {
+            let plen = s.resume_picker_items.len()
+            let sel = if s.resume_picker_idx < plen { s.resume_picker_idx } else { 0u64 }
+            v.col(
+                tui.Box {
+                    width: .Fill,
+                    height: .Hug,
+                    padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+                    border: .Rounded,
+                    border_color: theme.accent.foreground,
+                },
+                { mut v =>
+                    v.text("Local sessions (${plen}) — ↑/↓ select · Enter switch · o official handoff · Esc close", tui.TextOptions { dim: true, width: .Fill })
+                    let pi: u64 = 0u64
+                    while pi < plen && pi < 8u64 {
+                        match s.resume_picker_items.get_view(pi) {
+                            .Some(row) => {
+                                let marker = if pi == sel { "▸ " } else { "  " }
+                                if pi == sel {
+                                    v.text("${marker}${row}", tui.TextOptions { bold: true, foreground: theme.accent.foreground, width: .Fill })
+                                } else {
+                                    v.text("${marker}${row}", tui.TextOptions { width: .Fill })
+                                }
+                            },
+                            .None => {},
+                        }
+                        pi = pi + 1u64
+                    }
+                },
+            )
+        }
+
+        if !s.queued_prompts.is_empty() {
+            let qpreview = truncate_line(std.text.join(s.queued_prompts, " | "), 90u64)
+            v.text("Queued (${s.queued_prompts.len()}): ${qpreview}  (auto-sends on turn end · ↑ recalls when empty)", tui.TextOptions { dim: true, foreground: theme.warn.foreground, width: .Fill })
+        }
+
+        if s.pending_init_confirm {
+            let init_prompt = if s.pending_init_overwrite {
+                "⚠ CLAUDE.md already exists — Overwrite with starter template?"
+            } else {
+                "Create starter CLAUDE.md in ${s.cfg.cwd}?"
+            }
+            v.col(
+                tui.Box {
+                    width: .Fill,
+                    height: .Hug,
+                    padding: tui.Insets { top: 0u8, right: 2u8, bottom: 0u8, left: 2u8 },
+                    border: .Rounded,
+                    border_color: theme.warn.foreground,
+                },
+                { mut v =>
+                    v.text(init_prompt, tui.TextOptions { bold: true, foreground: theme.warn.foreground, width: .Fill })
+                    v.text("[y / Enter] Confirm    [n / Esc] Cancel", tui.TextOptions { dim: true, width: .Fill })
+                },
+            )
+        }
+
+        if !s.streaming && !s.pending_permission.is_some() && !s.pending_init_confirm {
+            let slash_matches = filter_slash_commands(s.input.text())
+            let mlen = slash_matches.len()
+            if mlen > 0u64 {
+                let sel = if s.slash_menu_idx < mlen { s.slash_menu_idx } else { mlen - 1u64 }
+                let max_show: u64 = 8u64
+                let start_idx: u64 = if sel >= max_show { sel - max_show + 1u64 } else { 0u64 }
+                let end_idx: u64 = if start_idx + max_show < mlen { start_idx + max_show } else { mlen }
+                v.col(
+                    tui.Box {
+                        width: .Fill,
+                        height: .Hug,
+                        padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+                        border: .Rounded,
+                        border_color: theme.accent.foreground,
+                    },
+                    { mut v =>
+                        let header = "Slash commands (${mlen} matches — ↑/↓ navigate · Tab complete · Enter run · Esc close)"
+                        v.text(header, tui.TextOptions { dim: true, width: .Fill })
+                        let idx = start_idx
+                        while idx < end_idx {
+                            match slash_matches.get_view(idx) {
+                                .Some(spec) => {
+                                    let is_sel = idx == sel
+                                    let marker = if is_sel { "▸ " } else { "  " }
+                                    let lhs = if spec.args.is_empty() {
+                                        spec.name.clone()
+                                    } else {
+                                        "${spec.name} ${spec.args}"
+                                    }
+                                    let tag = if spec.availability == "official-tui" {
+                                        " [official TUI]"
+                                    } else if spec.availability == "cli-handoff" {
+                                        " [official handoff]"
+                                    } else if spec.availability == "cli-sub" {
+                                        " [official CLI]"
+                                    } else {
+                                        ""
+                                    }
+                                    let row = "${marker}${lhs}  —  ${spec.summary}${tag}"
+                                    if is_sel {
+                                        v.text(row, tui.TextOptions { bold: true, foreground: theme.accent.foreground, width: .Fill })
+                                    } else {
+                                        v.text(row, tui.TextOptions { dim: spec.availability == "official-tui", width: .Fill })
+                                    }
+                                },
+                                .None => {},
+                            }
+                            idx = idx + 1u64
+                        }
+                    },
+                )
+            }
+        }
+
+        v.box(
+            tui.Box {
+                width: .Fill,
+                height: .Hug,
+                padding: tui.Insets { top: 0u8, right: 1u8, bottom: 0u8, left: 1u8 },
+                border: .Rounded,
+                border_color: if s.pending_permission.is_some() { theme.warn.foreground } else if !s.accent_color.is_empty() { accent } else { theme.border_focus },
+            },
+            { mut v =>
+                let placeholder = if s.streaming {
+                    "Streaming… type a follow-up to queue (Enter to queue)"
+                } else {
+                    "❯ Ask Claude anything or type / for commands… (Enter to send)"
+                }
+                tui.text_input_themed(
+                    mut v,
+                    "prompt_input",
+                    mut s.input,
+                    placeholder,
+                    tui.TextInputOptions { width: .Fill, disabled: false },
+                )
+            },
+        )
+
+        if !s.focus_mode {
+            let hints: Vec<tui.kit.KeyHint> = [
+                tui.kit.KeyHint { key: "Enter", label: "Send" },
+                tui.kit.KeyHint { key: "Tab", label: "Complete" },
+                tui.kit.KeyHint { key: "Up/Down", label: "Menu/Scroll" },
+                tui.kit.KeyHint { key: "Ctrl+L", label: "Clear" },
+                tui.kit.KeyHint { key: "/", label: "Commands" },
+                tui.kit.KeyHint { key: "Esc", label: "Stop/Quit" },
+            ]
+            tui.kit.key_hints(mut v, "hints", hints)
+        }
+    })
+}
+
+priv fn run_worker(
+    cfg: BackendConfig,
+    req_rx: std.sync.Receiver<PromptRequest>,
+    inbox_tx: std.sync.Sink<AppMsg>,
+    perm_rx: std.sync.Receiver<PermissionDecision>,
+    cancel_rx: std.sync.Receiver<bool>,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Process,
+    std.sys.Fs,
+    http.Tls,
+    http.HostLookup,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    terminal.TermWakeSys,
+} {
+    let http_history: Vec<ConvMessage> = []
+    let always_allowed: Vec<str> = []
+    loop {
+        let req = std.sync.Receiver.recv(req_rx) catch {
+            std.sync.ChannelClosed => break,
+        }
+        // A stop left over from an earlier turn must not end this one.
+        while std.sync.Receiver.try_recv(cancel_rx) is .Ok(_) {}
+        if req.auth_only {
+            run_claude_auth_status(cfg, inbox_tx, waker)
+            continue
+        }
+        match req.cli_job {
+            .Some(job) => {
+                run_cli_capture(cfg, job, inbox_tx, waker)
+                continue
+            },
+            .None => {},
+        }
+        match req.mode {
+            .ClaudeSub => run_claude_sub_turn(cfg, req, inbox_tx, perm_rx, mut always_allowed, cancel_rx, waker),
+            .AnthropicHttp => run_anthropic_http_turn(cfg, req, mut http_history, inbox_tx, perm_rx, cancel_rx, waker),
+        }
+    }
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    buf.into_str_lossy()
+}
+
+priv fn run_with_client(cli: CliOptions, cfg: BackendConfig) -> u8 needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.tasks.Tasks,
+    http.Tls,
+    http.HostLookup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let resume_id = if !cli.resume_id.is_empty() {
+        cli.resume_id.clone()
+    } else if cli.continue_last {
+        load_last_session(cfg.cwd)
+    } else {
+        ""
+    }
+
+    if cli.print_mode {
+        let prompt = cli.prompt.clone()
+        let prompt_head = ""
+        // Piped text goes ahead of the prompt argument, as in the official CLI.
+        if prompt.is_empty() || !std.sys.Stdio.is_tty(0) {
+            // With a prompt given, a silent open pipe must not hang the run.
+            let waiting = std.bytes.Bytes.with_capacity(65536u64)
+            let has_input = true
+            if !prompt.is_empty() {
+                let got = std.sys.read_fd_within(0i32, "stdin", mut waiting, 3000000000u64, false) catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                has_input = got > 0u64
+                prompt_head = waiting.into_str_lossy()
+            }
+            let piped = std.text.trim(if has_input { "$prompt_head${read_stdin_all()}" } else { "" })
+            if !piped.is_empty() {
+                prompt = if prompt.is_empty() { piped } else { "$piped\n\n$prompt" }
+            }
+        }
+        if prompt.is_empty() {
+            std.sys.Stdio.eprintln("error: -p/--print requires a prompt argument or piped stdin")
+            return 1u8
+        }
+        return run_print_mode(cfg, prompt)
+    }
+
+    let config = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        title: "blood-cc",
+    }
+    let rt = tui.Runtime.new<AppMsg>(
+        110u16,
+        32u16,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        config,
+    )
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+
+    let inbox = std.sync.Channel.new<AppMsg>(128u64)
+    defer std.sync.Channel.release(move inbox)
+    let inbox_tx = std.sync.Channel.sink(inbox)
+    defer std.sync.Sink.release(move inbox_tx)
+
+    let req_ch = std.sync.Channel.new<PromptRequest>(8u64)
+    defer std.sync.Channel.release(move req_ch)
+    let req_tx = std.sync.Channel.sink(req_ch)
+    defer std.sync.Sink.release(move req_tx)
+
+    let perm_ch = std.sync.Channel.new<PermissionDecision>(4u64)
+    defer std.sync.Channel.release(move perm_ch)
+    let perm_tx = std.sync.Channel.sink(perm_ch)
+    defer std.sync.Sink.release(move perm_tx)
+
+    let cancel_ch = std.sync.Channel.new<bool>(4u64)
+    defer std.sync.Channel.release(move cancel_ch)
+    let cancel_tx = std.sync.Channel.sink(cancel_ch)
+    defer std.sync.Sink.release(move cancel_tx)
+
+    let state = initial_state(cfg, resume_id)
+    if !cli.prompt.is_empty() {
+        state.input.set_text(cli.prompt.clone())
+        let _ = submit_prompt(mut state)
+        match std.mem.replace(mut state.pending_prompt, .None) {
+            .Some(req) => {
+                let _ = std.sync.Sink.send(req_tx, move req)
+            },
+            .None => {},
+        }
+    }
+
+    let exit_code: i32 = 0
+    exit_code = std.sync.Channel.with_receiver(req_ch, { req_rx =>
+        std.sync.Channel.with_receiver(perm_ch, { perm_rx =>
+          std.sync.Channel.with_receiver(cancel_ch, { cancel_rx =>
+            let code: i32 = 0
+            scope {
+                let worker_cfg = cfg.clone()
+                let worker_task = fork {
+                    let worker_tx = std.sync.Sink.share(inbox_tx)
+                    let worker_rx = std.sync.Receiver.share(req_rx)
+                    let worker_perm_rx = std.sync.Receiver.share(perm_rx)
+                    let worker_cancel_rx = std.sync.Receiver.share(cancel_rx)
+                    run_worker(worker_cfg, worker_rx, worker_tx, worker_perm_rx, worker_cancel_rx, waker)
+                    std.sync.Receiver.release(move worker_cancel_rx)
+                    std.sync.Receiver.release(move worker_perm_rx)
+                    std.sync.Receiver.release(move worker_rx)
+                    std.sync.Sink.release(move worker_tx)
+                }
+
+                loop {
+                    code = tui.run(
+                        mut rt,
+                        mut state,
+                        config,
+                        wake,
+                        inbox,
+                        { mut s, mut v => draw(mut s, mut v) },
+                        { mut s, move msg =>
+                            let should_bell = s.notifications_enabled && match msg {
+                                .TurnDone { .. } => true,
+                                .PermissionRequest { .. } => true,
+                                _ => false,
+                            }
+                            let act = apply_msg(mut s, msg)
+                            if should_bell {
+                                let bell = std.text.into_bytes("\u{0007}")
+                                std.sys.Stdio.write_out(bell.view_of()) catch {
+                                    std.sys.IoError { .. } => add_system_note(mut s, "Notification bell write failed."),
+                                }
+                            }
+                            match std.mem.replace(mut s.pending_prompt, .None) {
+                                .Some(req) => {
+                                    let _ = std.sync.Sink.send(req_tx, move req)
+                                },
+                                .None => {},
+                            }
+                            act
+                        },
+                        { mut s, ev, paste =>
+                            let act = on_event(mut s, ev, paste)
+                            if s.cancel_requested {
+                                s.cancel_requested = false
+                                let _ = std.sync.Sink.send(cancel_tx, true)
+                            }
+                            if s.pending_auth_check {
+                                s.pending_auth_check = false
+                                let auth_req = PromptRequest {
+                                    prompt: "",
+                                    session_id: s.session_id.clone(),
+                                    mode: s.mode,
+                                    model: s.active_model.clone(),
+                                    effort: s.effort.clone(),
+                                    autocompact: s.autocompact.clone(),
+                                    permission_mode: s.permission_mode,
+                                    add_dirs: clone_str_vec(s.add_dirs),
+                        output_style: s.output_style.clone(),
+                                    fork_session: false,
+                                    reset_history: false,
+                                    auth_only: true,
+                                    cli_job: .None,
+                                }
+                                let _ = std.sync.Sink.send(req_tx, move auth_req)
+                            }
+                            match std.mem.replace(mut s.pending_cli_job, .None) {
+                                .Some(job) => {
+                                    let job_req = PromptRequest {
+                                        prompt: "",
+                                        session_id: s.session_id.clone(),
+                                        mode: s.mode,
+                                        model: s.active_model.clone(),
+                                        effort: s.effort.clone(),
+                                        autocompact: s.autocompact.clone(),
+                                        permission_mode: s.permission_mode,
+                                        add_dirs: clone_str_vec(s.add_dirs),
+                        output_style: s.output_style.clone(),
+                                        fork_session: false,
+                                        reset_history: false,
+                                        auth_only: false,
+                                        cli_job: .Some(job),
+                                    }
+                                    let _ = std.sync.Sink.send(req_tx, move job_req)
+                                },
+                                .None => {},
+                            }
+                            match std.mem.replace(mut s.pending_prompt, .None) {
+                                .Some(req) => {
+                                    let _ = std.sync.Sink.send(req_tx, move req)
+                                },
+                                .None => {},
+                            }
+                            match std.mem.replace(mut s.pending_perm_decision, .None) {
+                                .Some(dec) => {
+                                    let _ = std.sync.Sink.send(perm_tx, move dec)
+                                },
+                                .None => {},
+                            }
+                            act
+                        },
+                    )
+                    match std.mem.replace(mut state.pending_handoff, .None) {
+                        .Some(h) => {
+                            let summary = run_cli_handoff(state.cfg.clone(), h)
+                            add_system_note(mut state, summary)
+                        },
+                        .None => break,
+                    }
+                }
+
+                // Quitting mid-answer must not wait for the answer to finish.
+                let _ = std.sync.Sink.send(cancel_tx, true)
+                std.sync.Sink.close(req_tx)
+                std.sync.Sink.close(perm_tx)
+                let _ = worker_task.join_ok()
+            }
+            code
+        })
+          })
+    })
+    if exit_code == 0 { 0u8 } else { 1u8 }
+}
+
+// Claude takes over this terminal; blood-cc only returns its exit code.
+// A signal sent to blood-cc alone (a timeout, a supervisor) is passed on, so claude
+// never outlives it.
+priv fn wait_passing_signals(move child: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } {
+    let wanted: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]
+    let watcher = std.sys.Signals.open(wanted) catch {
+        std.sys.IoError { .. } => return child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown },
+    }
+    loop {
+        let got = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
+        if got is .Some(signal) {
+            let number: i32 = match signal { .Int => 2i32, .Hup => 1i32, _ => 15i32 }
+            let pid = std.sys.IoChild.pid(child)
+            if pid > 0u32 {
+                let _ = std.sys.Process.kill(pid.to_u64(), number) catch { std.os.Errno { .. } => () }
+            }
+        }
+        let done = child.wait_within(50000000u64) catch { std.sys.IoError { .. } => break }
+        if done.is_some() { break }
+    }
+    let _ = std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => () }
+    child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+}
+
+priv fn run_claude_direct(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } {
+    let bin = std.sys.Env.var_non_empty("CLAUDE_BIN") ?? "claude"
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Failed to start '$bin': ${kind.message()}. Ensure Claude Code is installed.")
+            return 127u8
+        },
+    }
+    let status = wait_passing_signals(move child)
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+    } {
+        let raw_args = std.os.args()
+        let api_key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") is .Some(_)
+        let env_backend = std.sys.Env.var_non_empty("CLAUDE_CODE_BLOOD_BACKEND") ?? ""
+        if passthrough_args(raw_args, api_key, env_backend) is .Some(args) {
+            return run_claude_direct(args)
+        }
+        let cli = parse_cli_args(raw_args)
+        if cli.show_help {
+            let b = std.text.into_bytes(help_text())
+            std.sys.Stdio.write_out(b.view_of()) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if cli.show_version {
+            let b = std.text.into_bytes("blood-cc ${APP_VERSION}\n")
+            std.sys.Stdio.write_out(b.view_of()) catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+        if !cli.error.is_empty() {
+            std.sys.Stdio.eprintln("error: ${cli.error}")
+            return 1u8
+        }
+
+        let cfg_err = validate_backend_config(cli)
+        if !cfg_err.is_empty() {
+            std.sys.Stdio.eprintln("error: ${cfg_err}")
+            return 1u8
+        }
+        let cfg = load_backend_config(cli)
+        run_with_client(cli, cfg)
+    }
+}
+
+test "tui renders welcome, streamed reply, tool result, and permission prompt" {
+    let cfg = BackendConfig {
+        mode: BackendMode.ClaudeSub,
+        claude_bin: "claude",
+        api_key: "",
+        base_url: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        cwd: ".",
+        home: "",
+        permission_mode: PermissionMode.Default,
+        max_turns: 20u64,
+        system_prompt: "",
+        append_system_prompt: "",
+        allowed_tools: [],
+        disallowed_tools: [],
+        add_dirs: [],
+        settings: "",
+        setting_sources: "",
+        fallback_model: "",
+        effort: "",
+        autocompact: "",
+        session_name: "",
+        session_id: "",
+        no_session_persistence: false,
+        mcp_configs: [],
+        strict_mcp_config: false,
+        agent: "",
+        agents: "",
+        plugin_dirs: [],
+        max_budget_usd: "",
+        output_format: "",
+        input_format: "",
+        json_schema: "",
+        verbose: false,
+        bare: false,
+        restricted: false,
+        safe_mode: false,
+        disable_slash_commands: false,
+        brief: false,
+        worktree: false,
+        worktree_name: "",
+        tmux_mode: "",
+        from_pr: false,
+        from_pr_value: "",
+        chrome: false,
+        no_chrome: false,
+    }
+    let state = initial_state(cfg, "")
+    let _ = apply_msg(mut state, AppMsg.SessionInit { session_id: "sess_1", model: "claude-sonnet-4-6" })
+    let _ = apply_msg(mut state, AppMsg.TextDelta { text: "Hello from Blood!" })
+    let _ = apply_msg(mut state, AppMsg.ToolUse { name: "Bash", summary: "Bash: blood test" })
+    let _ = apply_msg(mut state, AppMsg.ToolResult { summary: "ok 4 passed", is_error: false })
+    let _ = apply_msg(mut state, AppMsg.PermissionRequest { id: "tu_1", name: "Bash", summary: "Bash: blood test" })
+
+    let app = tui.TestApp.new<AppMsg>(110u16, 32u16)
+    let _ = app.draw({ mut v => draw(mut state, mut v) })
+    assert(app.contains("blood-cc"))
+    assert(app.contains("Official claude CLI (subscription)"))
+    assert(app.contains("session:sess_1"))
+    assert(app.contains("◆ Claude"))
+    assert(app.contains("Hello from Blood!"))
+    assert(app.contains("Tool: Bash: blood test"))
+    assert(app.contains("ok 4 passed"))
+    assert(app.contains("Permission required"))
+    assert(app.contains("Allow tool: Bash: blood test?"))
+
+    // Pressing 'y' approves the permission dialog
+    provide { std.sys.Host } {
+        let _ = on_event(mut state, terminal.Event.Key { code: 121u32, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+    }
+    assert(state.pending_permission.is_none())
+    assert(state.pending_perm_decision == .Some(PermissionDecision.Allow))
+}
+
+test "slash commands update model, mode, and status" {
+    let cfg = BackendConfig {
+        mode: BackendMode.ClaudeSub,
+        claude_bin: "claude",
+        api_key: "",
+        base_url: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        cwd: "/tmp",
+        home: "",
+        permission_mode: PermissionMode.Default,
+        max_turns: 20u64,
+        system_prompt: "",
+        append_system_prompt: "",
+        allowed_tools: [],
+        disallowed_tools: [],
+        add_dirs: [],
+        settings: "",
+        setting_sources: "",
+        fallback_model: "",
+        effort: "",
+        autocompact: "",
+        session_name: "",
+        session_id: "",
+        no_session_persistence: false,
+        mcp_configs: [],
+        strict_mcp_config: false,
+        agent: "",
+        agents: "",
+        plugin_dirs: [],
+        max_budget_usd: "",
+        output_format: "",
+        input_format: "",
+        json_schema: "",
+        verbose: false,
+        bare: false,
+        restricted: false,
+        safe_mode: false,
+        disable_slash_commands: false,
+        brief: false,
+        worktree: false,
+        worktree_name: "",
+        tmux_mode: "",
+        from_pr: false,
+        from_pr_value: "",
+        chrome: false,
+        no_chrome: false,
+    }
+    let state = initial_state(cfg, "")
+    provide { std.sys.Host } {
+        let _ = run_slash_command(mut state, SlashCmd.Resume { id: "sess_99" })
+        assert(state.session_id == "sess_99")
+        let _ = run_slash_command(mut state, SlashCmd.Model { name: "claude-opus-4-6" })
+        assert(state.active_model == "claude-opus-4-6")
+        let _ = run_slash_command(mut state, SlashCmd.Mode { raw: "acceptEdits" })
+        assert(state.permission_mode == PermissionMode.AcceptEdits)
+        let _ = run_slash_command(mut state, SlashCmd.Auth)
+        assert(state.pending_auth_check)
+        let act_login = run_slash_command(mut state, SlashCmd.Login { method: "sso" })
+        assert(act_login == tui.Action.Quit)
+        assert(state.pending_handoff.is_some())
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Mcp { rest: "list" })
+        assert(state.pending_cli_job.is_some())
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.Plugin { rest: "list" })
+        assert(state.pending_cli_job.is_some())
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.Plan)
+        assert(state.permission_mode == PermissionMode.Plan)
+        let _ = run_slash_command(mut state, SlashCmd.Theme { name: "light" })
+        assert(theme_name(state.active_theme) == "light")
+        let _ = run_slash_command(mut state, SlashCmd.Autocompact { value: "auto" })
+        assert(state.autocompact == "auto")
+        let _ = run_slash_command(mut state, SlashCmd.Memory { open: false })
+        let act_mem_open = run_slash_command(mut state, SlashCmd.Memory { open: true })
+        assert(act_mem_open == tui.Action.Quit)
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Skills { open: false })
+        let act_skills_open = run_slash_command(mut state, SlashCmd.Skills { open: true })
+        assert(act_skills_open == tui.Action.Quit)
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Hooks { open: false })
+        let act_hooks_open = run_slash_command(mut state, SlashCmd.Hooks { open: true })
+        assert(act_hooks_open == tui.Action.Quit)
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Init)
+        assert(state.pending_init_confirm)
+        let _ = on_event(mut state, terminal.Event.Key { code: 110u32, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert(!state.pending_init_confirm)
+        let _ = run_slash_command(mut state, SlashCmd.Rewind { mode: "local" })
+        let act_compact = run_slash_command(mut state, SlashCmd.Compact { focus: "keep errors" })
+        assert(act_compact == tui.Action.Quit)
+        assert(state.pending_handoff.is_some())
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.TrimView)
+        let _ = run_slash_command(mut state, SlashCmd.OfficialTuiOnly { name: "/config", open: false })
+        let act_open = run_slash_command(mut state, SlashCmd.OfficialTuiOnly { name: "/config", open: true })
+        assert(act_open == tui.Action.Quit)
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Vim { arg: "on" })
+        assert(state.vim_enabled && state.vim_insert)
+        let _ = on_event(mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert(!state.vim_insert)
+        let _ = run_slash_command(mut state, SlashCmd.Vim { arg: "off" })
+        assert(!state.vim_enabled)
+        let _ = run_slash_command(mut state, SlashCmd.Keybindings { open: false })
+        let _ = run_slash_command(mut state, SlashCmd.Diff { mode: "patch" })
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.Tasks)
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.ReloadSkills)
+        let _ = run_slash_command(mut state, SlashCmd.Color { name: "amber" })
+        assert(state.accent_color == "amber")
+        let _ = run_slash_command(mut state, SlashCmd.Color { name: "default" })
+        assert(state.accent_color.is_empty())
+        let _ = run_slash_command(mut state, SlashCmd.Focus { arg: "on" })
+        assert(state.focus_mode)
+        let _ = run_slash_command(mut state, SlashCmd.Focus { arg: "off" })
+        assert(!state.focus_mode)
+        let _ = run_slash_command(mut state, SlashCmd.Recap { open: false })
+        let act_recap_open = run_slash_command(mut state, SlashCmd.Recap { open: true })
+        assert(act_recap_open == tui.Action.Quit)
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Copy { arg: "" })
+        let _ = run_slash_command(mut state, SlashCmd.Config { open: false })
+        let _ = run_slash_command(mut state, SlashCmd.OutputStyle { style: "concise" })
+        assert(state.output_style == "concise")
+        let _ = run_slash_command(mut state, SlashCmd.OutputStyle { style: "default" })
+        assert(state.output_style.is_empty())
+        let _ = run_slash_command(mut state, SlashCmd.CodeReview { mode: "staged" })
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.Notifications { arg: "on" })
+        assert(state.notifications_enabled)
+        let _ = run_slash_command(mut state, SlashCmd.Notifications { arg: "off" })
+        assert(!state.notifications_enabled)
+        let act_rp = run_slash_command(mut state, SlashCmd.ReloadPlugins { open: false })
+        assert(act_rp == tui.Action.Quit)
+        assert(state.pending_handoff.is_some())
+        state.pending_handoff = .None
+        let _ = run_slash_command(mut state, SlashCmd.Btw { question: "quick check" })
+        assert(state.pending_cli_job.is_some())
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.Background { open: false })
+        assert(state.pending_cli_job.is_some())
+        state.pending_cli_job = .None
+        let _ = run_slash_command(mut state, SlashCmd.ListAgents { rest: "--all" })
+        assert(state.pending_cli_job.is_some())
+        state.pending_cli_job = .None
+        let act_ide = run_slash_command(mut state, SlashCmd.Ide { open: false })
+        assert(act_ide == tui.Action.Quit)
+        state.pending_handoff = .None
+        let act_dbg = run_slash_command(mut state, SlashCmd.Debug { filter: "hooks" })
+        assert(act_dbg == tui.Action.Quit)
+        state.pending_handoff = .None
+        let act_desk = run_slash_command(mut state, SlashCmd.Desktop { open: false })
+        assert(act_desk == tui.Action.Quit)
+        state.pending_handoff = .None
+        let act_tp = run_slash_command(mut state, SlashCmd.Teleport { session: "sess_tp" })
+        assert(act_tp == tui.Action.Quit)
+        state.pending_handoff = .None
+        state.streaming = true
+        state.input.set_text("queued follow up")
+        let _ = submit_prompt(mut state)
+        assert(state.queued_prompts.len() == 1u64)
+        let _ = apply_msg(mut state, AppMsg.TurnDone { session_id: "sess_99", cost_usd: "", input_tokens: 1u64, output_tokens: 1u64 })
+        assert(state.queued_prompts.is_empty())
+        assert(state.streaming)
+        assert(state.pending_prompt.is_some())
+        state.pending_prompt = .None
+        state.streaming = false
+        let _ = run_slash_command(mut state, SlashCmd.Clear)
+    }
+    assert(state.session_id.is_empty())
+    assert(state.needs_history_reset)
+    assert(state.auto_scroll)
+}
+
+test "slash autocomplete menu navigates and completes" {
+    let cfg = BackendConfig {
+        mode: BackendMode.ClaudeSub,
+        claude_bin: "claude",
+        api_key: "",
+        base_url: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        cwd: "/tmp",
+        home: "",
+        permission_mode: PermissionMode.Default,
+        max_turns: 20u64,
+        system_prompt: "",
+        append_system_prompt: "",
+        allowed_tools: [],
+        disallowed_tools: [],
+        add_dirs: [],
+        settings: "",
+        setting_sources: "",
+        fallback_model: "",
+        effort: "",
+        autocompact: "",
+        session_name: "",
+        session_id: "",
+        no_session_persistence: false,
+        mcp_configs: [],
+        strict_mcp_config: false,
+        agent: "",
+        agents: "",
+        plugin_dirs: [],
+        max_budget_usd: "",
+        output_format: "",
+        input_format: "",
+        json_schema: "",
+        verbose: false,
+        bare: false,
+        restricted: false,
+        safe_mode: false,
+        disable_slash_commands: false,
+        brief: false,
+        worktree: false,
+        worktree_name: "",
+        tmux_mode: "",
+        from_pr: false,
+        from_pr_value: "",
+        chrome: false,
+        no_chrome: false,
+    }
+    let state = initial_state(cfg, "")
+    state.input.set_text("/")
+    let app = tui.TestApp.new<AppMsg>(110u16, 32u16)
+    let _ = app.draw({ mut v => draw(mut state, mut v) })
+    assert(app.contains("Slash commands"))
+    assert(app.contains("/auth"))
+    assert(app.contains("/login"))
+    assert(app.contains("[official CLI]"))
+
+    // Down moves selection from /help (0) to /auth (1); Tab completes /auth
+    provide { std.sys.Host } {
+        let _ = on_event(mut state, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+        assert(state.slash_menu_idx == 1u64)
+        let _ = on_event(mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS }, [])
+    }
+    assert(state.input.text() == "/auth")
+}

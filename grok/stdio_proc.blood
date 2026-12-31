@@ -1,0 +1,329 @@
+namespace blood_pi
+
+// Safe Blood wrapper over the minimal POSIX subprocess stdio pipe shim (c_src/stdio_proc.c),
+// reused from blood-codex to launch official `codex app-server --listen stdio://`.
+// Buffers raw bytes to the JSON line boundary (`\n`) before decoding UTF-8 once per line,
+// so multibyte scalars split across pipe reads and malformed bytes never trap or corrupt.
+
+pub shareable extern service StdioProcSys {
+    fn bc_spawn(argv_flat: [u8], cwd: [u8], @ptr mut out_fds: [i32]) -> i64 = "bc_spawn"
+    fn bc_read_fd(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 = "bc_read_fd"
+    fn bc_write_fd(fd: i32, buf: [u8]) -> i32 = "bc_write_fd"
+    fn bc_close_fd(fd: i32) -> i32 = "bc_close_fd"
+    fn bc_kill_wait(pid: i64, sig: i32) -> i32 = "bc_kill_wait"
+    fn bc_poll_exit(pid: i64) -> i32 = "bc_poll_exit"
+    fn bc_getcwd(mut buf: [u8]) -> i64 = "bc_getcwd"
+}
+
+pub enum ProcError {
+    SpawnFailed { detail: str },
+    Io { detail: str },
+}
+
+pub struct ChildProc {
+    pub pid: i64 = -1i64,
+    pub stdin_fd: i32 = -1i32,
+    pub stdout_fd: i32 = -1i32,
+    pub stderr_fd: i32 = -1i32,
+    pub out_buf: Vec<u8> = [],
+    pub closed: bool = false,
+}
+
+pub enum ReadLine {
+    Line { text: str },
+    Timeout,
+    Eof,
+    Err { detail: str },
+}
+
+pub fn encode_argv_nul(argv: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let s = argv[i]
+        let j: u64 = 0u64
+        let n = std.text.len(s)
+        while j < n {
+            out.push(std.text.byte(s, j))
+            j += 1u64
+        }
+        out.push(0u8)
+        i += 1u64
+    }
+    out
+}
+
+pub fn str_bytes_raw(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let n = std.text.len(s)
+    while i < n {
+        out.push(std.text.byte(s, i))
+        i += 1u64
+    }
+    out
+}
+
+pub fn utf8_replacement_str() -> str {
+    let rep = std.bytes.Bytes.with_capacity(3u64)
+    rep.push_byte(239u8)
+    rep.push_byte(191u8)
+    rep.push_byte(189u8)
+    rep.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+// Decodes a complete byte slice as UTF-8. Valid UTF-8 takes the fast path;
+// malformed byte sequences are replaced with U+FFFD without ever calling
+// std.text.Builder.push_byte on non-ASCII bytes.
+pub fn decode_utf8_bytes_lossy(raw: [u8]) -> str {
+    let n = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let all = std.bytes.Bytes.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n {
+        all.push_byte(raw[k])
+        k += 1u64
+    }
+    let fast = all.to_str() catch { std.Malformed { .. } => "" }
+    if !fast.is_empty() {
+        return fast
+    }
+    let repl = utf8_replacement_str()
+    // Fallback: decode scalar-by-scalar, emitting U+FFFD on invalid sequences.
+    let out = ""
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = raw[i]
+        if b0 < 128u8 {
+            let one = std.bytes.Bytes.with_capacity(1u64)
+            one.push_byte(b0)
+            let s = one.to_str() catch { std.Malformed { .. } => "" }
+            out.push(s)
+            i += 1u64
+        } else {
+            let width: u64 = if b0 >= 194u8 && b0 <= 223u8 {
+                2u64
+            } else if b0 >= 224u8 && b0 <= 239u8 {
+                3u64
+            } else if b0 >= 240u8 && b0 <= 244u8 {
+                4u64
+            } else {
+                0u64
+            }
+            if width == 0u64 || i + width > n {
+                out.push(repl)
+                i += 1u64
+            } else {
+                let seq = std.bytes.Bytes.with_capacity(width)
+                let j: u64 = 0u64
+                while j < width {
+                    seq.push_byte(raw[i + j])
+                    j += 1u64
+                }
+                let ok = true
+                let s = seq.to_str() catch {
+                    std.Malformed { .. } => {
+                        ok = false
+                        ""
+                    }
+                }
+                if ok {
+                    out.push(s)
+                    i += width
+                } else {
+                    out.push(repl)
+                    i += 1u64
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn bytes_to_str_lossy(buf: [u8], count: u64) -> str {
+    let take = if count < buf.len() { count } else { buf.len() }
+    decode_utf8_bytes_lossy(buf[0u64..take])
+}
+
+pub fn split_first_line_bytes(buf: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let n = buf.len()
+    let i: u64 = 0u64
+    let nl: u64 = n
+    while i < n {
+        if buf[i] == 10u8 {
+            nl = i
+            break
+        }
+        i += 1u64
+    }
+    if nl == n {
+        return .None
+    }
+    let line_end = if nl > 0u64 && buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+    let line: Vec<u8> = []
+    let li: u64 = 0u64
+    while li < line_end {
+        line.push(buf[li])
+        li += 1u64
+    }
+    let rest: Vec<u8> = []
+    let ri: u64 = nl + 1u64
+    while ri < n {
+        rest.push(buf[ri])
+        ri += 1u64
+    }
+    .Some((line, rest))
+}
+
+pub fn spawn_child(argv: [str], cwd: str) -> ChildProc needs { StdioProcSys } fails { ProcError } {
+    if argv.len() == 0u64 {
+        fail ProcError.SpawnFailed { detail: "empty command argv" }
+    }
+    let flat = encode_argv_nul(argv)
+    let cwd_b = str_bytes_raw(cwd)
+    let fds: Vec<i32> = [-1i32, -1i32, -1i32]
+    let pid = StdioProcSys.bc_spawn(flat.view_of(), cwd_b.view_of(), mut fds.slice_mut(0u64, 3u64))
+    if pid <= 0i64 {
+        let errno_val = -pid
+        fail ProcError.SpawnFailed { detail: "failed to spawn `${argv[0]}` (errno $errno_val)" }
+    }
+    ChildProc {
+        pid,
+        stdin_fd: fds[0],
+        stdout_fd: fds[1],
+        stderr_fd: fds[2],
+        out_buf: [],
+        closed: false,
+    }
+}
+
+pub fn write_child_line(child: ChildProc, line: str) -> bool needs { StdioProcSys } {
+    if child.closed || child.stdin_fd < 0i32 {
+        return false
+    }
+    let bytes = str_bytes_raw("$line\n")
+    let rc = StdioProcSys.bc_write_fd(child.stdin_fd, bytes.view_of())
+    rc == 0i32
+}
+
+pub fn close_child_stdin(mut child: ChildProc) needs { StdioProcSys } {
+    if child.stdin_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stdin_fd)
+        child.stdin_fd = -1i32
+    }
+}
+
+pub fn read_child_line(mut child: ChildProc, timeout_ms: i32) -> ReadLine needs { StdioProcSys } {
+    match split_first_line_bytes(child.out_buf.view_of()) {
+        .Some((line_bytes, rest)) => {
+            child.out_buf = rest
+            return ReadLine.Line { text: decode_utf8_bytes_lossy(line_bytes.view_of()) }
+        }
+        .None => {}
+    }
+    if child.closed || child.stdout_fd < 0i32 {
+        if child.out_buf.len() > 0u64 {
+            let last = decode_utf8_bytes_lossy(child.out_buf.view_of())
+            child.out_buf = []
+            return ReadLine.Line { text: last }
+        }
+        return ReadLine.Eof
+    }
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    let n = StdioProcSys.bc_read_fd(child.stdout_fd, mut chunk.slice_mut(0u64, 4096u64), timeout_ms)
+    if n == 0i64 {
+        return ReadLine.Timeout
+    }
+    if n == -1i64 {
+        if child.out_buf.len() > 0u64 {
+            let last = decode_utf8_bytes_lossy(child.out_buf.view_of())
+            child.out_buf = []
+            return ReadLine.Line { text: last }
+        }
+        return ReadLine.Eof
+    }
+    if n < 0i64 {
+        return ReadLine.Err { detail: "read error on child stdout" }
+    }
+    let got = n.to_u64()
+    let i: u64 = 0u64
+    while i < got {
+        child.out_buf.push(chunk[i])
+        i += 1u64
+    }
+    match split_first_line_bytes(child.out_buf.view_of()) {
+        .Some((line_bytes, rest)) => {
+            child.out_buf = rest
+            return ReadLine.Line { text: decode_utf8_bytes_lossy(line_bytes.view_of()) }
+        }
+        .None => ReadLine.Timeout
+    }
+}
+
+pub fn drain_child_stderr(child: ChildProc, timeout_ms: i32) -> str needs { StdioProcSys } {
+    if child.stderr_fd < 0i32 {
+        return ""
+    }
+    let chunk: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        chunk.push(0u8)
+        k += 1u64
+    }
+    let acc: Vec<u8> = []
+    let tries: u64 = 0u64
+    while tries < 4u64 {
+        let wait = if tries == 0u64 { timeout_ms } else { 0i32 }
+        let n = StdioProcSys.bc_read_fd(child.stderr_fd, mut chunk.slice_mut(0u64, 4096u64), wait)
+        if n <= 0i64 {
+            break
+        }
+        let got = n.to_u64()
+        let i: u64 = 0u64
+        while i < got {
+            acc.push(chunk[i])
+            i += 1u64
+        }
+        tries += 1u64
+    }
+    std.text.trim(decode_utf8_bytes_lossy(acc.view_of()))
+}
+
+pub fn poll_child_exit(child: ChildProc) -> i32 needs { StdioProcSys } {
+    if child.closed || child.pid <= 0i64 {
+        return -1i32
+    }
+    StdioProcSys.bc_poll_exit(child.pid)
+}
+
+pub fn stop_child(mut child: ChildProc, sig: i32) -> i32 needs { StdioProcSys } {
+    if child.closed {
+        return 0i32
+    }
+    child.closed = true
+    if child.stdin_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stdin_fd)
+        child.stdin_fd = -1i32
+    }
+    if child.stdout_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stdout_fd)
+        child.stdout_fd = -1i32
+    }
+    if child.stderr_fd >= 0i32 {
+        let _ = StdioProcSys.bc_close_fd(child.stderr_fd)
+        child.stderr_fd = -1i32
+    }
+    if child.pid > 0i64 {
+        let rc = StdioProcSys.bc_kill_wait(child.pid, sig)
+        child.pid = -1i64
+        return rc
+    }
+    0i32
+}

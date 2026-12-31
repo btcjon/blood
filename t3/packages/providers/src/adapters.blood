@@ -1,0 +1,132 @@
+namespace providers
+
+// Codex (OpenAI) and Grok (xAI): their JSON event streams and model lists.
+
+fn field(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(text) { return text.clone() }
+    }
+    ""
+}
+
+fn add_line(out: str, line: str) -> str {
+    if out.len() > 0 && !out.ends_with("\n") { "$out\n$line\n" } else { "$out$line\n" }
+}
+
+/// Readable transcript from `codex exec --json`: replies, with one line per action.
+pub fn render_codex_log(log: str) -> str {
+    let out = ""
+    for line in log.lines() {
+        let v = try {
+            std.json.Value.parse(line)?
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+        let kind = field(v, "type")
+        if kind != "item.started" && kind != "item.completed" { continue }
+        let .Some(item) = v.get_view("item") else { continue }
+        let what = field(item, "type")
+        if kind == "item.started" {
+            if what == "command_execution" { out = add_line(out, "⏺ Bash  ${field(item, "command")}") }
+            continue
+        }
+        if what == "agent_message" {
+            out = add_line(out, field(item, "text"))
+        } else if what == "file_change" {
+            if item.get_view("changes") is .Some(changes) {
+                for i in 0..changes.len() {
+                    let .Some(c) = changes.at_view(i) else { continue }
+                    out = add_line(out, "⏺ Edit  ${field(c, "path")}")
+                }
+            }
+        } else if what == "mcp_tool_call" {
+            out = add_line(out, "⏺ ${field(item, "server")}  ${field(item, "tool")}")
+        } else if what == "web_search" {
+            out = add_line(out, "⏺ WebSearch  ${field(item, "query")}")
+        }
+    }
+    out
+}
+
+/// Readable transcript from `grok --output-format streaming-json`.
+pub fn render_grok_log(log: str) -> str {
+    let out = ""
+    for line in log.lines() {
+        let v = try {
+            std.json.Value.parse(line)?
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+        let kind = field(v, "type")
+        if kind == "text" {
+            out = "$out${field(v, "data")}"
+        } else if kind == "tool_call" {
+            out = add_line(out, "⏺ ${field(v, "title")}  ")
+        }
+    }
+    out
+}
+
+/// The provider's own words for why a turn failed, or "".
+pub fn log_error(log: str) -> str {
+    let found = ""
+    for line in log.lines() {
+        let v = try {
+            std.json.Value.parse(line)?
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+        if field(v, "type") == "error" { found = field(v, "message") }
+    }
+    found
+}
+
+/// Model ids from `codex debug models`, skipping the hidden ones.
+pub fn parse_codex_models(json: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let v = try {
+        std.json.Value.parse(json)?
+    } catch {
+        std.json.Bad { .. } => return out
+    }
+    let .Some(models) = v.get_view("models") else { return out }
+    for i in 0..models.len() {
+        let .Some(m) = models.at_view(i) else { continue }
+        if field(m, "visibility") == "hide" { continue }
+        let slug = field(m, "slug")
+        if slug.len() > 0 { out.push(slug) }
+    }
+    out
+}
+
+/// Model ids from the list `grok models` prints.
+pub fn parse_grok_models(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let listing = false
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("Available models") {
+            listing = true
+            continue
+        }
+        if !listing || !(t.starts_with("* ") || t.starts_with("- ")) { continue }
+        let rest = t[2..t.len()].trim()
+        let id = ""
+        for part in rest.split(" ") {
+            id = part.clone()
+            break
+        }
+        if id.len() > 0 && id != "default" { out.push(id) }
+    }
+    out
+}
+
+test "codex and grok streams read as replies, and failures keep their reason" {
+    let codex = "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"ls\"}}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done.\"}}\n"
+    assert render_codex_log(codex) == "⏺ Bash  ls\nDone.\n"
+    let grok = "{\"type\":\"thought\",\"data\":\"hm\"}\n{\"type\":\"text\",\"data\":\"Hi \"}\n{\"type\":\"text\",\"data\":\"there\"}\n"
+    assert render_grok_log(grok) == "Hi there"
+    assert log_error("{\"type\":\"error\",\"message\":\"usage limit\"}") == "usage limit"
+    assert parse_codex_models("{\"models\":[{\"slug\":\"a\",\"visibility\":\"list\"},{\"slug\":\"b\",\"visibility\":\"hide\"}]}").len() == 1
+    assert parse_grok_models("Available models:\n  * grok-x (default)\n  - grok-y\n").len() == 2
+}

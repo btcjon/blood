@@ -1,0 +1,86 @@
+namespace t3_desktop
+
+// Per-provider choices: binary path, extra arguments, config folder and added models.
+// Stored one per line as `instance<TAB>key<TAB>value`.
+
+pub fn cfg_get(lines: Vec<str>, id: str, key: str) -> str {
+    let head = "$id\t$key\t"
+    for i in 0..lines.len() {
+        if lines[i].starts_with(head) { return lines[i][head.len()..lines[i].len()].clone() }
+    }
+    ""
+}
+
+/// The same lines with one value replaced; an empty value removes it.
+pub fn cfg_set(lines: Vec<str>, id: str, key: str, value: str) -> Vec<str> {
+    let head = "$id\t$key\t"
+    let out: Vec<str> = Vec.new()
+    for i in 0..lines.len() {
+        if !lines[i].starts_with(head) { out.push(lines[i].clone()) }
+    }
+    let clean = value.replace("\n", " ").replace("\t", " ")
+    if clean.len() > 0 { out.push("$head$clean") }
+    out
+}
+
+/// The variable each CLI reads its config folder from.
+pub fn home_variable(id: str) -> str {
+    if id.contains("claude") { "CLAUDE_CONFIG_DIR" }
+    else if id.contains("codex") { "CODEX_HOME" }
+    else if id.contains("grok") { "GROK_HOME" }
+    else { "" }
+}
+
+/// Added model ids, comma or space separated, that belong to this provider.
+pub fn custom_models(lines: Vec<str>, id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in cfg_get(lines, id, "models").replace(",", " ").split(" ") {
+        let model = part.trim().clone()
+        if model.len() > 0 && model_fits(id, model.clone()) { out.push(model) }
+    }
+    out
+}
+
+/// A provider's listed models followed by the added ones.
+pub fn all_models(listed_models: Vec<str>, lines: Vec<str>, id: str) -> Vec<str> {
+    let out = listed_models.clone()
+    let extra = custom_models(lines, id)
+    for i in 0..extra.len() {
+        let seen = false
+        for j in 0..out.len() {
+            if out[j] == extra[i] { seen = true }
+        }
+        if !seen { out.push(extra[i].clone()) }
+    }
+    out
+}
+
+fn load_provider_cfg(state_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for line in read_text_quiet(std.path.join(state_dir, "provider-config")).lines() {
+        if line.len() > 0 { out.push(line.clone()) }
+    }
+    out
+}
+
+fn save_provider_cfg(state_dir: str, lines: Vec<str>) needs { std.sys.Fs } {
+    let text = ""
+    for i in 0..lines.len() { text = "$text${lines[i]}\n" }
+    let _ = try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.write_atomic(std.path.join(state_dir, "provider-config"), std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "provider choices are replaced, removed and added models filtered" {
+    let one = cfg_set(Vec.new(), "inst-claude-default", "args", "--verbose")
+    assert cfg_get(one.clone(), "inst-claude-default", "args") == "--verbose"
+    assert cfg_get(one.clone(), "inst-codex-default", "args") == ""
+    assert cfg_set(one, "inst-claude-default", "args", "").len() == 0
+    let models = cfg_set(Vec.new(), "inst-claude-default", "models", "claude-x-1, gpt-nope")
+    assert custom_models(models.clone(), "inst-claude-default").len() == 1
+    assert all_models(["claude-x-1"], models, "inst-claude-default").len() == 1
+}

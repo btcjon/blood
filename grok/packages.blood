@@ -1,0 +1,392 @@
+namespace blood_pi
+
+// install / remove / update / list for pi packages, using pi's settings and
+// directory layout so both programs see the same installs.
+
+pub struct PkgSource {
+    pub kind: str, // "npm", "git" or "local"
+    pub raw: str,
+    pub spec: str = "",
+    pub name: str = "",
+    pub repo: str = "",
+    pub rel: str = "",
+    pub git_ref: str = "",
+}
+
+pub struct PkgEntry {
+    pub source: str,
+    pub json: str, // the settings.json item as written
+}
+
+fn split_at_last(text: str, mark: str, from: u64) -> (str, str) {
+    let rest = text[from..text.len()].clone()
+    let at = rest.find(mark) catch { NotFound { .. } => return (text.clone(), "") }
+    (text[0..(from + at)].clone(), rest[(at + 1)..rest.len()].clone())
+}
+
+fn parse_git(raw: str, text: str) -> Result<PkgSource, str> {
+    let body = text.clone()
+    let scheme = ""
+    for s in ["https://", "http://", "ssh://", "git://", "file://"] {
+        if body.starts_with(s) {
+            scheme = s.clone()
+            body = body[s.len()..body.len()].clone()
+            break
+        }
+    }
+    let scp = scheme.is_empty() && body.starts_with("git@")
+    let user = ""
+    if scp {
+        body = body[4..body.len()].clone()
+        body = body.replace(":", "/")
+        user = "git@"
+    }
+    let slash = body.find("/") catch { NotFound { .. } => if scheme == "file://" { 0 } else { return .Err("Not a git source: $raw") } }
+    let (path_part, git_ref) = split_at_last(body, "@", slash)
+    let repo = if scp {
+        "git@${path_part[0..slash]}:${path_part[(slash + 1)..path_part.len()]}"
+    } else if scheme.is_empty() {
+        "https://$path_part"
+    } else {
+        "$scheme$path_part"
+    }
+    let rel = path_part.clone()
+    if rel.starts_with("/") { rel = "file$rel" }
+    if rel.ends_with(".git") { rel = rel[0..(rel.len() - 4)].clone() }
+    let host_at = rel.find("@") catch { NotFound { .. } => 0 }
+    if host_at > 0 && host_at < (rel.find("/") catch { NotFound { .. } => 0 }) { rel = rel[(host_at + 1)..rel.len()].clone() }
+    if rel.contains("..") || rel.starts_with("/") || git_ref.starts_with("-") { return .Err("Unsafe git source: $raw") }
+    .Ok(PkgSource { kind: "git", raw: raw.clone(), repo: repo, rel: rel, git_ref: git_ref })
+}
+
+pub fn parse_source(raw: str) -> Result<PkgSource, str> {
+    let text = raw.trim().clone()
+    if text.is_empty() || text.starts_with("-") { return .Err("Not a package source: $raw") }
+    if text.starts_with("npm:") {
+        let spec = text[4..text.len()].clone()
+        if spec.is_empty() || spec.starts_with("-") { return .Err("Not an npm package: $raw") }
+        let skip: u64 = if spec.starts_with("@") { 1 } else { 0 }
+        let (name, _) = split_at_last(spec, "@", skip)
+        if name.contains("..") { return .Err("Unsafe package name: $raw") }
+        return .Ok(PkgSource { kind: "npm", raw: text.clone(), spec: spec, name: name })
+    }
+    if text.starts_with("git:") && !text.starts_with("git://") {
+        return parse_git(text, text[4..text.len()].clone())
+    }
+    for s in ["https://", "http://", "ssh://", "git://"] {
+        if text.starts_with(s) { return parse_git(text, text) }
+    }
+    .Ok(PkgSource { kind: "local", raw: text.clone() })
+}
+
+pub fn package_entries(dir: str) -> Vec<PkgEntry> needs { std.sys.Fs } {
+    let out: Vec<PkgEntry> = []
+    let doc = std.json.Value.parse(read_settings_doc(dir)) catch { std.json.Bad { .. } => return out }
+    let .Some(list) = doc.get_view("packages") else { return out }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(e) {
+        let json = std.json.encode<std.json.Value>(e.to_owned())
+        let source = if e.as_str() is .Some(t) { t.clone() } else { json_str_field(e, "source") }
+        out.push(PkgEntry { source: source, json: json })
+        i += 1
+    }
+    out
+}
+
+fn pkg_scope_dir(agent_dir: str, cwd: str, local: bool) -> str {
+    scope_dir(agent_dir, cwd, local)
+}
+
+pub fn package_path(dir: str, src: PkgSource) -> str {
+    if src.kind == "npm" {
+        std.path.join(dir, "npm/node_modules/${src.name}")
+    } else if src.kind == "git" {
+        std.path.join(dir, "git/${src.rel}")
+    } else if src.raw.starts_with("/") {
+        src.raw.clone()
+    } else {
+        std.path.join(dir, src.raw.clone())
+    }
+}
+
+// Run a program in cwd; its output goes to the user.
+fn run_tool_cmd(argv: [str], cwd: str) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "cd \"$$1\" && shift && \"$$@\" 2>&1")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, cwd.clone())
+    for a in argv { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not run ${argv[0]}"); return false }
+    }
+    if !res.stdout.trim().is_empty() { std.sys.Stdio.eprintln(res.stdout.trim()) }
+    res.status is .Code(0)
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+// The install roots are ignored by git, as pi does.
+fn ensure_root(root: str, npm: bool) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => () }
+    let ignore = std.path.join(root, ".gitignore")
+    if !path_exists(ignore) {
+        let _ = std.sys.write_text(ignore, "*\n!.gitignore\n") catch { std.sys.IoError { .. } => () }
+    }
+    let manifest = std.path.join(root, "package.json")
+    if npm && !path_exists(manifest) {
+        let _ = std.sys.write_text(manifest, "{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}\n") catch { std.sys.IoError { .. } => () }
+    }
+}
+
+fn npm_root_args(verb: str, what: str, root: str) -> Vec<str> {
+    ["npm", verb.clone(), what.clone(), "--prefix", root.clone(), "--legacy-peer-deps", "--no-audit", "--no-fund"]
+}
+
+fn git_dependencies(target: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    if !path_exists(std.path.join(target, "package.json")) { return true }
+    run_tool_cmd(["npm", "install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund"], target)
+}
+
+// Fetch or refresh the files of one source.
+fn fetch_source(dir: str, cwd: str, src: PkgSource, updating: bool) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let target = package_path(dir, src)
+    if src.kind == "local" {
+        if !path_exists(target) { std.sys.Stdio.eprintln("Path does not exist: $target"); return false }
+        return true
+    }
+    if src.kind == "npm" {
+        let root = std.path.join(dir, "npm")
+        ensure_root(root, true)
+        // An unpinned package moves to the latest release on update.
+        let what = if updating && src.spec == src.name { "${src.name}@latest" } else { src.spec.clone() }
+        return run_tool_cmd(npm_root_args("install", what, root).view_of(), cwd)
+    }
+    ensure_root(std.path.join(dir, "git"), false)
+    if !path_exists(target) {
+        let _ = std.sys.Fs.make_dir_all(std.path.parent(target) catch { NotFound { .. } => "." }) catch { std.sys.IoError { .. } => () }
+        let ok = run_tool_cmd(["git", "clone", "--quiet", src.repo.clone(), target.clone()], cwd)
+            && (src.git_ref.is_empty() || run_tool_cmd(["git", "checkout", "--quiet", src.git_ref.clone()], target))
+            && git_dependencies(target)
+        if !ok { let _ = run_tool_cmd(["rm", "-rf", target.clone()], cwd) }
+        return ok
+    }
+    let what = if src.git_ref.is_empty() { "HEAD" } else { src.git_ref.clone() }
+    run_tool_cmd(["git", "fetch", "--quiet", "origin", what], target)
+        && run_tool_cmd(["git", "reset", "--quiet", "--hard", "FETCH_HEAD"], target)
+        && git_dependencies(target)
+}
+
+// Two sources name the same package (the version or ref may differ).
+fn same_package(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x = match parse_source(a) { .Ok(v) => v, .Err(_) => return false }
+    let y = match parse_source(b) { .Ok(v) => v, .Err(_) => return false }
+    (x.kind == "npm" && y.kind == "npm" && x.name == y.name) || (x.kind == "git" && y.kind == "git" && x.rel == y.rel)
+}
+
+// Drop "." and ".." from an absolute path.
+fn tidy_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." {
+            let _ = parts.pop() catch { std.NotFound { .. } => "" }
+        } else if part != "." && !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    let out = ""
+    for p in parts { out.push("/$p") }
+    out
+}
+
+fn absolute_source(cwd: str, source: str) -> str needs { std.sys.Fs } {
+    let looks_local = match parse_source(source) { .Ok(v) => v.kind == "local", .Err(_) => false }
+    if !looks_local || source.starts_with("/") { return source.clone() }
+    let joined = resolve_path(cwd, source)
+    if path_exists(joined) { tidy_path(joined) } else { source.clone() }
+}
+
+pub fn install_package(agent_dir: str, cwd: str, local: bool, source: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let full = absolute_source(cwd, source)
+    let src = match parse_source(full) {
+        .Ok(v) => v,
+        .Err(em) => { std.sys.Stdio.eprintln(em); return false }
+    }
+    let dir = pkg_scope_dir(agent_dir, cwd, local)
+    if !fetch_source(dir, cwd, src.clone(), false) { return false }
+    let items: Vec<str> = []
+    let found = false
+    for e in package_entries(dir) {
+        if same_package(e.source.clone(), full) {
+            found = true
+            items.push(if e.json.starts_with("{") { e.json.replace(json_string(e.source.clone()), json_string(full)) } else { json_string(full) })
+        } else {
+            items.push(e.json.clone())
+        }
+    }
+    if !found { items.push(json_string(full)) }
+    write_settings_list(dir, "packages", items.view_of())
+}
+
+pub fn remove_package(agent_dir: str, cwd: str, local: bool, source: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let full = absolute_source(cwd, source)
+    let dir = pkg_scope_dir(agent_dir, cwd, local)
+    let items: Vec<str> = []
+    let gone = ""
+    for e in package_entries(dir) {
+        if same_package(e.source.clone(), full) { gone = e.source.clone() } else { items.push(e.json.clone()) }
+    }
+    if gone.is_empty() {
+        std.sys.Stdio.eprintln("No matching package found for $source")
+        return false
+    }
+    if parse_source(gone) is .Ok(src) {
+        if src.kind == "npm" && path_exists(package_path(dir, src.clone())) {
+            let _ = run_tool_cmd(npm_root_args("uninstall", src.name.clone(), std.path.join(dir, "npm")).view_of(), cwd)
+        }
+        if src.kind == "git" && !src.rel.is_empty() {
+            let _ = run_tool_cmd(["rm", "-rf", package_path(dir, src.clone())], cwd)
+        }
+    }
+    write_settings_list(dir, "packages", items.view_of())
+}
+
+pub fn update_packages(agent_dir: str, cwd: str, only: str, include_project: bool) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let ok = true
+    let matched = false
+    for local in [false, true] {
+        if local && !include_project { continue }
+        let dir = pkg_scope_dir(agent_dir, cwd, local)
+        for e in package_entries(dir) {
+            if !only.is_empty() && !same_package(e.source.clone(), only) { continue }
+            matched = true
+            match parse_source(e.source.clone()) {
+                .Ok(src) => {
+                    if src.kind != "local" {
+                        std.sys.Stdio.eprintln("Updating ${e.source}")
+                        if !fetch_source(dir, cwd, src, true) { ok = false }
+                    }
+                }
+                .Err(em) => { std.sys.Stdio.eprintln(em); ok = false }
+            }
+        }
+    }
+    if !only.is_empty() && !matched {
+        std.sys.Stdio.eprintln("No matching package found for $only")
+        return false
+    }
+    ok
+}
+
+pub fn package_list_report(agent_dir: str, cwd: str, include_project: bool) -> str needs { std.sys.Fs } {
+    let out = ""
+    for local in [false, true] {
+        if local && !include_project { continue }
+        let dir = pkg_scope_dir(agent_dir, cwd, local)
+        let entries = package_entries(dir)
+        if entries.is_empty() { continue }
+        out.push(if local { "Project packages:\n" } else { "User packages:\n" })
+        for e in entries {
+            let filtered = if e.json.starts_with("{") { " (filtered)" } else { "" }
+            out.push("  ${e.source}$filtered\n")
+            if parse_source(e.source.clone()) is .Ok(src) { out.push("    ${package_path(dir, src)}\n") }
+        }
+    }
+    if out.is_empty() { "No packages installed.\n" } else { out }
+}
+
+fn json_list_at(raw: str, outer: str, key: str) -> Option<Vec<str>> {
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    let holder = doc.clone()
+    if !outer.is_empty() {
+        let .Some(o) = doc.get_view(outer) else { return .None }
+        holder = o.to_owned()
+    }
+    let .Some(v) = holder.get_view(key) else { return .None }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while v.at_view(i) is .Some(e) {
+        if e.as_str() is .Some(t) { out.push(t.clone()) }
+        i += 1
+    }
+    .Some(out)
+}
+
+fn has_pi_key(manifest: str) -> bool {
+    let doc = std.json.Value.parse(manifest) catch { std.json.Bad { .. } => return false }
+    let .Some(_) = doc.get_view("pi") else { return false }
+    true
+}
+
+// Where a package keeps one kind of resource: its manifest, else the usual folder.
+pub fn resource_roots(manifest: str, kind: str) -> Vec<str> {
+    if !has_pi_key(manifest) { return [kind.clone()] }
+    let out: Vec<str> = []
+    if json_list_at(manifest, "pi", kind) is .Some(list) {
+        for p in list {
+            if p.starts_with("!") { continue }
+            let at = p.find("*") catch { NotFound { .. } => p.len() }
+            let root = p[0..at].clone()
+            if root.starts_with("./") { root = root[2..root.len()].clone() }
+            if root.ends_with("/") { root = root[0..(root.len() - 1)].clone() }
+            if !root.contains("..") && !root.starts_with("/") { out.push(root) }
+        }
+    }
+    out
+}
+
+// An object entry in settings narrows what loads; an empty list loads nothing.
+pub fn package_allows(entry_json: str, kind: str, rel: str) -> bool {
+    if !entry_json.starts_with("{") { return true }
+    let .Some(patterns) = json_list_at(entry_json, "", kind) else { return true }
+    if patterns.is_empty() { return false }
+    let plain: Vec<str> = []
+    for p in patterns {
+        if !p.starts_with("!") && !p.starts_with("+") && !p.starts_with("-") { plain.push(p.clone()) }
+    }
+    if !plain.is_empty() {
+        let hit = false
+        for p in plain { if match_glob_ci(rel, p) || p == rel { hit = true } }
+        if !hit { return false }
+    }
+    enabled_by_patterns(patterns.view_of(), rel)
+}
+
+// Add the skills and prompt templates that installed packages bring.
+pub fn add_package_resources(mut s: AppState) needs { std.sys.Fs } {
+    for local in [true, false] {
+        if local && s.no_approve_project { continue }
+        let dir = pkg_scope_dir(s.agent_dir, s.cwd, local)
+        for e in package_entries(dir) {
+            let src = match parse_source(e.source.clone()) { .Ok(v) => v, .Err(_) => continue }
+            let root = package_path(dir, src)
+            let manifest = std.sys.Fs.read_text(std.path.join(root, "package.json")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "{}"
+            }
+            let prefix = "$root/"
+            if !s.no_skills {
+                for sub in resource_roots(manifest, "skills") {
+                    let found: Vec<SkillEntry> = []
+                    scan_skills_path(std.path.join(root, sub), mut found)
+                    for k in found {
+                        let rel = if k.path.starts_with(prefix) { k.path[prefix.len()..k.path.len()].clone() } else { k.path.clone() }
+                        if package_allows(e.json.clone(), "skills", rel) && !skill_exists_in(s.skills.view_of(), k.name) { s.skills.push(k.clone()) }
+                    }
+                }
+            }
+            if !s.no_prompt_templates {
+                for sub in resource_roots(manifest, "prompts") {
+                    let found: Vec<PromptTemplate> = []
+                    scan_templates_path(std.path.join(root, sub), mut found)
+                    for t in found {
+                        let rel = if t.path.starts_with(prefix) { t.path[prefix.len()..t.path.len()].clone() } else { t.path.clone() }
+                        if package_allows(e.json.clone(), "prompts", rel) && !template_exists_in(s.prompt_templates.view_of(), t.name) { s.prompt_templates.push(t.clone()) }
+                    }
+                }
+            }
+        }
+    }
+}

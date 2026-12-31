@@ -1,0 +1,152 @@
+namespace client_runtime
+
+@derive(Copy, Eq, Show)
+pub enum ClientError {
+    EnvironmentUnavailable
+    EnvironmentNotFound
+}
+
+/// Client-side state for one connected environment.
+/// An unavailable settings target never falls back to another environment.
+pub struct EnvConnection {
+    pub environment_id: str
+    pub connected: bool = true
+    pub last_seq: u64 = 0
+    pub settings: Option<contracts.EnvironmentSettings> = .None
+    pub threads: Vec<contracts.ThreadProjection> = Vec.new()
+}
+
+/// Shared multi-environment runtime used by desktop, web, TUI, and mobile clients.
+pub struct ClientRuntime {
+    pub envs: Vec<EnvConnection> = Vec.new()
+}
+
+pub fn ClientRuntime.new() -> ClientRuntime {
+    ClientRuntime {}
+}
+
+pub fn ClientRuntime.connect(mut rt: ClientRuntime, env_id: str) {
+    for e in mut rt.envs {
+        if e.environment_id == env_id {
+            e.connected = true
+            return
+        }
+    }
+    rt.envs.push(move EnvConnection { environment_id: env_id.clone() })
+}
+
+pub fn ClientRuntime.disconnect(mut rt: ClientRuntime, env_id: str) {
+    for e in mut rt.envs {
+        if e.environment_id == env_id {
+            e.connected = false
+            return
+        }
+    }
+}
+
+/// Strictly looks up settings for the requested environment without falling back.
+pub fn ClientRuntime.settings_for(
+    rt: ClientRuntime,
+    env_id: str,
+) -> contracts.EnvironmentSettings fails { ClientError } {
+    for e in rt.envs {
+        if e.environment_id == env_id {
+            if !e.connected {
+                fail .EnvironmentUnavailable
+            }
+            if e.settings is .Some(s) {
+                return s.clone()
+            }
+            fail .EnvironmentUnavailable
+        }
+    }
+    fail .EnvironmentNotFound
+}
+
+/// Applies an incremental server DomainEvent to the matching environment's projection state.
+pub fn ClientRuntime.apply_event(
+    mut rt: ClientRuntime,
+    env_id: str,
+    ev: contracts.DomainEvent,
+) -> () fails { ClientError } {
+    for e in mut rt.envs {
+        if e.environment_id == env_id {
+            let seq = ev.seq()
+            if seq <= e.last_seq {
+                return
+            }
+            e.last_seq = seq
+            match ev {
+                .ThreadCreated {
+                    thread_id,
+                    workspace_path,
+                    provider_instance_id,
+                    permission_mode,
+                    ..
+                } => {
+                    e.threads.push(move contracts.ThreadProjection {
+                        thread_id: thread_id.clone()
+                        workspace_path: workspace_path.clone()
+                        provider_instance_id: provider_instance_id.clone()
+                        permission_mode
+                        status: .Idle
+                        message_count: 0
+                        last_seq: seq
+                    })
+                }
+                .UserMessageRecorded { thread_id, .. } | .AssistantMessageRecorded { thread_id, .. } => {
+                    for t in mut e.threads {
+                        if t.thread_id == thread_id {
+                            t.message_count = t.message_count + 1
+                            t.last_seq = seq
+                        }
+                    }
+                }
+                .StopRequested { thread_id, .. } => {
+                    for t in mut e.threads {
+                        if t.thread_id == thread_id {
+                            t.status = .Stopping
+                            t.last_seq = seq
+                        }
+                    }
+                }
+                .ProviderSwitched { thread_id, provider_instance_id, .. } => {
+                    for t in mut e.threads {
+                        if t.thread_id == thread_id {
+                            t.provider_instance_id = provider_instance_id.clone()
+                            t.last_seq = seq
+                        }
+                    }
+                }
+                .ThreadArchived { thread_id, .. } => {
+                    for t in mut e.threads {
+                        if t.thread_id == thread_id {
+                            t.status = .Archived
+                            t.last_seq = seq
+                        }
+                    }
+                }
+                .ThreadDeleted { thread_id, .. } => {
+                    let kept: Vec<contracts.ThreadProjection> = Vec.new()
+                    for i in 0..e.threads.len() {
+                        if e.threads[i].thread_id != thread_id { kept.push(e.threads[i].clone()) }
+                    }
+                    e.threads = kept
+                }
+                .ThreadUnarchived { thread_id, .. } => {
+                    for t in mut e.threads {
+                        if t.thread_id == thread_id {
+                            if t.status == .Archived {
+                                t.status = .Idle
+                            }
+                            t.last_seq = seq
+                        }
+                    }
+                }
+                _ => ()
+            }
+            return
+        }
+    }
+    fail .EnvironmentNotFound
+}

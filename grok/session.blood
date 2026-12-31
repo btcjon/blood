@@ -1,0 +1,467 @@
+namespace blood_pi
+
+pub fn sessions_dir(home: str, cwd: str, custom_dir: str = "") -> str {
+    if !custom_dir.is_empty() {
+        return custom_dir.clone()
+    }
+    std.path.join(home, ".pi/agent/sessions/${session_slug(cwd)}")
+}
+
+// pi names its files "<timestamp>_<id>.jsonl"; reuse such a file when it exists.
+pub fn default_session_path(home: str, cwd: str, session_id: str, custom_dir: str = "") -> str needs { std.sys.Fs } {
+    let dir = sessions_dir(home, cwd, custom_dir)
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return std.path.join(dir, "$session_id.jsonl")
+    }
+    for e in entries {
+        if e.kind != .Dir && e.name.ends_with("_$session_id.jsonl") {
+            return std.path.join(dir, e.name)
+        }
+    }
+    std.path.join(dir, "$session_id.jsonl")
+}
+
+pub fn save_session(path: str, s: AppState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    let old = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    let kept = if is_pi_session(old) { old } else { "" }
+    std.sys.write_text(path, append_pi_session(kept, s))?
+}
+
+pub fn load_session(path: str, mut s: AppState) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    if is_pi_session(raw) {
+        return decode_pi_session(raw, mut s)
+    }
+    let lines = raw.lines()
+    if lines.is_empty() {
+        return false
+    }
+    let meta = std.json.decode<SessionMeta>(lines[0]) catch {
+        std.json.Bad { .. } => return false
+    }
+    s.session_id = meta.id
+    s.session_name = meta.name
+    s.provider = meta.provider
+    s.model = meta.model
+    s.codex_thread_id = meta.codex_thread_id
+    s.codex_fork_from = ""
+    s.branch_head = meta.branch_head
+    s.next_id = meta.next_id
+    s.messages.clear()
+    s.tokens_in = 0
+    s.tokens_out = 0
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let msg = std.json.decode<Message>(line) catch {
+            std.json.Bad { .. } => continue
+        }
+        s.tokens_in += msg.tokens_in
+        s.tokens_out += msg.tokens_out
+        s.messages.push(msg)
+    }
+    true
+}
+
+fn list_session_dir(dir: str, mut out: Vec<SessionInfo>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind != .Dir && e.name.ends_with(".jsonl") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for fname in names {
+        let full = std.path.join(dir, fname)
+        let raw = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        let lines = raw.lines()
+        if lines.is_empty() {
+            continue
+        }
+        if is_pi_session(raw) {
+            let tmp = AppState.new("", "", "")
+            if !decode_pi_session(raw, mut tmp) { continue }
+            let first = ""
+            let shown: u64 = 0
+            for m in branch_path(tmp.messages.view_of(), tmp.branch_head) {
+                if m.role == .User && first.is_empty() { first = truncate_text(m.content.replace("\n", " "), 40) }
+                shown += 1
+            }
+            out.push(SessionInfo { id: tmp.session_id.clone(), name: tmp.session_name.clone(), path: full, model: tmp.model.clone(), message_count: shown, preview: first })
+            continue
+        }
+        let meta = std.json.decode<SessionMeta>(lines[0]) catch {
+            std.json.Bad { .. } => continue
+        }
+        let preview = ""
+        for i in 1..lines.len() {
+            let msg = std.json.decode<Message>(lines[i]) catch {
+                std.json.Bad { .. } => continue
+            }
+            if msg.role == .User {
+                preview = truncate_text(msg.content.replace("\n", " "), 40)
+                break
+            }
+        }
+        let count = if lines.len() > 1 { lines.len() - 1 } else { 0 }
+        out.push(SessionInfo {
+            id: meta.id,
+            name: meta.name,
+            path: full,
+            model: meta.model,
+            message_count: count,
+            preview,
+        })
+    }
+}
+
+pub fn list_sessions(home: str, cwd: str, custom_dir: str = "") -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<SessionInfo> = []
+    // Oldest layout first so the newest file is last.
+    if custom_dir.is_empty() {
+        list_session_dir(std.path.join(home, ".pi/agent/sessions/${legacy_session_slug(cwd)}"), mut out)
+    }
+    list_session_dir(sessions_dir(home, cwd, custom_dir), mut out)
+    out
+}
+
+pub fn latest_session_path(home: str, cwd: str, custom_dir: str = "") -> Option<str> needs { std.sys.Fs } {
+    let list = list_sessions(home, cwd, custom_dir)
+    if list.is_empty() {
+        return .None
+    }
+    .Some(list[list.len() - 1].path.clone())
+}
+
+pub fn resolve_session_target(home: str, cwd: str, custom_dir: str, target: str) -> Option<str> needs { std.sys.Fs } {
+    let t = target.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let direct = resolve_path(cwd, t)
+    if std.sys.Fs.exists(direct) catch { std.sys.IoError { .. } => false } {
+        return .Some(direct)
+    }
+    let list = list_sessions(home, cwd, custom_dir)
+    // Exact ID match first
+    for info in list {
+        if info.id == t {
+            return .Some(info.path.clone())
+        }
+    }
+    // Partial prefix/substring match
+    let low = ascii_lower(t)
+    for info in list {
+        if ascii_lower(info.id).contains(low) || (!info.name.is_empty() && ascii_lower(info.name).contains(low)) {
+            return .Some(info.path.clone())
+        }
+    }
+    .None
+}
+
+pub fn import_session_jsonl(path: str, mut s: AppState) -> Result<u64, str> needs { std.sys.Fs } {
+    let full = resolve_path(s.cwd, path)
+    let raw = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("could not read '$full'")
+    }
+    let lines = raw.lines()
+    if lines.is_empty() {
+        return .Err("file is empty: '$full'")
+    }
+    let imported: u64 = 0
+    if is_pi_session(raw) {
+        let tmp = AppState.new(s.cwd.clone(), s.provider.clone(), s.model.clone())
+        if decode_pi_session(raw, mut tmp) {
+            for m in branch_path(tmp.messages.view_of(), tmp.branch_head) {
+                let _ = s.add_message(m.role, m.content, m.thinking, m.tool_call, m.tool_calls.clone(), m.tool_result, m.tokens_in, m.tokens_out, m.images.clone())
+                imported += 1
+            }
+        }
+        return if imported == 0 { .Err("no importable messages found in '$full'") } else { .Ok(imported) }
+    }
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        // Try Blood Pi Message JSON first
+        let as_msg: Option<Message> = try {
+            Option.Some(std.json.decode<Message>(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if as_msg is .Some(m) {
+            let _ = s.add_message(
+                m.role,
+                m.content,
+                m.thinking,
+                m.tool_call,
+                m.tool_calls,
+                m.tool_result,
+                m.tokens_in,
+                m.tokens_out,
+                m.images.clone(),
+            )
+            imported += 1
+            continue
+        }
+        // Try generic Pi / Claude-style {"role":"user|assistant|system","content":"..."}
+        let val_opt: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if val_opt is .Some(v) {
+            let role_s = ascii_lower(json_str_field(v, "role"))
+            let content = json_str_field(v, "content")
+            if !role_s.is_empty() && !content.is_empty() {
+                let role: Role = match role_s {
+                    "user" => .User,
+                    "assistant" => .Assistant,
+                    "system" => .System,
+                    _ => continue,
+                }
+                let _ = s.add_message(role, content)
+                imported += 1
+            } else {
+                // Check SessionMeta name field
+                let meta_name = json_str_field(v, "name")
+                if !meta_name.is_empty() && s.session_name.is_empty() {
+                    s.session_name = meta_name
+                }
+            }
+        }
+    }
+    if imported == 0 {
+        return .Err("no importable messages found in '$full'")
+    }
+    .Ok(imported)
+}
+
+pub fn html_escape(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out
+}
+
+pub fn export_session_markdown(s: AppState) -> str {
+    let title = if !s.session_name.is_empty() { s.session_name.clone() } else { s.session_id.clone() }
+    let out = "# blood-grok session: $title\n\n"
+    out.push("- **Session ID**: `${s.session_id}`\n")
+    out.push("- **Model**: `${s.provider}/${codex_display_model(s.provider, s.model)}`\n")
+    out.push("- **CWD**: `${s.cwd}`\n")
+    out.push("- **Tokens**: ↑${s.tokens_in} ↓${s.tokens_out}\n\n")
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+    for m in active {
+        out.push("## ${m.role} (#${m.id})\n\n")
+        if !m.thinking.is_empty() {
+            out.push("<details><summary>Thinking</summary>\n\n${m.thinking}\n\n</details>\n\n")
+        }
+        if !m.content.is_empty() {
+            out.push("${m.content}\n\n")
+        }
+    }
+    out
+}
+
+pub fn export_session_html(s: AppState) -> str {
+    let title = if !s.session_name.is_empty() { s.session_name.clone() } else { s.session_id.clone() }
+    let out = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+    out.push("<title>${html_escape(title)} — Blood Pi</title>")
+    out.push("<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0;line-height:1.5}header{border-bottom:1px solid #334155;padding-bottom:1rem;margin-bottom:1.5rem}.msg{border:1px solid #334155;border-radius:10px;padding:1rem;margin-bottom:1rem;background:#1e293b}.role{font-weight:600;color:#38bdf8;font-size:.85rem;text-transform:uppercase;margin-bottom:.4rem}pre{white-space:pre-wrap;word-break:break-word;margin:0;font-family:ui-monospace,monospace;font-size:.9rem}</style>")
+    out.push("</head><body><header><h1>${html_escape(title)}</h1>")
+    out.push("<p>Session: ${html_escape(s.session_id)} · Model: ${html_escape(s.provider)}/${html_escape(codex_display_model(s.provider, s.model))} · Tokens: ↑${s.tokens_in} ↓${s.tokens_out}</p></header>\n")
+    let active = branch_path(s.messages.view_of(), s.branch_head)
+    for m in active {
+        out.push("<section class=\"msg\"><div class=\"role\">${m.role} #${m.id}</div>")
+        out.push("<pre>${html_escape(m.content)}</pre></section>\n")
+    }
+    out.push("</body></html>\n")
+    out
+}
+
+pub fn export_session_to_path(path: str, s: AppState) -> Result<str, str> needs { std.sys.Fs } {
+    let target = resolve_path(s.cwd, path)
+    let parent = std.path.parent(target) catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    if target.ends_with(".jsonl") {
+        let res: Result<str, str> = try {
+            save_session(target, s)?
+            Result.Ok("Exported JSONL session to $target")
+        } catch {
+            e => Result.Err("export failed: $e")
+        }
+        return res
+    }
+    let body = if target.ends_with(".md") || target.ends_with(".markdown") {
+        export_session_markdown(s)
+    } else {
+        export_session_html(s)
+    }
+    let res: Result<str, str> = try {
+        std.sys.write_text(target, body)?
+        Result.Ok("Exported session to $target")
+    } catch {
+        e => Result.Err("export failed: $e")
+    }
+    res
+}
+
+pub fn find_context_files(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let candidates = ["AGENTS.md", "CLAUDE.md", ".pi/AGENTS.md"]
+    for rel in candidates {
+        let full = resolve_path(cwd, rel)
+        let ok = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        if ok {
+            found.push(rel.clone())
+        }
+    }
+    found
+}
+
+pub fn load_context_prompt(cwd: str, files: [str]) -> str needs { std.sys.Fs } {
+    let out = ""
+    for rel in files {
+        let full = resolve_path(cwd, rel)
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        if !text.trim().is_empty() {
+            out.push("\n\n## Context: $rel\n")
+            out.push(text.trim())
+        }
+    }
+    out
+}
+
+pub fn find_message_index(messages: [Message], id: u64) -> Option<u64> {
+    for i in 0..messages.len() {
+        if messages[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn branch_path(messages: [Message], head_id: u64) -> Vec<Message> {
+    let rev: Vec<Message> = []
+    let cur = head_id
+    let guard: u64 = 0
+    while cur != 0 && guard < 10000 {
+        guard += 1
+        let idx_opt = find_message_index(messages, cur)
+        let .Some(idx) = idx_opt else { break }
+        let m = messages[idx].clone()
+        cur = m.parent_id
+        rev.push(m)
+    }
+    let out: Vec<Message> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push(rev[i].clone())
+    }
+    out
+}
+
+pub fn fork_to(mut s: AppState, msg_id: u64) -> bool {
+    if msg_id == 0 {
+        s.branch_head = 0
+        s.status_text = "forked to root"
+        return true
+    }
+    if find_message_index(s.messages.view_of(), msg_id).is_none() {
+        return false
+    }
+    s.branch_head = msg_id
+    s.status_text = "forked at #$msg_id"
+    true
+}
+
+pub fn undo_last_turn(mut s: AppState) -> bool {
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path[i].role == .User {
+            s.branch_head = path[i].parent_id
+            s.status_text = "undid last turn"
+            return true
+        }
+    }
+    false
+}
+
+pub fn compact_active_branch(mut s: AppState, keep_last: u64 = 4) -> u64 {
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    if path.len() <= keep_last {
+        return 0
+    }
+    let drop_count = path.len() - keep_last
+    let summary = "Compacted $drop_count earlier messages:"
+    let shown: u64 = 0
+    for i in 0..drop_count {
+        if shown >= 5 {
+            summary.push("\n- ... (${drop_count - shown} more)")
+            break
+        }
+        let m = path[i]
+        let snippet = truncate_text(m.content.replace("\n", " "), 60)
+        summary.push("\n- [${m.role}] $snippet")
+        shown += 1
+    }
+    s.branch_head = 0
+    let _ = s.add_message(.System, summary)
+    for i in drop_count..path.len() {
+        let m = path[i]
+        let _ = s.add_message(
+            m.role,
+            m.content,
+            m.thinking,
+            m.tool_call,
+            m.tool_calls.clone(),
+            m.tool_result,
+            0,
+            0,
+            m.images.clone(),
+        )
+    }
+    drop_count
+}
+
+pub fn detect_git_branch(cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "rev-parse")
+    std.sys.arg(mut cmd, "--abbrev-ref")
+    std.sys.arg(mut cmd, "HEAD")
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if !(res.status is .Code(0)) {
+        return ""
+    }
+    res.stdout.trim()
+}

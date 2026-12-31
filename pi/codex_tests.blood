@@ -1,0 +1,134 @@
+namespace blood_pi
+
+test "codex app-server encoders omit jsonrpc header" {
+    let init = codex_encode_initialize(1u64)
+    assert init.contains("\"method\":\"initialize\"")
+    assert !init.contains("\"jsonrpc\"")
+    assert init.contains("\"name\":\"blood_pi\"")
+
+    // Bare defaults: empty model and empty effort MUST be omitted on the wire.
+    let ts_def = codex_encode_thread_start(2u64, "/tmp/work", "", "workspace-write", "on-request")
+    assert ts_def.contains("\"method\":\"thread/start\"")
+    assert !ts_def.contains("\"model\"")
+    assert !ts_def.contains("\"jsonrpc\"")
+
+    let tn_def = codex_encode_turn_start(3u64, "thr_abc", "hi", "", "")
+    assert tn_def.contains("\"method\":\"turn/start\"")
+    assert !tn_def.contains("\"model\"")
+    assert !tn_def.contains("\"effort\"")
+    assert !tn_def.contains("\"jsonrpc\"")
+
+    // Explicit model and effort MUST be included.
+    let ts = codex_encode_thread_start(4u64, "/tmp/work", "gpt-6.2-sol", "workspace-write", "on-request")
+    assert ts.contains("\"model\":\"gpt-6.2-sol\"")
+    assert ts.contains("\"approvalPolicy\":\"on-request\"")
+
+    let tn = codex_encode_turn_start(5u64, "thr_abc", "hi", "gpt-6.2-sol", "high")
+    assert tn.contains("\"model\":\"gpt-6.2-sol\"")
+    assert tn.contains("\"effort\":\"high\"")
+
+    let tr = codex_encode_thread_resume(6u64, "thr_abc", "/tmp/work", "", "workspace-write", "on-request")
+    assert tr.contains("\"method\":\"thread/resume\"")
+    assert tr.contains("\"threadId\":\"thr_abc\"")
+    assert !tr.contains("\"model\"")
+
+    let ti = codex_encode_turn_interrupt(7u64, "thr_abc", "turn_99")
+    assert ti.contains("\"method\":\"turn/interrupt\"")
+    assert ti.contains("\"turnId\":\"turn_99\"")
+}
+
+test "codex approval encoding" {
+    assert codex_approval_decision_str(.AllowOnce) == "accept"
+    assert codex_approval_decision_str(.AllowSession) == "acceptForSession"
+    assert codex_approval_decision_str(.Deny) == "decline"
+
+    let resp = codex_encode_approval_response("42", "acceptForSession")
+    assert resp.contains("\"id\":42")
+    assert resp.contains("\"decision\":\"acceptForSession\"")
+    assert !resp.contains("\"jsonrpc\"")
+}
+
+test "codex frame and event parsing" {
+    let resp_line = "{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_123\"}}}"
+    assert codex_extract_thread_id(resp_line) == "thr_123"
+
+    let acc_compact = "{\"id\":3,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}"
+    assert codex_extract_account_badge(acc_compact) == "ChatGPT (plus)"
+
+    let acc_spaced = "{\"id\": 2, \"result\": {\"account\": {\"type\": \"chatgpt\", \"planType\": \"plus\"}}}"
+    assert codex_extract_account_badge(acc_spaced) == "ChatGPT (plus)"
+
+    let delta_line = "{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"Hello \"}}"
+    match codex_parse_rpc_frame(delta_line) {
+        .Notification { method, line } => {
+            assert method == "item/agentMessage/delta"
+            match codex_parse_notification_event(method, line) {
+                .Some(.AgentDelta { text }) => assert text == "Hello ",
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    let fail_line = "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"failed\",\"error\":{\"message\":\"model unavailable\"}}}}"
+    match codex_parse_rpc_frame(fail_line) {
+        .Notification { method, line } => {
+            match codex_parse_notification_event(method, line) {
+                .Some(.TurnFailed { message }) => assert message == "model unavailable",
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+
+    let req_line = "{\"id\":7,\"method\":\"item/commandExecution/requestApproval\",\"params\":{\"command\":\"echo hi\",\"cwd\":\"/tmp\"}}"
+    match codex_parse_rpc_frame(req_line) {
+        .ServerRequest { id, method, line } => {
+            assert id == "7"
+            match codex_parse_server_request_event(id, method, line) {
+                .Some(.ApprovalRequired { kind, summary, .. }) => {
+                    assert kind == "commandExecution"
+                    assert summary.contains("echo hi")
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "codex cli flags parse cleanly" {
+    let args = ["--codex-bin", "/tmp/fake-codex", "--resume-id", "thr_old", "--effort", "low"]
+    let cfg = parse_cli_args(args)
+    assert cfg.codex_bin == "/tmp/fake-codex"
+    assert cfg.codex_thread_id == "thr_old"
+    assert cfg.reasoning_effort == "low"
+}
+
+test "stdio_proc buffers raw bytes across split multibyte UTF-8 and malformed input" {
+    // "a—b" where em-dash (U+2014) is E2 80 94, split across two chunks + CRLF
+    let buf: Vec<u8> = [97u8, 226u8, 128u8]
+    assert split_first_line_bytes(buf.view_of()) is .None
+    // Second chunk completes the em-dash, adds "b", "\r\n", and start of next line "ok"
+    buf.push(148u8)
+    buf.push(98u8)
+    buf.push(13u8)
+    buf.push(10u8)
+    buf.push(111u8)
+    buf.push(107u8)
+    match split_first_line_bytes(buf.view_of()) {
+        .Some((line_b, rest)) => {
+            assert decode_utf8_bytes_lossy(line_b.view_of()) == "a—b"
+            assert decode_utf8_bytes_lossy(rest.view_of()) == "ok"
+        }
+        .None => assert false,
+    }
+
+    // 4-byte emoji U+1F600 (F0 9F 98 80) + malformed 0xFF byte must not crash
+    let bad: Vec<u8> = [65u8, 255u8, 240u8, 159u8, 152u8, 128u8, 66u8]
+    let decoded = decode_utf8_bytes_lossy(bad.view_of())
+    assert decoded.contains("A")
+    assert decoded.contains(utf8_replacement_str())
+    assert decoded.contains("😀")
+    assert decoded.contains("B")
+}

@@ -1,0 +1,382 @@
+namespace blood_pi
+
+// Discovery and expansion for Pi-compatible skills (.pi/skills, <agent_dir>/skills)
+// and prompt templates (.pi/prompts, <agent_dir>/prompts).
+
+pub fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return t[1..(t.len() - 1)].trim()
+        }
+    }
+    t
+}
+
+pub fn parse_frontmatter_field(content: str, field: str) -> str {
+    let lines = content.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return ""
+    }
+    let key = "${ascii_lower(field)}:"
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line == "---" {
+            break
+        }
+        let low = ascii_lower(line)
+        if low.starts_with(key) {
+            let val = line[key.len()..line.len()].trim()
+            return strip_quotes(val)
+        }
+    }
+    ""
+}
+
+pub fn strip_frontmatter(content: str) -> str {
+    let lines = content.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return content.trim()
+    }
+    let end_idx: u64 = 0
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" {
+            end_idx = i
+            break
+        }
+    }
+    if end_idx == 0 {
+        return content.trim()
+    }
+    let body = ""
+    for i in (end_idx + 1)..lines.len() {
+        if !body.is_empty() {
+            body.push("\n")
+        }
+        body.push(lines[i])
+    }
+    body.trim()
+}
+
+pub fn basename_no_ext(path: str) -> str {
+    let name = std.path.file_name(path) catch { NotFound { .. } => path.clone() }
+    if name.ends_with(".md") && name.len() > 3 {
+        return name[0..(name.len() - 3)].clone()
+    }
+    name
+}
+
+pub fn load_skill_file(full: str, fallback_name: str) -> Option<SkillEntry> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let fm_name = parse_frontmatter_field(raw, "name")
+    let name = if !fm_name.is_empty() { fm_name } else { fallback_name.clone() }
+    if name.is_empty() {
+        return .None
+    }
+    let desc = parse_frontmatter_field(raw, "description")
+    let body = strip_frontmatter(raw)
+    .Some(SkillEntry {
+        name,
+        description: desc,
+        path: full.clone(),
+        body,
+    })
+}
+
+pub fn skill_exists_in(list: [SkillEntry], name: str) -> bool {
+    let low = ascii_lower(name)
+    for item in list {
+        if ascii_lower(item.name) == low {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scan_skills_path(path: str, mut out: Vec<SkillEntry>) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    if path.ends_with(".md") {
+        let fb = basename_no_ext(path)
+        if load_skill_file(path, fb) is .Some(sk) {
+            if !skill_exists_in(out.view_of(), sk.name) {
+                out.push(sk)
+            }
+        }
+        return
+    }
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => return
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let child = std.path.join(path, name)
+        let skill_md = std.path.join(child, "SKILL.md")
+        let has_skill_md = std.sys.Fs.exists(skill_md) catch { std.sys.IoError { .. } => false }
+        if has_skill_md {
+            if load_skill_file(skill_md, name) is .Some(sk) {
+                if !skill_exists_in(out.view_of(), sk.name) {
+                    out.push(sk)
+                }
+            }
+        } else if name.ends_with(".md") {
+            let fb = basename_no_ext(name)
+            if load_skill_file(child, fb) is .Some(sk) {
+                if !skill_exists_in(out.view_of(), sk.name) {
+                    out.push(sk)
+                }
+            }
+        }
+    }
+}
+
+pub fn discover_skills(
+    cwd: str,
+    agent_dir: str,
+    extra_paths: [str],
+    disabled: bool,
+    include_project: bool = true,
+) -> Vec<SkillEntry> needs { std.sys.Fs } {
+    let out: Vec<SkillEntry> = []
+    if disabled {
+        return out
+    }
+    // Project-local first (when approved), then explicit --skill paths, then global agent dir.
+    if include_project {
+        scan_skills_path(resolve_path(cwd, ".pi/skills"), mut out)
+    }
+    for ep in extra_paths {
+        scan_skills_path(resolve_path(cwd, ep), mut out)
+    }
+    if !agent_dir.is_empty() {
+        scan_skills_path(std.path.join(agent_dir, "skills"), mut out)
+    }
+    out
+}
+
+pub fn template_exists_in(list: [PromptTemplate], name: str) -> bool {
+    let low = ascii_lower(name)
+    for item in list {
+        if ascii_lower(item.name) == low {
+            return true
+        }
+    }
+    false
+}
+
+pub fn load_template_file(full: str, fallback_name: str) -> Option<PromptTemplate> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let fm_name = parse_frontmatter_field(raw, "name")
+    let name = if !fm_name.is_empty() { fm_name } else { fallback_name.clone() }
+    if name.is_empty() {
+        return .None
+    }
+    let desc = parse_frontmatter_field(raw, "description")
+    let body = strip_frontmatter(raw)
+    .Some(PromptTemplate {
+        name,
+        description: desc,
+        path: full.clone(),
+        body,
+    })
+}
+
+pub fn scan_templates_path(path: str, mut out: Vec<PromptTemplate>) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    if path.ends_with(".md") {
+        let fb = basename_no_ext(path)
+        if load_template_file(path, fb) is .Some(tpl) {
+            if !template_exists_in(out.view_of(), tpl.name) {
+                out.push(tpl)
+            }
+        }
+        return
+    }
+    let entries = std.sys.Fs.list(path) catch {
+        std.sys.IoError { .. } => return
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind != .Dir && e.name.ends_with(".md") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(path, name)
+        let fb = basename_no_ext(name)
+        if load_template_file(full, fb) is .Some(tpl) {
+            if !template_exists_in(out.view_of(), tpl.name) {
+                out.push(tpl)
+            }
+        }
+    }
+}
+
+pub fn discover_prompt_templates(
+    cwd: str,
+    agent_dir: str,
+    extra_paths: [str],
+    disabled: bool,
+    include_project: bool = true,
+) -> Vec<PromptTemplate> needs { std.sys.Fs } {
+    let out: Vec<PromptTemplate> = []
+    if disabled {
+        return out
+    }
+    if include_project {
+        scan_templates_path(resolve_path(cwd, ".pi/prompts"), mut out)
+    }
+    for ep in extra_paths {
+        scan_templates_path(resolve_path(cwd, ep), mut out)
+    }
+    if !agent_dir.is_empty() {
+        scan_templates_path(std.path.join(agent_dir, "prompts"), mut out)
+    }
+    out
+}
+
+pub fn expand_skill_prompt(skills: [SkillEntry], name: str, args: str) -> Option<str> {
+    let low = ascii_lower(name.trim())
+    for sk in skills {
+        if ascii_lower(sk.name) == low {
+            let out = "<skill name=\"${sk.name}\">\n${sk.body}\n</skill>"
+            if !args.trim().is_empty() {
+                out.push("\n\n${args.trim()}")
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+pub fn expand_template_prompt(templates: [PromptTemplate], name: str, args: str) -> Option<str> {
+    let low = ascii_lower(name.trim())
+    for tpl in templates {
+        if ascii_lower(tpl.name) == low {
+            let body = tpl.body.clone()
+            let trimmed_args = args.trim()
+            if body.contains("$$ARGUMENTS") || body.contains("$$@") {
+                body = body.replace("$$ARGUMENTS", trimmed_args)
+                body = body.replace("$$@", trimmed_args)
+            } else if !trimmed_args.is_empty() {
+                body.push("\n\n$trimmed_args")
+            }
+            return .Some(body)
+        }
+    }
+    .None
+}
+
+pub fn format_skills_list(skills: [SkillEntry]) -> str {
+    if skills.is_empty() {
+        return "No skills found (checked .pi/skills and <agent_dir>/skills)."
+    }
+    let out = "Skills (${skills.len()}):\n"
+    for sk in skills {
+        let d = if sk.description.is_empty() { "" } else { " — ${sk.description}" }
+        out.push("  /skill:${sk.name}$d  (${sk.path})\n")
+    }
+    out
+}
+
+pub fn format_prompts_list(templates: [PromptTemplate]) -> str {
+    if templates.is_empty() {
+        return "No prompt templates found (checked .pi/prompts and <agent_dir>/prompts)."
+    }
+    let out = "Prompt templates (${templates.len()}):\n"
+    for tpl in templates {
+        let d = if tpl.description.is_empty() { "" } else { " — ${tpl.description}" }
+        out.push("  /${tpl.name}$d  (${tpl.path})\n")
+    }
+    out
+}
+
+pub fn reload_project_resources(mut s: AppState) -> str needs { std.sys.Env, std.sys.Fs } {
+    let trust_proj = !s.no_approve_project
+    s.context_files = if !s.no_context_files { grok_rule_files(s.home, s.cwd, trust_proj) } else { [] }
+    s.skills = discover_skills(s.cwd, s.agent_dir, s.extra_skill_paths.view_of(), s.no_skills, trust_proj)
+    s.prompt_templates = discover_prompt_templates(s.cwd, s.agent_dir, s.extra_prompt_paths.view_of(), s.no_prompt_templates, trust_proj)
+    s.plugin_dirs = plugin_dirs(s.home, [])
+    if !s.no_skills { add_grok_skills(s.home, s.cwd, trust_proj, s.plugin_dirs.view_of(), mut s.skills) }
+    s.hooks = load_hooks(s.home, s.cwd, trust_proj, s.plugin_dirs.view_of())
+    s.agents = load_agents(s.home, s.cwd, trust_proj, s.plugin_dirs.view_of())
+    drop_disabled_resources(mut s)
+    add_package_resources(mut s)
+    "Reloaded: ${s.context_files.len()} context files, ${s.skills.len()} skills, ${s.prompt_templates.len()} prompt templates."
+}
+
+// Resolve --append-system-prompt entries: if an entry points to an existing readable
+// file (resolved relative to cwd), append its contents; otherwise append literal text.
+pub fn resolve_append_system_prompt(cwd: str, items: [str]) -> str needs { std.sys.Fs } {
+    let out = ""
+    for item in items {
+        let trimmed = item.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let full = resolve_path(cwd, trimmed)
+        let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        let chunk = if exists {
+            std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => item.clone()
+            }
+        } else {
+            item.clone()
+        }
+        if !chunk.trim().is_empty() {
+            out.push("\n\n")
+            out.push(chunk.trim())
+        }
+    }
+    out
+}
+
+// Expand CLI @file attachments into <file name="...">...</file> blocks ahead of the prompt.
+// Fails with an explicit error if any attachment is missing or unreadable.
+pub fn expand_at_files(cwd: str, files: [str], prompt: str) -> Result<str, str> needs { std.sys.Fs } {
+    if files.is_empty() {
+        return .Ok(prompt.clone())
+    }
+    let out = ""
+    for rel in files {
+        let full = resolve_path(cwd, rel)
+        let exists = std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return .Err("error: attachment file not found: '$rel'")
+        }
+        let content = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { kind, .. } => return .Err("error: could not read attachment '$rel': ${kind.message()}"),
+            std.Malformed { .. } => return .Err("error: attachment '$rel' is not valid UTF-8 text"),
+        }
+        if !out.is_empty() {
+            out.push("\n\n")
+        }
+        out.push("<file name=\"$rel\">\n")
+        out.push(content)
+        if !content.ends_with("\n") {
+            out.push("\n")
+        }
+        out.push("</file>")
+    }
+    if !prompt.is_empty() {
+        out.push("\n\n")
+        out.push(prompt)
+    }
+    .Ok(out)
+}

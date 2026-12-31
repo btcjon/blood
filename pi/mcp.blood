@@ -1,0 +1,1312 @@
+namespace blood_pi
+
+// MCP servers from pi's mcp.json files: configuration, connections that stay
+// open for the session, tool exposure, resources and result conversion.
+
+pub struct McpServer {
+    pub name: str,
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub env: Vec<str> = [], // "KEY=VALUE" as written
+    pub cwd: str = "",
+    pub url: str = "",
+    pub headers: Vec<str> = [], // "Key: value" as written
+    pub exposure: str = "codemode",
+    pub overrides: Vec<str> = [], // "pattern\texposure"
+    pub description: str = "",
+    pub timeout_s: u64 = 60,
+    pub enabled: bool = true,
+    pub scope: str = "global",
+    pub source: str = "",
+    pub oauth: str = "", // the "oauth" object, JSON
+    pub auth_provider: str = "",
+    pub state: str = "",
+    pub error: str = "",
+    pub instructions: str = "",
+    pub resources: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct McpTool {
+    pub full: str,
+    pub tool: str,
+    pub description: str,
+    pub schema: str,
+    pub server: str = "",
+    pub exposure: str = "direct",
+    pub argv: Vec<str> = [], // set for tools an extension host serves
+    pub cwd: str = "",
+}
+
+pub struct McpConfig {
+    pub servers: Vec<McpServer>,
+    pub errors: Vec<str>,
+    pub auto_codemode: bool = true,
+}
+
+pub fn object_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+        }
+        _ => (),
+    }
+    out
+}
+
+fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+fn parse_doc(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+fn encode(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v.clone())
+}
+
+// JSON object `raw` with one member set, or removed when `value` is empty.
+// Every other member is kept, in order.
+pub fn json_with_member(raw: str, key: str, value: str) -> str {
+    let doc = parse_doc(raw)
+    let parts: Vec<str> = []
+    let written = false
+    for name in object_keys(doc) {
+        if name == key {
+            written = true
+            if !value.is_empty() { parts.push("${json_string(key)}:$value") }
+        } else if member(doc, name) is .Some(v) {
+            parts.push("${json_string(name)}:${encode(v)}")
+        }
+    }
+    if !written && !value.is_empty() { parts.push("${json_string(key)}:$value") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+// Replace ${NAME} with the environment value.
+pub fn expand_env_refs(value: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let rest = value.clone()
+    while true {
+        let at = rest.find("$${") catch { NotFound { .. } => break }
+        let end = rest.find_from("}", at) catch { NotFound { .. } => break }
+        out.push(rest[0..at])
+        out.push(std.sys.Env.var_non_empty(rest[(at + 2)..end].clone()) ?? "")
+        rest = rest[(end + 1)..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn shell_output(script: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    for a in ["-c", script.clone(), "sh"] { std.sys.arg(mut cmd, a.clone()) }
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    res.stdout.trim()
+}
+
+// A header or env value: "!command" runs it, otherwise ${NAME} is filled in.
+fn expand_value(value: str) -> str needs { std.sys.Env, std.sys.Process } {
+    if value.starts_with("!") {
+        let none: Vec<str> = []
+        return shell_output(value[1..value.len()].clone(), none.view_of())
+    }
+    expand_env_refs(value)
+}
+
+fn home_path(value: str) -> str needs { std.sys.Env } {
+    if !value.starts_with("~/") { return value.clone() }
+    std.path.join(std.sys.Env.var_non_empty("HOME") ?? "", value[2..value.len()].clone())
+}
+
+// ---- configuration ----
+
+fn is_exposure(v: str) -> bool {
+    v == "codemode" || v == "deferred" || v == "direct" || v == "hidden" || v == "codemode-deferred"
+}
+
+fn exposure_name(v: str) -> str {
+    if v == "codemode-deferred" { "codemode" } else { v.clone() }
+}
+
+fn valid_server_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+// pi's checks on one entry; empty when it is fine.
+pub fn check_server_entry(name: str, v: std.json.Value) -> str {
+    if !valid_server_name(name) { return "invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")" }
+    let kind = json_str_field(v, "type")
+    if kind == "sse" { return "server \"$name\": the sse transport is not supported; use streamable HTTP" }
+    if !kind.is_empty() && kind != "stdio" && kind != "http" && kind != "streamable-http" {
+        return "server \"$name\": type must be \"stdio\", \"http\", or \"streamable-http\""
+    }
+    let command = json_str_field(v, "command")
+    let url = json_str_field(v, "url")
+    if command.is_empty() && url.is_empty() { return "server \"$name\": needs \"command\" or \"url\"" }
+    if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+        return "server \"$name\": url must be an http or https URL"
+    }
+    let exposure = json_str_field(v, "exposure")
+    if !exposure.is_empty() && !is_exposure(exposure) {
+        return "server \"$name\": exposure must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+    }
+    if member(v, "toolExposure") is .Some(te) {
+        for tool in object_keys(te) {
+            if !is_exposure(json_str_field(te, tool)) {
+                return "server \"$name\": toolExposure \"$tool\" must be one of \"codemode\", \"deferred\", \"direct\", \"hidden\""
+            }
+        }
+    }
+    if member(v, "auth") is .Some(auth) {
+        if json_str_field(auth, "provider").is_empty() { return "server \"$name\": auth.provider must be a provider name" }
+        if !url.starts_with("https://") && !is_loopback_url(url) {
+            return "server \"$name\": auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]"
+        }
+    }
+    ""
+}
+
+pub fn is_loopback_url(url: str) -> bool {
+    for host in ["http://localhost", "http://127.0.0.1", "http://[::1]"] {
+        if url == host || url.starts_with("$host:") || url.starts_with("$host/") { return true }
+    }
+    false
+}
+
+fn server_from_json(name: str, v: std.json.Value, scope: str, source: str) -> McpServer {
+    let server = McpServer { name: name.clone(), scope: scope.clone(), source: source.clone() }
+    server.command = json_str_field(v, "command")
+    server.args = json_str_array_field(v, "args")
+    server.cwd = json_str_field(v, "cwd")
+    server.url = json_str_field(v, "url")
+    if member(v, "env") is .Some(env) {
+        for key in object_keys(env) { server.env.push("$key=${json_str_field(env, key)}") }
+    }
+    if member(v, "headers") is .Some(headers) {
+        for key in object_keys(headers) { server.headers.push("$key: ${json_str_field(headers, key)}") }
+    }
+    let exposure = json_str_field(v, "exposure")
+    if !exposure.is_empty() { server.exposure = exposure_name(exposure) }
+    if member(v, "toolExposure") is .Some(te) {
+        for key in object_keys(te) { server.overrides.push("$key\t${exposure_name(json_str_field(te, key))}") }
+    }
+    server.description = json_str_field(v, "description")
+    let timeout = json_u64_field(v, "timeout")
+    if timeout > 0 { server.timeout_s = timeout }
+    server.enabled = json_bool_field(v, "enabled") ?? true
+    if member(v, "oauth") is .Some(o) { server.oauth = encode(o) }
+    if member(v, "auth") is .Some(a) { server.auth_provider = json_str_field(a, "provider") }
+    server
+}
+
+fn namespace_of(server: str) -> str {
+    "mcp__${server.replace("-", "_")}"
+}
+
+pub fn read_mcp_config(agent_dir: str, cwd: str, allow_project: bool) -> McpConfig needs { std.sys.Fs } {
+    let out: Vec<McpServer> = []
+    let entries: Vec<str> = [] // the JSON behind each server, for project overrides
+    let errors: Vec<str> = []
+    let auto = true
+    let files: Vec<str> = [std.path.join(agent_dir, "mcp.json")]
+    if allow_project { files.push(std.path.join(cwd, ".pi/mcp.json")) }
+    for f in 0..files.len() {
+        let file = files[f].clone()
+        let scope = if f == 0 { "global" } else { "project" }
+        let raw = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let parsed: Result<std.json.Value, std.json.Bad> = try {
+            Result.Ok(std.json.Value.parse(raw)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let doc = match parsed {
+            .Ok(d) => d.clone(),
+            .Err(_) => {
+                errors.push("$file: invalid JSON")
+                continue
+            }
+        }
+        if json_bool_field(doc, "autoEnableCodemode") is .Some(b) { auto = b }
+        let .Some(servers) = member(doc, "mcpServers") else { continue }
+        for name in object_keys(servers) {
+            let .Some(entry) = member(servers, name) else { continue }
+            let at: Option<u64> = .None
+            for i in 0..out.len() {
+                if out[i].name == name { at = .Some(i) }
+            }
+            let is_override = scope == "project" && json_str_field(entry, "command").is_empty()
+                && json_str_field(entry, "url").is_empty() && json_str_field(entry, "type").is_empty()
+            if is_override {
+                let .Some(i) = at else {
+                    errors.push("$file: server \"$name\" needs \"command\" or \"url\", or a global server to override")
+                    continue
+                }
+                let merged = entries[i].clone()
+                for key in object_keys(entry) {
+                    if key != "enabled" && key != "exposure" && key != "toolExposure" {
+                        errors.push("$file: server \"$name\": an override can only set enabled, exposure, toolExposure")
+                        continue
+                    }
+                    if member(entry, key) is .Some(v) { merged = json_with_member(merged, key, encode(v)) }
+                }
+                let base = out[i].clone()
+                let server = server_from_json(name, parse_doc(merged), base.scope, base.source)
+                out = replace_server(out.view_of(), i, server)
+                continue
+            }
+            let problem = check_server_entry(name, entry)
+            if !problem.is_empty() {
+                errors.push("$file: $problem")
+                continue
+            }
+            let clash = ""
+            for s in out {
+                if s.name != name && namespace_of(s.name) == namespace_of(name) { clash = s.name.clone() }
+            }
+            if !clash.is_empty() {
+                errors.push("$file: server \"$name\" conflicts with \"$clash\"")
+                continue
+            }
+            if scope == "project" && member(entry, "auth").is_some() {
+                errors.push("$file: server \"$name\": auth is only allowed in the global mcp.json")
+                continue
+            }
+            let server = server_from_json(name, entry, scope, file)
+            if at is .Some(i) {
+                out = replace_server(out.view_of(), i, server)
+                let next: Vec<str> = []
+                for k in 0..entries.len() { next.push(if k == i { encode(entry) } else { entries[k].clone() }) }
+                entries = next
+            } else {
+                out.push(server)
+                entries.push(encode(entry))
+            }
+        }
+    }
+    McpConfig { servers: out, errors, auto_codemode: auto }
+}
+
+fn replace_server(list: [McpServer], at: u64, server: McpServer) -> Vec<McpServer> {
+    let out: Vec<McpServer> = []
+    for i in 0..list.len() {
+        out.push(if i == at { server.clone() } else { list[i].clone() })
+    }
+    out
+}
+
+// ---- names and exposure ----
+
+fn clean_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    out.to_str() catch { std.Malformed { .. } => "mcp__tool" }
+}
+
+// mcp__<server>__<tool>, at most 64 characters; a hash keeps clashing names apart.
+fn mcp_tool_name(server: str, tool: str, taken: [McpTool]) -> str needs { std.sys.Process } {
+    let name = clean_name("mcp__${server}__$tool")
+    let clash = false
+    for t in taken {
+        if t.full == name { clash = true }
+    }
+    if name.len() <= 64 && !clash { return name }
+    let args: Vec<str> = [server.clone(), tool.clone()]
+    let hash = shell_output("printf '%s\\0%s' \"$$1\" \"$$2\" | shasum -a 256 | cut -c1-8", args.view_of())
+    let keep = if name.len() > 55 { 55u64 } else { name.len() }
+    "${name[0..keep]}_$hash"
+}
+
+pub fn tool_exposure(server: McpServer, tool: str) -> str {
+    for o in server.overrides {
+        let parts = o.split("\t")
+        if parts[0] == tool { return parts[1].clone() }
+    }
+    for o in server.overrides {
+        let parts = o.split("\t")
+        if parts[0].contains("*") && path_glob(parts[0].replace("*", "**"), tool) { return parts[1].clone() }
+    }
+    server.exposure.clone()
+}
+
+// The first useful line of the configured description, else of the server instructions.
+pub fn server_summary(server: McpServer) -> str {
+    let text = server.description.trim()
+    if text.is_empty() { text = server.instructions.trim() }
+    let first = ""
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if first.is_empty() { first = line.clone() }
+        if !line.is_empty() && !line.ends_with(":") { return line.clone() }
+    }
+    first
+}
+
+pub fn cut_summary(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let at = max - 1
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    "${text[0..at].trim()}…"
+}
+
+// ---- transport ----
+
+fn kv_get(key: str) -> str needs { StdioProcSys } {
+    let k = str_bytes_raw(key)
+    let buf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    let n = StdioProcSys.bc_kv_get(k.view_of(), mut buf.items.slice_mut(0u64, 65536u64))
+    if n <= 0i64 { return "" }
+    decode_utf8_bytes_lossy(buf[0u64..n.to_u64()])
+}
+
+fn kv_set(key: str, value: str) needs { StdioProcSys } {
+    let k = str_bytes_raw(key)
+    let v = str_bytes_raw(value)
+    let _ = StdioProcSys.bc_kv_set(k.view_of(), v.view_of())
+}
+
+fn connection_key(server: McpServer, cwd: str) -> str {
+    if server.url.is_empty() {
+        "stdio ${server.name} $cwd ${server.command} ${std.text.join(server.args, " ")} ${std.text.join(server.env, " ")}"
+    } else {
+        "http ${server.name} ${server.url} ${std.text.join(server.headers, " ")}"
+    }
+}
+
+fn number_of(text: str) -> u64 {
+    std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+fn fd_of(text: str) -> i32 {
+    number_of(text).to_i32()
+}
+
+struct Stdio {
+    pid: i64,
+    stdin_fd: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+    next_id: u64,
+}
+
+fn load_conn(key: str) -> Option<Stdio> needs { StdioProcSys } {
+    let v = kv_get(key)
+    if v.is_empty() { return .None }
+    let p = v.split(" ")
+    if p.len() != 5 { return .None }
+    .Some(Stdio { pid: number_of(p[0]).to_i64(), stdin_fd: fd_of(p[1]), stdout_fd: fd_of(p[2]), stderr_fd: fd_of(p[3]), next_id: number_of(p[4]) })
+}
+
+fn save_conn(key: str, child: ChildProc, next_id: u64) needs { StdioProcSys } {
+    kv_set(key, "${child.pid} ${child.stdin_fd} ${child.stdout_fd} ${child.stderr_fd} $next_id")
+}
+
+fn child_of(c: Stdio) -> ChildProc {
+    ChildProc { pid: c.pid, stdin_fd: c.stdin_fd, stdout_fd: c.stdout_fd, stderr_fd: c.stderr_fd, out_buf: [], closed: false }
+}
+
+fn drop_child(key: str, mut child: ChildProc) needs { StdioProcSys } {
+    kv_set(key, "")
+    kv_set("init $key", "")
+    let _ = StdioProcSys.bc_forget(child.pid)
+    let _ = stop_child(mut child, 15i32)
+}
+
+// Close every connection to a server, so the next call starts fresh.
+pub fn disconnect_server(server: McpServer, cwd: str) needs { StdioProcSys } {
+    let key = connection_key(server, cwd)
+    if server.url.is_empty() {
+        if load_conn(key) is .Some(c) {
+            let child = child_of(c)
+            drop_child(key, mut child)
+        }
+    } else {
+        kv_set(key, "")
+        kv_set("init $key", "")
+    }
+}
+
+fn reply_for(v: std.json.Value, id: u64) -> bool {
+    json_u64_field(v, "id") == id && (v.get_view("result").is_some() || v.get_view("error").is_some())
+}
+
+fn reply_result(v: std.json.Value) -> Result<str, str> {
+    if member(v, "error") is .Some(e) { return .Err(json_str_field(e, "message")) }
+    match member(v, "result") {
+        .Some(r) => .Ok(encode(r)),
+        .None => .Err("the server sent no result"),
+    }
+}
+
+// Wait for reply `id`; "closed" means the server is gone. Anything it says restarts the clock.
+fn await_reply(mut child: ChildProc, id: u64, seconds: u64) -> Result<str, str> needs { StdioProcSys } {
+    let ticks = seconds * 10
+    let waited: u64 = 0
+    let errors = ""
+    while waited < ticks {
+        match read_child_line(mut child, 100i32) {
+            .Timeout => {
+                waited += 1
+                let e = drain_child_stderr(child, 0i32)
+                if !e.is_empty() { errors = e }
+            }
+            .Eof => {
+                let e = drain_child_stderr(child, 100i32)
+                if !e.is_empty() { errors = e }
+                return .Err("closed${if errors.is_empty() { "" } else { ": $errors" }}")
+            }
+            .Err { detail } => return .Err(detail.clone()),
+            .Line { text } => {
+                waited = 0
+                let v = parse_doc(text)
+                if reply_for(v, id) { return reply_result(v) }
+                // Requests from the server: answer pings, refuse the rest.
+                if v.get_view("method").is_some() {
+                    if member(v, "id") is .Some(rid) {
+                        let answer = if json_str_field(v, "method") == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" }
+                        let _ = write_child_line(child, "{\"jsonrpc\":\"2.0\",\"id\":${encode(rid)},$answer}")
+                    }
+                }
+            }
+        }
+    }
+    .Err("request timed out after $seconds seconds")
+}
+
+fn request_json(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}"
+}
+
+fn init_params() -> str {
+    "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"pi\",\"version\":\"$PI_VERSION\"}}"
+}
+
+const INITIALIZED: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+
+fn start_stdio(server: McpServer, cwd: str, key: str) -> Result<ChildProc, str> needs { std.sys.Env, std.sys.Process, StdioProcSys } {
+    let argv: Vec<str> = []
+    if !server.env.is_empty() {
+        argv.push("/usr/bin/env")
+        for pair in server.env {
+            let at = pair.find("=") catch { NotFound { .. } => continue }
+            argv.push("${pair[0..at]}=${expand_value(pair[(at + 1)..pair.len()].clone())}")
+        }
+    }
+    argv.push(home_path(expand_env_refs(server.command)))
+    for a in server.args { argv.push(home_path(expand_env_refs(a))) }
+    let spawned: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv.view_of(), cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => return .Err(detail.clone()),
+    }
+    if !write_child_line(child, request_json(1, "initialize", init_params())) {
+        let _ = stop_child(mut child, 15i32)
+        return .Err("could not write to the server")
+    }
+    match await_reply(mut child, 1, server.timeout_s) {
+        .Ok(result) => {
+            let _ = write_child_line(child, INITIALIZED)
+            let _ = StdioProcSys.bc_keep(child.pid, child.stdin_fd)
+            kv_set("init $key", result)
+            save_conn(key, child, 2)
+            .Ok(child)
+        }
+        .Err(why) => {
+            let _ = stop_child(mut child, 15i32)
+            .Err(why.clone())
+        }
+    }
+}
+
+fn stdio_call(server: McpServer, cwd: str, method: str, params: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, StdioProcSys } {
+    let key = connection_key(server, cwd)
+    for attempt in 0..2 {
+        let fresh = false
+        let child = ChildProc {}
+        let id: u64 = 2
+        if load_conn(key) is .Some(c) {
+            id = c.next_id
+            child = child_of(c)
+        } else {
+            fresh = true
+            child = match start_stdio(server, cwd, key) {
+                .Ok(started) => started,
+                .Err(why) => return .Err(why.clone()),
+            }
+        }
+        save_conn(key, child, id + 1)
+        if !write_child_line(child, request_json(id, method, params)) {
+            drop_child(key, mut child)
+            if !fresh && attempt == 0 { continue }
+            return .Err("could not write to the server")
+        }
+        match await_reply(mut child, id, server.timeout_s) {
+            .Ok(r) => return .Ok(r.clone()),
+            .Err(why) => {
+                if why.starts_with("closed") {
+                    drop_child(key, mut child)
+                    // A tool may already have acted, so its call is not repeated.
+                    if !fresh && attempt == 0 && method != "tools/call" { continue }
+                    return .Err("server closed the connection${why[6..why.len()]}")
+                }
+                return .Err(why.clone())
+            }
+        }
+    }
+    .Err("server closed the connection")
+}
+
+struct HttpReply {
+    status: u64,
+    session: str,
+    challenge: str,
+    body: str,
+}
+
+// curl reads the request from a config file, so secrets stay off the process list.
+fn curl_quote(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+pub fn run_curl(config: str, seconds: u64) -> str needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "-i", "-m", "$seconds", "-K", "-"] { std.sys.arg(mut cmd, a.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return "" }
+    let _ = child.write_all(std.bytes.of_str(config).view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let text = std.bytes.Bytes.new()
+    while true {
+        let got: Result<u64, std.sys.IoError> = try {
+            Result.Ok(child.read_stdout_within(mut text, 100_000_000)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match got {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.TimedOut { break }
+            }
+        }
+    }
+    let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    text.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// Status, the headers we need and the body, from `curl -i` output.
+pub fn split_http(raw: str) -> (u64, str, str, str) {
+    let text = raw.replace("\r\n", "\n")
+    let status: u64 = 0
+    let session = ""
+    let challenge = ""
+    while text.starts_with("HTTP/") {
+        let end = text.find("\n\n") catch { NotFound { .. } => break }
+        let head = text[0..end].clone()
+        let lines = head.split("\n")
+        let parts = lines[0].split(" ")
+        if parts.len() > 1 { status = number_of(parts[1]) }
+        for line in lines {
+            let low = ascii_lower(line)
+            if low.starts_with("mcp-session-id:") { session = line[15..line.len()].trim() }
+            if low.starts_with("www-authenticate:") { challenge = line[17..line.len()].trim() }
+        }
+        text = text[(end + 2)..text.len()].clone()
+    }
+    (status, session, challenge, text)
+}
+
+fn post(server: McpServer, headers: [str], session: str, body: str) -> HttpReply needs { std.sys.Process, std.sys.Fs } {
+    let config = "url = \"${curl_quote(server.url)}\"\nheader = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n"
+    for h in headers { config.push("header = \"${curl_quote(h)}\"\n") }
+    if !session.is_empty() { config.push("header = \"Mcp-Session-Id: ${curl_quote(session)}\"\n") }
+    config.push("data-raw = \"${curl_quote(body)}\"\n")
+    let (status, sid, challenge, text) = split_http(run_curl(config, server.timeout_s))
+    HttpReply { status, session: sid, challenge, body: text }
+}
+
+fn body_reply(body: str, id: u64) -> Result<str, str> {
+    let whole = parse_doc(body)
+    if reply_for(whole, id) { return reply_result(whole) }
+    for line in body.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("data:") { continue }
+        let v = parse_doc(t[5..t.len()].trim())
+        if reply_for(v, id) { return reply_result(v) }
+    }
+    .Err("the server sent no reply")
+}
+
+// Configured headers, plus a signed-in token or a provider's key.
+fn request_headers(server: McpServer, agent_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let out: Vec<str> = []
+    for h in server.headers {
+        let at = h.find(": ") catch { NotFound { .. } => continue }
+        out.push("${h[0..at]}: ${expand_value(h[(at + 2)..h.len()].clone())}")
+    }
+    if !server.auth_provider.is_empty() {
+        let token = provider_token(agent_dir, server.auth_provider)
+        if !token.is_empty() { out.push("Authorization: Bearer $token") }
+    } else if uses_oauth(server) {
+        let token = stored_token(agent_dir, server)
+        if !token.is_empty() { out.push("Authorization: Bearer $token") }
+    }
+    out
+}
+
+fn transient(status: u64) -> bool {
+    status == 0 || status == 408 || status == 429 || status >= 500
+}
+
+fn http_call(server: McpServer, agent_dir: str, method: str, params: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    let key = connection_key(server, "")
+    let refreshed = false
+    let tries: u64 = 0
+    while tries < 4 {
+        tries += 1
+        let headers = request_headers(server, agent_dir)
+        let session = kv_get(key)
+        let reply = HttpReply { status: 200, session: "", challenge: "", body: "" }
+        let fresh = session.is_empty()
+        if fresh {
+            reply = post(server, headers.view_of(), "", request_json(1, "initialize", init_params()))
+            if reply.status == 200 {
+                let init = match body_reply(reply.body, 1) {
+                    .Ok(r) => r.clone(),
+                    .Err(why) => return .Err(why.clone()),
+                }
+                kv_set("init $key", init)
+                session = if reply.session.is_empty() { "-" } else { reply.session.clone() }
+                kv_set(key, session)
+                let sid = if session == "-" { "" } else { session.clone() }
+                let _ = post(server, headers.view_of(), sid, INITIALIZED)
+            }
+        }
+        if reply.status == 200 {
+            let sid = if session == "-" { "" } else { session.clone() }
+            reply = post(server, headers.view_of(), sid, request_json(2, method, params))
+            if reply.status == 200 { return body_reply(reply.body, 2) }
+        }
+        if reply.status == 401 {
+            if !refreshed && uses_oauth(server) && refresh_token(agent_dir, server) {
+                refreshed = true
+                continue
+            }
+            kv_set(key, "")
+            let note = if server.auth_provider.is_empty() { "/mcp" } else { "/login ${server.auth_provider}" }
+            if uses_oauth(server) { remember_challenge(server, reply.challenge) }
+            return .Err("needs-auth: MCP server \"${server.name}\" requires sign-in. Run $note to sign in.")
+        }
+        if reply.status == 404 && !fresh {
+            kv_set(key, "")
+            continue
+        }
+        let why = if reply.status == 0 { "could not reach ${server.url}" } else { "HTTP ${reply.status}: ${truncate_text(reply.body.trim(), 200)}" }
+        if transient(reply.status) && method != "tools/call" && tries < 3 { continue }
+        return .Err(why)
+    }
+    .Err("the server kept rejecting the request")
+}
+
+// One JSON-RPC request; the result as JSON text.
+pub fn mcp_call(server: McpServer, agent_dir: str, cwd: str, method: str, params: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    if server.url.is_empty() {
+        let dir = if server.cwd.is_empty() { cwd.clone() } else { resolve_path(cwd, home_path(server.cwd)) }
+        stdio_call(server, dir, method, params)
+    } else {
+        http_call(server, agent_dir, method, params)
+    }
+}
+
+fn server_cwd(server: McpServer, cwd: str) -> str needs { std.sys.Env } {
+    if server.cwd.is_empty() { cwd.clone() } else { resolve_path(cwd, home_path(server.cwd)) }
+}
+
+// Every page of a list method.
+fn list_all(server: McpServer, agent_dir: str, cwd: str, method: str, field: str) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    let out: Vec<str> = []
+    let cursor = ""
+    for page in 0..50 {
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${json_string(cursor)}}" }
+        let raw = match mcp_call(server, agent_dir, cwd, method, params) {
+            .Ok(r) => r.clone(),
+            .Err(why) => return .Err(why.clone()),
+        }
+        let doc = parse_doc(raw)
+        if member(doc, field) is .Some(items) {
+            for i in 0..items.len() {
+                if items.at_view(i) is .Some(item) { out.push(encode(item.to_owned())) }
+            }
+        }
+        cursor = json_str_field(doc, "nextCursor")
+        if cursor.is_empty() { break }
+    }
+    .Ok(out)
+}
+
+pub struct McpProbe {
+    pub server: McpServer,
+    pub tools: Vec<McpTool>,
+}
+
+// Connect and list tools, recording the state the way `mcp list` shows it.
+pub fn probe_server(server: McpServer, agent_dir: str, cwd: str, taken: [McpTool]) -> McpProbe needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    let s = server.clone()
+    let tools: Vec<McpTool> = []
+    match list_all(server, agent_dir, cwd, "tools/list", "tools") {
+        .Ok(raw) => {
+            s.state = "connected"
+            s.error = ""
+            let init = parse_doc(kv_get("init ${connection_key(server, if server.url.is_empty() { server_cwd(server, cwd) } else { "" })}"))
+            s.instructions = json_str_field(init, "instructions")
+            if member(init, "capabilities") is .Some(caps) { s.resources = caps.get_view("resources").is_some() }
+            for item in raw {
+                let t = parse_doc(item)
+                let name = json_str_field(t, "name")
+                let description = json_str_field(t, "description").trim()
+                if description.is_empty() { description = json_str_field(t, "title") }
+                if description.is_empty() { description = "MCP tool $name from server ${s.name}" }
+                let schema = "{\"type\":\"object\",\"properties\":{}}"
+                if member(t, "inputSchema") is .Some(given) {
+                    schema = encode(given)
+                    if given.get_view("type").is_none() { schema = json_with_member(schema, "type", "\"object\"") }
+                }
+                let all = taken.to_vec()
+                for x in tools { all.push(x.clone()) }
+                let full = mcp_tool_name(s.name, name, all.view_of())
+                tools.push(McpTool { full, tool: name, description, schema, server: s.name.clone(), exposure: tool_exposure(s, name) })
+            }
+        }
+        .Err(why) => {
+            if why.starts_with("needs-auth: ") {
+                s.state = "needs-auth"
+                s.error = why[12..why.len()].clone()
+            } else {
+                s.state = "failed"
+                s.error = why.clone()
+            }
+        }
+    }
+    McpProbe { server: s, tools }
+}
+
+fn has_exposure(tools: [McpTool], exposure: str) -> bool {
+    for t in tools {
+        if t.exposure == exposure { return true }
+    }
+    false
+}
+
+fn allowed_extension_tool(s: AppState, name: str) -> bool {
+    if s.no_tools { return false }
+    for ex in s.excluded_tools {
+        if tool_pattern_match(name, ex) { return false }
+    }
+    let plain = false
+    for e in s.enabled_tools {
+        if tool_pattern_match(name, e) || e == "+$name" { return true }
+        if !e.starts_with("+") && !e.starts_with("-") { plain = true }
+    }
+    for e in s.default_tools {
+        if e == "-$name" { return false }
+    }
+    !plain
+}
+
+const RESOURCE_TOOLS_DESC: str = "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible."
+const TEMPLATE_TOOL_DESC: str = "Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to share data that takes parameters and provides context to language models, such as files, database schemas, or application-specific information. Prefer resource templates over web search when possible."
+const TOOL_SEARCH_DESC: str = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`."
+
+fn resource_tools(exposure: str) -> Vec<McpTool> {
+    let list_schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server name. Omit to list every server with resources.\"},\"cursor\":{\"type\":\"string\",\"description\":\"Opaque cursor from a previous call with the same server; omit for the first page.\"}},\"additionalProperties\":false}"
+    let read_schema = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.\"},\"uri\":{\"type\":\"string\",\"description\":\"Resource URI to read. Must be one of the URIs returned by list_mcp_resources.\"}},\"required\":[\"server\",\"uri\"],\"additionalProperties\":false}"
+    let out: Vec<McpTool> = []
+    out.push(McpTool { full: "list_mcp_resources", tool: "list_mcp_resources", description: RESOURCE_TOOLS_DESC, schema: list_schema.clone(), exposure: exposure.clone() })
+    out.push(McpTool { full: "list_mcp_resource_templates", tool: "list_mcp_resource_templates", description: TEMPLATE_TOOL_DESC, schema: list_schema, exposure: exposure.clone() })
+    out.push(McpTool { full: "read_mcp_resource", tool: "read_mcp_resource", description: "Read a specific resource from an MCP server given the server name and resource URI.", schema: read_schema, exposure: exposure.clone() })
+    out
+}
+
+// Connect every enabled server once, before the first model request.
+pub fn ensure_mcp(mut s: AppState) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    if s.mcp_ready || s.no_mcp || !s.has_api_key || s.offline || !s.stream_cmd.is_empty() { return }
+    s.mcp_ready = true
+    let config = read_mcp_config(s.agent_dir, s.cwd, !s.no_approve_project)
+    for e in config.errors { std.sys.Stdio.eprintln("MCP config error: $e") }
+    s.mcp_auto_codemode = config.auto_codemode
+    let servers: Vec<McpServer> = []
+    let attention: Vec<str> = []
+    for server in config.servers {
+        if !server.enabled {
+            let off = server.clone()
+            off.state = "disabled"
+            servers.push(off)
+            continue
+        }
+        let got = probe_server(server, s.agent_dir, s.cwd, s.mcp_tools.view_of())
+        servers.push(got.server.clone())
+        for t in got.tools {
+            if t.exposure != "hidden" && is_tool_enabled(s, t.full) { s.mcp_tools.push(t.clone()) }
+        }
+        if got.server.state != "connected" {
+            attention.push("MCP server '${server.name}' is not available: ${got.server.error}")
+        }
+    }
+    s.mcp_servers_live = servers
+    for line in attention {
+        std.sys.Stdio.eprintln(line)
+        let _ = s.add_message(.System, line)
+    }
+    // Resource tools take the widest exposure of the servers that have resources.
+    let widest = ""
+    for want in ["direct", "codemode", "deferred"] {
+        if !widest.is_empty() { break }
+        for server in s.mcp_servers_live {
+            if server.resources && server.state == "connected" && server.exposure == want { widest = want.clone() }
+        }
+    }
+    if !widest.is_empty() {
+        for t in resource_tools(widest) {
+            if is_tool_enabled(s, t.full) { s.mcp_tools.push(t.clone()) }
+        }
+    }
+    if has_exposure(s.mcp_tools.view_of(), "deferred") && allowed_extension_tool(s, "tool_search") {
+        let schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of tools to return. Defaults to 8.\"}},\"required\":[\"query\"]}"
+        s.mcp_tools.push(McpTool { full: "tool_search", tool: "tool_search", description: TOOL_SEARCH_DESC, schema })
+    }
+}
+
+// Deferred tools a tool_search on this branch already loaded.
+pub fn loaded_tool_names(s: AppState) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in branch_path(s.messages.view_of(), s.branch_head) {
+        let .Some(tr) = m.tool_result else { continue }
+        if tr.name != "tool_search" { continue }
+        for line in tr.output.split("\n") {
+            if !line.starts_with("- ") { continue }
+            let at = line.find(":") catch { NotFound { .. } => continue }
+            out.push(line[2..at].clone())
+        }
+    }
+    out
+}
+
+// Whether codemode should be on because some server's tools are only reachable from it.
+pub fn mcp_wants_codemode(s: AppState) -> bool {
+    s.mcp_auto_codemode && has_exposure(s.mcp_tools.view_of(), "codemode") && allowed_extension_tool(s, "codemode")
+}
+
+// The <mcp_servers> system prompt section for servers codemode does not list.
+pub fn mcp_servers_prompt(s: AppState) -> str {
+    let codemode_on = false
+    for t in s.mcp_tools {
+        if t.full == "codemode" { codemode_on = true }
+    }
+    let lines: Vec<str> = []
+    let reaches: Vec<str> = []
+    for server in s.mcp_servers_live {
+        if !server.enabled { continue }
+        let codemode = server.exposure == "codemode"
+        let deferred = server.exposure == "deferred"
+        for o in server.overrides {
+            if o.ends_with("\tcodemode") { codemode = true }
+            if o.ends_with("\tdeferred") { deferred = true }
+        }
+        if !codemode && !deferred { continue }
+        if codemode_on && server.state == "connected" { continue }
+        let how = if codemode { "codemode" } else { "tool_search" }
+        reaches.push(how.clone())
+        let summary = cut_summary(server_summary(server), 250)
+        lines.push("- ${namespace_of(server.name)} ($how)${if summary.is_empty() { "" } else { ": $summary" }}")
+    }
+    if lines.is_empty() { return "" }
+    lines.sort()
+    let intro = "MCP servers whose tools are not declared to you."
+    if reaches.contains("codemode") { intro.push(" Call the tools of `codemode` servers from codemode scripts.") }
+    if reaches.contains("tool_search") { intro.push(" Load the tools of `tool_search` servers with `tool_search`.") }
+    "<mcp_servers>\n$intro\n${std.text.join(lines, "\n")}\n</mcp_servers>"
+}
+
+// ---- results ----
+
+pub fn temp_file(extension: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = [extension.clone()]
+    shell_output("f=$$(mktemp \"$${TMPDIR:-/tmp}/pi-mcp-XXXXXX\") && mv \"$$f\" \"$$f$$1\" && printf %s \"$$f$$1\"", args.view_of())
+}
+
+pub fn save_base64(data: str, extension: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let path = temp_file(extension)
+    let _ = std.sys.write_text("$path.b64", data) catch { std.sys.IoError { .. } => return "" }
+    let args: Vec<str> = [path.clone()]
+    let _ = shell_output("base64 -d < \"$$1.b64\" > \"$$1\"; rm -f \"$$1.b64\"", args.view_of())
+    path
+}
+
+fn extension_of(uri: str) -> str {
+    let parts = uri.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let dots = last.split(".")
+    if dots.len() < 2 { return ".bin" }
+    let ext = dots[dots.len() - 1].clone()
+    if ext.is_empty() || ext.len() > 8 { ".bin" } else { ".$ext" }
+}
+
+fn text_mime(mime: str) -> bool {
+    let parts = mime.split(";")
+    let t = ascii_lower(parts[0].trim())
+    t.starts_with("text/") || t == "application/json" || t.ends_with("+json") || t.ends_with("+xml")
+}
+
+fn decode_base64_text(data: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let path = save_base64(data, ".txt")
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+struct Content {
+    texts: Vec<str>,
+    images: Vec<str>,
+}
+
+fn add_block(block: std.json.Value, server: str, readable: bool, mut texts: Vec<str>, mut images: Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+    let kind = json_str_field(block, "type")
+    match kind {
+        "text" => texts.push(json_str_field(block, "text")),
+        "image" => images.push("${json_str_field(block, "mimeType")};${json_str_field(block, "data")}"),
+        "audio" => texts.push("[audio ${json_str_field(block, "mimeType")} omitted]"),
+        "resource_link" => {
+            let details: Vec<str> = []
+            let mime = json_str_field(block, "mimeType")
+            if !mime.is_empty() { details.push(mime) }
+            let size = json_u64_field(block, "size")
+            if size > 0 { details.push(format_size(size)) }
+            let title = json_str_field(block, "title")
+            if title.is_empty() { title = json_str_field(block, "name") }
+            let desc = json_str_field(block, "description")
+            let extra = if details.is_empty() { "" } else { " (${std.text.join(details, ", ")})" }
+            let about = if desc.is_empty() { "" } else { ": $desc" }
+            let read = if readable { ". Read it with read_mcp_resource (server \"$server\")" } else { "" }
+            texts.push("[Resource ${json_str_field(block, "uri")} \"$title\"$extra$about$read]")
+        }
+        "resource" => {
+            let .Some(r) = member(block, "resource") else { return }
+            let mime = json_str_field(r, "mimeType")
+            let blob = json_str_field(r, "blob")
+            if r.get_view("text").is_some() {
+                texts.push(json_str_field(r, "text"))
+            } else if mime.starts_with("image/") {
+                images.push("$mime;$blob")
+            } else if text_mime(mime) {
+                texts.push(decode_base64_text(blob))
+            } else {
+                let uri = json_str_field(r, "uri")
+                let path = save_base64(blob, extension_of(uri))
+                let bytes = blob.len() / 4 * 3
+                let pad: u64 = if blob.ends_with("==") { 2 } else if blob.ends_with("=") { 1 } else { 0 }
+                let shown = if mime.is_empty() { "unknown type" } else { mime.clone() }
+                texts.push("[Binary resource $uri ($shown, ${format_size(bytes - pad)}) saved to $path]")
+            }
+        }
+        _ => texts.push("[unsupported MCP content $kind]"),
+    }
+}
+
+// Over 20KB the middle is cut and the full text goes to a file.
+pub fn limit_mcp_text(text: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if text.len() <= 20480 { return text.clone() }
+    let head: u64 = 10240
+    while head > 0 && !text.is_char_boundary(head) { head -= 1 }
+    let tail = text.len() - 10240
+    while tail < text.len() && !text.is_char_boundary(tail) { tail += 1 }
+    let removed: u64 = 0
+    for i in head..tail {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 { removed += 1 }
+    }
+    let lines = text.split("\n").len() - (if text.ends_with("\n") { 1u64 } else { 0u64 })
+    let path = temp_file(".txt")
+    let where_to = "\n\n[Full output: $path (read it with offset/limit)]"
+    let _ = std.sys.write_text(path, text) catch { std.sys.IoError { .. } => () }
+    "Warning: truncated output (original token count: ${(text.len() + 3) / 4})\nTotal output lines: $lines\n\n${text[0..head]}…$removed chars truncated…${text[tail..text.len()]}$where_to"
+}
+
+fn mcp_result(call: ToolCall, server: str, tool: str, readable: bool, raw: str) -> ToolResult needs { std.sys.Process, std.sys.Fs } {
+    let result = parse_doc(raw)
+    let texts: Vec<str> = []
+    let images: Vec<str> = []
+    if member(result, "content") is .Some(content) {
+        for i in 0..content.len() {
+            if content.at_view(i) is .Some(block) { add_block(block.to_owned(), server, readable, mut texts, mut images) }
+        }
+    }
+    if texts.is_empty() && images.is_empty() {
+        if member(result, "structuredContent") is .Some(sc) { texts.push(encode(sc)) }
+    }
+    let failed = json_bool_field(result, "isError") ?? false
+    let text = std.text.join(texts, "\n")
+    if failed && text.is_empty() { text = "MCP tool $server/$tool returned an error" }
+    let res = ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: limit_mcp_text(text), is_error: failed }
+    res.images = images
+    res
+}
+
+fn call_error(call: ToolCall, why: str) -> ToolResult {
+    ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: why.clone(), is_error: true }
+}
+
+fn live_server(s: AppState, name: str) -> Option<McpServer> {
+    for server in s.mcp_servers_live {
+        if server.name == name { return .Some(server.clone()) }
+    }
+    .None
+}
+
+fn app_resource(item: std.json.Value) -> bool {
+    let uri = json_str_field(item, "uri")
+    if uri.is_empty() { uri = json_str_field(item, "uriTemplate") }
+    uri.starts_with("ui://") || ascii_lower(json_str_field(item, "mimeType")).contains("profile=mcp-app")
+}
+
+// A listed item as pi shows it: tagged with its server, without _meta and icons.
+fn listed_item(server: str, item: std.json.Value) -> str {
+    let parts: Vec<str> = ["\"server\":${json_string(server)}"]
+    for key in object_keys(item) {
+        if key == "_meta" || key == "icons" || key == "server" { continue }
+        if member(item, key) is .Some(v) { parts.push("${json_string(key)}:${encode(v)}") }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+fn resource_names(s: AppState) -> Vec<str> {
+    let names: Vec<str> = []
+    for server in s.mcp_servers_live {
+        if server.resources && server.state == "connected" && server.exposure != "hidden" { names.push(server.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+// The JSON a resource tool returns (the same payload scripts get).
+pub fn resource_payload(s: AppState, call: ToolCall) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    let args = parse_doc(tool_args_json_str(call))
+    let name = json_str_field(args, "server").trim()
+    let names = resource_names(s)
+    if !name.is_empty() && !names.contains(name) {
+        let available = std.text.join(names, ", ")
+        return .Err("MCP server \"$name\" has no resources${if available.is_empty() { "" } else { ". Servers with resources: $available" }}")
+    }
+    if call.name == "read_mcp_resource" {
+        let uri = json_str_field(args, "uri").trim()
+        if name.is_empty() { return .Err("server must be provided") }
+        if uri.is_empty() { return .Err("uri must be provided") }
+        let .Some(server) = live_server(s, name) else { return .Err("no such server") }
+        let raw = match mcp_call(server, s.agent_dir, s.cwd, "resources/read", "{\"uri\":${json_string(uri)}}") {
+            .Ok(r) => r.clone(),
+            .Err(why) => return .Err(why.clone()),
+        }
+        let contents: Vec<str> = []
+        if member(parse_doc(raw), "contents") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) { contents.push(json_with_member(encode(item.to_owned()), "_meta", "")) }
+            }
+        }
+        return .Ok("{\"server\":${json_string(name)},\"uri\":${json_string(uri)},\"contents\":[${std.text.join(contents, ",")}]}")
+    }
+    let templates = call.name == "list_mcp_resource_templates"
+    let method = if templates { "resources/templates/list" } else { "resources/list" }
+    let field = if templates { "resourceTemplates" } else { "resources" }
+    let cursor = json_str_field(args, "cursor").trim()
+    let items: Vec<str> = []
+    if !name.is_empty() {
+        let .Some(server) = live_server(s, name) else { return .Err("no such server") }
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${json_string(cursor)}}" }
+        let raw = match mcp_call(server, s.agent_dir, s.cwd, method, params) {
+            .Ok(r) => r.clone(),
+            .Err(why) => return .Err(why.clone()),
+        }
+        let doc = parse_doc(raw)
+        if member(doc, field) is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) {
+                    if !app_resource(item.to_owned()) { items.push(listed_item(name, item.to_owned())) }
+                }
+            }
+        }
+        let next = json_str_field(doc, "nextCursor")
+        let tail = if next.is_empty() { "" } else { ",\"nextCursor\":${json_string(next)}" }
+        return .Ok("{\"server\":${json_string(name)},\"$field\":[${std.text.join(items, ",")}]$tail}")
+    }
+    if !cursor.is_empty() { return .Err("cursor can only be used when a server is specified") }
+    let errors: Vec<str> = []
+    for each in names {
+        let .Some(server) = live_server(s, each) else { continue }
+        match list_all(server, s.agent_dir, s.cwd, method, field) {
+            .Ok(list) => {
+                for raw in list {
+                    let item = parse_doc(raw)
+                    if !app_resource(item) { items.push(listed_item(each, item)) }
+                }
+            }
+            .Err(why) => errors.push("{\"server\":${json_string(each)},\"error\":${json_string(why)}}"),
+        }
+    }
+    let tail = if errors.is_empty() { "" } else { ",\"errors\":[${std.text.join(errors, ",")}]" }
+    .Ok("{\"$field\":[${std.text.join(items, ",")}]$tail}")
+}
+
+fn run_resource_tool(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    let payload = match resource_payload(s, call) {
+        .Ok(p) => p.clone(),
+        .Err(why) => return call_error(call, why),
+    }
+    let res = ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "", is_error: false }
+    if call.name != "read_mcp_resource" {
+        res.output = limit_mcp_text(payload)
+        return res
+    }
+    // Read contents become text and images for the model.
+    let doc = parse_doc(payload)
+    let texts: Vec<str> = []
+    let images: Vec<str> = []
+    if member(doc, "contents") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            if list.len() > 1 { texts.push("${json_str_field(item, "uri")}:") }
+            add_block(parse_doc("{\"type\":\"resource\",\"resource\":${encode(item.to_owned())}}"), json_str_field(doc, "server"), true, mut texts, mut images)
+        }
+    }
+    if texts.is_empty() && images.is_empty() { texts.push("Resource ${json_str_field(doc, "uri")} is empty.") }
+    res.output = limit_mcp_text(std.text.join(texts, "\n"))
+    res.images = images
+    res
+}
+
+// Text as lower-case words between single spaces.
+fn words_of(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(32u8)
+    let low = ascii_lower(text)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        out.push_byte(if (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b >= 128 { b } else { 32u8 })
+    }
+    out.push_byte(32u8)
+    out.to_str() catch { std.Malformed { .. } => " " }
+}
+
+// Query words found in a tool's name, server, description and parameter names.
+pub fn tool_score(t: McpTool, query: str) -> u64 {
+    let name = words_of("${t.full} ${t.server}")
+    let params = ""
+    if parse_doc(t.schema).get_view("properties") is .Some(p) { params = std.text.join(object_keys(p.to_owned()), " ") }
+    let rest = words_of("${t.description} $params")
+    let score: u64 = 0
+    for raw in words_of(query).split(" ") {
+        let word = raw.clone()
+        if word.len() > 3 && word.ends_with("s") { word = word[0..(word.len() - 1)].clone() }
+        if word.is_empty() { continue }
+        if name.contains(" $word ") || name.contains(" ${word}s ") { score += 4 }
+        if rest.contains(" $word ") || rest.contains(" ${word}s ") { score += 1 }
+    }
+    score
+}
+
+// The best matches first; ties keep their order.
+pub fn search_tools(tools: [McpTool], query: str, limit: u64) -> Vec<McpTool> {
+    let ranked: Vec<str> = []
+    for i in 0..tools.len() {
+        let score = tool_score(tools[i], query)
+        if score > 0 { ranked.push("${1000000 - score}:${100000 + i}") }
+    }
+    ranked.sort()
+    let out: Vec<McpTool> = []
+    for key in ranked {
+        if out.len() >= limit { break }
+        let parts = key.split(":")
+        out.push(tools[number_of(parts[1]) - 100000].clone())
+    }
+    out
+}
+
+fn run_tool_search(s: AppState, call: ToolCall) -> ToolResult {
+    let args = parse_doc(tool_args_json_str(call))
+    let query = json_str_field(args, "query")
+    if query.trim().is_empty() { return call_error(call, "query must not be empty") }
+    let limit = json_u64_field(args, "limit")
+    if limit == 0 { limit = 8 }
+    let loaded = loaded_tool_names(s)
+    let open: Vec<McpTool> = []
+    for t in s.mcp_tools {
+        if t.exposure != "direct" && !loaded.contains(t.full) { open.push(t.clone()) }
+    }
+    let found = search_tools(open.view_of(), query, limit)
+    let text = "No matching tools found."
+    if !found.is_empty() {
+        text = "Loaded ${found.len()} tool${if found.len() == 1 { "" } else { "s" }}. They are available from your next call:"
+        for t in found {
+            let first = t.description.trim().split("\n")
+            text.push("\n- ${t.full}: ${first[0]}")
+        }
+    }
+    ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: text, is_error: false }
+}
+
+// The raw CallToolResult of a server tool, for scripts and for the model.
+pub fn call_server_tool(s: AppState, t: McpTool, args: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
+    let .Some(server) = live_server(s, t.server) else { return .Err("MCP server \"${t.server}\" is not connected") }
+    let given = if args.is_empty() { "{}" } else { args.clone() }
+    mcp_call(server, s.agent_dir, s.cwd, "tools/call", "{\"name\":${json_string(t.tool)},\"arguments\":$given}")
+}
+
+pub fn run_mcp_tool(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
+    if call.name == "tool_search" { return run_tool_search(s, call) }
+    for t in s.mcp_tools {
+        if t.full != call.name { continue }
+        if !t.argv.is_empty() {
+            return match host_result(t.argv.view_of(), t.cwd, "tools/call", "{\"name\":${json_string(t.tool)},\"arguments\":${tool_args_json_str(call)}}") {
+                .Ok(v) => mcp_result(call, "extension", t.tool, false, encode(v)),
+                .Err(why) => call_error(call, why),
+            }
+        }
+        if t.server.is_empty() { return run_resource_tool(s, call) }
+        let readable = false
+        if live_server(s, t.server) is .Some(server) { readable = server.resources }
+        return match call_server_tool(s, t, call.args_json) {
+            .Ok(raw) => mcp_result(call, t.server, t.tool, readable, raw),
+            .Err(why) => call_error(call, "MCP call failed: $why"),
+        }
+    }
+    call_error(call, "unknown tool: ${call.name}")
+}
+
+// Built-in tools and MCP tools behind one call.
+pub fn run_tool(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    if call.name == "codemode" { return run_codemode(s, call) }
+    let refused = extension_block_reason(s, call)
+    if !refused.is_empty() {
+        return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: refused, is_error: true }
+    }
+    for t in s.mcp_tools {
+        if t.full == call.name { return run_mcp_tool(s, call) }
+    }
+    execute_tool_in(tool_context(s), call)
+}

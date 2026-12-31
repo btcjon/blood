@@ -1,0 +1,145 @@
+namespace blood_pi
+
+// Grok Build's slash commands that blood-pi did not already have.
+
+pub fn grok_slash(name: str, args: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let rest = args.trim().clone()
+    let reply = match ascii_lower(name) {
+        "rewind" => handle_slash(.Undo, mut s),
+        "effort" => handle_slash(.Thinking { level: rest }, mut s),
+        "session-info" => handle_slash(.Session, mut s),
+        "always-approve" => {
+            if s.approval_policy == .AllowAll {
+                s.approval_policy = .Ask
+                "Always-approve is off."
+            } else {
+                s.approval_policy = .AllowAll
+                "Always-approve is on."
+            }
+        }
+        "auto" | "auto-review" => {
+            s.auto_mode = !s.auto_mode
+            if s.auto_mode {
+                if s.approval_policy == .AllowAll { s.approval_policy = .Ask }
+                "Auto mode is on: routine calls run, others are reviewed by the model first."
+            } else {
+                "Auto mode is off."
+            }
+        }
+        "workflow" => workflow_command(s, rest),
+        "workflows" => workflow_command(s, "list"),
+        "deep-research" => start_workflow(s, "deep-research", rest),
+        "dream" => dream(s),
+        "view-plan" => {
+            let text = last_assistant_text(s)
+            if text.is_empty() { "No plan yet." } else { text }
+        }
+        "remember" => if rest.is_empty() { "Usage: /remember <note>" } else { remember(s.home, s.cwd, rest, false) },
+        "forget" => forget(s.home, s.cwd, rest),
+        "memory" | "flush" => {
+            let text = memory_text(s.home, s.cwd)
+            if text.is_empty() { "No saved notes. Add one with /remember <note>." } else { text }
+        }
+        "todos" => read_todos(s),
+        "hooks" => {
+            let out = "Hooks (${s.hooks.len()}):\n"
+            for h in s.hooks { out.push("  ${h.event}  [${h.source}]\n") }
+            out
+        }
+        "plugins" => {
+            let out = "Plugins (${s.plugin_dirs.len()}):\n"
+            for p in s.plugin_dirs { out.push("  $p\n") }
+            out
+        }
+        "mcps" | "mcp" => {
+            let out = "MCP tools:\n"
+            for t in s.mcp_tools {
+                if t.full.starts_with("mcp__") { out.push("  ${t.full}\n") }
+            }
+            if out == "MCP tools:\n" { out.push("  none loaded yet; they load with the first message\n") }
+            out
+        }
+        "doctor" => "Run `blood-grok doctor` in a shell; `blood-grok mcp doctor` checks servers.",
+        "delete" => {
+            let path = default_session_path(s.home, s.cwd, s.session_id, s.session_dir)
+            let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+            s.no_session = true
+            "This session's file is deleted and will not be saved again."
+        }
+        "goal" => {
+            if rest.is_empty() {
+                if s.goal.is_empty() { "No goal. Set one with /goal <what done looks like>." } else { "Goal: ${s.goal}" }
+            } else if rest == "clear" {
+                s.goal = ""
+                "Goal cleared."
+            } else {
+                return .None
+            }
+        }
+        "loop" => {
+            let (every, what) = split_first_word(rest)
+            let secs = loop_seconds(every)
+            if secs == 0 || what.trim().is_empty() { return .Some("Usage: /loop <30s|5m|2h> <prompt>. It runs in the background; ask to stop the task when you are done.") }
+            start_loop(s, secs, what.trim())
+        }
+        _ => {
+            let known = workflow_list(s)
+            let found = false
+            for (n, _) in known { if n == name { found = true } }
+            if !found { return .None }
+            start_workflow(s, name, rest)
+        }
+    }
+    .Some(reply)
+}
+
+pub fn loop_seconds(word: str) -> u64 {
+    if word.len() < 2 { return 0 }
+    let unit = word[(word.len() - 1)..word.len()].clone()
+    let n = std.text.parse_u64(word[0..(word.len() - 1)]) catch { _ => return 0 }
+    match unit {
+        "s" => if n < 10 { 10u64 } else { n },
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => 0,
+    }
+}
+
+// Repeat a prompt in a background task. Each run is read-only unless approvals are on.
+fn start_loop(s: AppState, secs: u64, prompt: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let policy = if s.approval_policy == .AllowAll && !s.plan_mode { "allow" } else { "deny" }
+    let line = shell_quote(own_program())
+    for a in child_flags(s) { line.push(" ${shell_quote(a)}") }
+    line.push(" --model ${shell_quote(s.model)} --no-session --approval $policy --cwd ${shell_quote(s.cwd)} -- ${shell_quote(prompt)}")
+    let dir = shell_quote(deliveries_dir(s))
+    // Each round's answer is handed to the conversation.
+    let command = "mkdir -p $dir; n=0; while kill -0 ${std.sys.Process.pid()} 2>/dev/null; do sleep $secs; n=$$((n+1)); out=$$($line 2>&1); printf 'Scheduled prompt round %s:\\n%s\\n' \"$$n\" \"$$out\" >$dir/loop-$$$$-$$n.txt; done"
+    let (text, _) = tool_background(s, command)
+    text
+}
+
+// Commands that become a prompt for the model.
+pub fn grok_prompt(name: str, args: str, mut s: AppState) -> Option<str> {
+    let rest = args.trim().clone()
+    if rest.is_empty() { return .None }
+    match ascii_lower(name) {
+        "goal" => {
+            if rest == "clear" { return .None }
+            s.goal = rest.clone()
+            .Some("Work until this goal is fully met: $rest\nWhen it is met and checked, end your answer with the line GOAL COMPLETE.")
+        }
+        "btw" => .Some("Side question. Answer it briefly without using tools, then stop: $rest"),
+        _ => .None,
+    }
+}
+
+// Keep going while a /goal is open. Gives up after eight rounds.
+pub fn goal_hook(mut s: AppState, last_text: str) -> str {
+    if s.goal.is_empty() { return "" }
+    if last_text.contains("GOAL COMPLETE") || s.stop_blocks >= 8 {
+        s.goal = ""
+        return ""
+    }
+    s.stop_blocks += 1
+    "The goal is not marked complete: ${s.goal}\nContinue. When it is met and checked, end with GOAL COMPLETE."
+}

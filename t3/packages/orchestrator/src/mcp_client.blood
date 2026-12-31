@@ -1,0 +1,779 @@
+namespace orchestrator
+
+/// Live MCP server specification stored separately in `<workspace_path>/t3.mcp.json`
+/// so existing `t3.json` and `state.json` files remain 100% compatible.
+/// Supports both `stdio` (command/args) and Streamable `http` (url/bearer_token).
+@derive(Eq, Show, std.Json)
+pub struct McpServerSpec {
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = Vec.new()
+    pub enabled: bool = true
+    pub transport: str = "stdio"
+    pub url: str = ""
+    pub bearer_token: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct McpRegistryFile {
+    pub servers: Vec<McpServerSpec> = Vec.new()
+}
+
+@derive(Eq, Show)
+pub struct McpToolResult {
+    pub ok: bool = false
+    pub content: str = ""
+    pub error: str = ""
+    pub stderr_output: str = ""
+}
+
+@derive(Eq, Show)
+pub struct McpHttpResponse {
+    pub ok: bool = false
+    pub status_code: str = ""
+    pub session_id: str = ""
+    pub headers: str = ""
+    pub body: str = ""
+    pub error: str = ""
+    pub stderr_output: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum McpError {
+    ServerNotFound
+    SpawnFailed
+    ProtocolError
+    Timeout
+}
+
+pub fn mcp_spec_path(workspace_path: str) -> str {
+    std.path.join(workspace_path, "t3.mcp.json")
+}
+
+pub fn is_http_mcp_spec(spec: McpServerSpec) -> bool {
+    let t = std.text.ascii_lower_str(spec.transport.trim())
+    if t == "http" || t == "https" || t == "streamable-http" {
+        return true
+    }
+    let u = std.text.ascii_lower_str(spec.url.trim())
+    u.starts_with("http:") || u.starts_with("https:")
+}
+
+pub fn load_mcp_specs(workspace_path: str) -> Vec<McpServerSpec> needs { std.sys.Fs } {
+    let path = mcp_spec_path(workspace_path)
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Vec.new()
+    }
+    let reg = try {
+        std.json.decode<McpRegistryFile>(text)?
+    } catch {
+        std.json.Bad { .. } => return Vec.new()
+    }
+    reg.servers
+}
+
+pub fn save_mcp_specs(workspace_path: str, servers: Vec<McpServerSpec>) -> str needs { std.sys.Fs } fails { OrchestratorError } {
+    let path = mcp_spec_path(workspace_path)
+    let json = std.json.encode<McpRegistryFile>(McpRegistryFile { servers: servers.clone() })
+    try {
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str("$json\n").view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+    path
+}
+
+/// Fails when `t3.mcp.json` exists but cannot be decoded, so a rewrite never destroys it.
+fn ensure_mcp_registry_readable(workspace_path: str) -> () needs { std.sys.Fs } fails { OrchestratorError } {
+    let path = mcp_spec_path(workspace_path)
+    let present = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail .PersistenceFailed
+    }
+    if !present {
+        return
+    }
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let _ = std.json.decode<McpRegistryFile>(text)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail .PersistenceFailed
+    }
+}
+
+pub fn register_mcp_spec(
+    workspace_path: str,
+    move spec: McpServerSpec,
+) -> Vec<McpServerSpec> needs { std.sys.Fs } fails { OrchestratorError } {
+    ensure_mcp_registry_readable(workspace_path.clone())?
+    let existing = load_mcp_specs(workspace_path.clone())
+    let next: Vec<McpServerSpec> = Vec.new()
+    let replaced = false
+    for s in existing {
+        if s.name == spec.name {
+            next.push(spec.clone())
+            replaced = true
+        } else {
+            next.push(s.clone())
+        }
+    }
+    if !replaced {
+        next.push(move spec)
+    }
+    let _ = save_mcp_specs(workspace_path, next.clone())?
+    next
+}
+
+pub fn remove_mcp_spec(
+    workspace_path: str,
+    name: str,
+) -> Vec<McpServerSpec> needs { std.sys.Fs } fails { OrchestratorError } {
+    ensure_mcp_registry_readable(workspace_path.clone())?
+    let existing = load_mcp_specs(workspace_path.clone())
+    let kept: Vec<McpServerSpec> = Vec.new()
+    for s in existing {
+        if s.name != name {
+            kept.push(s.clone())
+        }
+    }
+    let _ = save_mcp_specs(workspace_path, kept.clone())?
+    kept
+}
+
+pub fn find_mcp_spec(workspace_path: str, name: str) -> Option<McpServerSpec> needs { std.sys.Fs } {
+    let specs = load_mcp_specs(workspace_path)
+    for s in specs {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+fn is_mcp_no_data(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .TimedOut | .WouldBlock => true
+        _ => false
+    }
+}
+
+fn drain_child_stderr(mut child: std.sys.IoChild) -> str {
+    let tmp = std.bytes.Bytes.new()
+    let acc = ""
+    for _ in 0..8 {
+        tmp.clear()
+        let n = try {
+            std.sys.IoChild.read_stderr_within(mut child, mut tmp, 1_000_000)?
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 {
+            break
+        }
+        let s = try {
+            tmp.to_str()?
+        } catch {
+            std.Malformed { .. } => tmp.clone().into_str_lossy()
+        }
+        acc = "$acc$s"
+    }
+    acc
+}
+
+fn read_json_line_for_id(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    expected_id: str,
+    max_polls: u64,
+) -> Option<str> {
+    for _ in 0..max_polls {
+        let cur = try {
+            buf.to_str()?
+        } catch {
+            std.Malformed { .. } => ""
+        }
+        for line in cur.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("{") && is_response_for(trimmed.clone(), expected_id.clone()) {
+                return .Some(trimmed)
+            }
+        }
+        let tmp = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.IoChild.read_stdout_within(mut child, mut tmp, 50_000_000)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if is_mcp_no_data(kind) {
+                    0
+                } else {
+                    return .None
+                }
+            }
+        }
+        if n > 0 {
+            buf.push_bytes(tmp.view_of())
+        }
+    }
+    .None
+}
+
+fn json_member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn json_text(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v)
+}
+
+/// True when `line` is the JSON-RPC response (not a request or notification) for `expected_id`.
+pub fn is_response_for(line: str, expected_id: str) -> bool {
+    let v = try {
+        std.json.decode<std.json.Value>(line)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    let .Some(id) = json_member(v.clone(), "id") else {
+        return false
+    }
+    json_text(id) == expected_id && (json_member(v.clone(), "result") is .Some(_) || json_member(v, "error") is .Some(_))
+}
+
+/// A JSON-RPC response failed if it carries `error`, or a tool result marked `isError`.
+pub fn is_failed_response(payload: str) -> bool {
+    let v = try {
+        std.json.decode<std.json.Value>(payload)?
+    } catch {
+        std.json.Bad { .. } => return true
+    }
+    if json_member(v.clone(), "error") is .Some(_) {
+        return true
+    }
+    let .Some(result) = json_member(v, "result") else {
+        return true
+    }
+    match json_member(result, "isError") {
+        .Some(flag) => json_text(flag) == "true"
+        .None => false
+    }
+}
+
+fn write_mcp_line(mut child: std.sys.IoChild, line: str) -> bool {
+    let payload = "$line\n"
+    try {
+        std.sys.IoChild.write_all(mut child, std.bytes.of_str(payload).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn mcp_exchange(
+    spec: McpServerSpec,
+    cwd: str,
+    request_line: str,
+    request_id: str,
+) -> McpToolResult needs { std.sys.Process } {
+    let cmd = std.sys.command(spec.command.clone())
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in spec.args {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return McpToolResult {
+                ok: false
+                error: "failed to spawn MCP server: ${spec.command}"
+            }
+        }
+    }
+
+    let out_buf = std.bytes.Bytes.new()
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"blood-t3","version":"0.1.0"}}}"#
+    if !write_mcp_line(mut child, init_req) {
+        let stderr_text = drain_child_stderr(mut child)
+        std.sys.IoChild.abort(move child)
+        return McpToolResult {
+            ok: false
+            error: "failed to send MCP initialize"
+            stderr_output: stderr_text
+        }
+    }
+
+    let init_resp = read_json_line_for_id(mut child, mut out_buf, "1", 300)
+    if init_resp is .None {
+        let stderr_text = drain_child_stderr(mut child)
+        std.sys.IoChild.abort(move child)
+        return McpToolResult {
+            ok: false
+            error: "MCP initialize timed out or failed"
+            stderr_output: stderr_text
+        }
+    }
+
+    let _ = write_mcp_line(mut child, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    out_buf.clear()
+
+    if !write_mcp_line(mut child, request_line) {
+        let stderr_text = drain_child_stderr(mut child)
+        std.sys.IoChild.abort(move child)
+        return McpToolResult {
+            ok: false
+            error: "failed to send MCP request id=$request_id"
+            stderr_output: stderr_text
+        }
+    }
+
+    let resp_opt = read_json_line_for_id(mut child, mut out_buf, request_id.clone(), 900)
+    let stderr_text = drain_child_stderr(mut child)
+    std.sys.IoChild.close_stdin(mut child)
+    std.sys.IoChild.abort(move child)
+
+    match resp_opt {
+        .Some(resp) => {
+            if is_failed_response(resp.clone()) {
+                McpToolResult {
+                    ok: false
+                    content: ""
+                    error: resp
+                    stderr_output: stderr_text
+                }
+            } else {
+                McpToolResult {
+                    ok: true
+                    content: resp
+                    error: ""
+                    stderr_output: stderr_text
+                }
+            }
+        }
+        .None => McpToolResult {
+            ok: false
+            error: "MCP request id=$request_id timed out"
+            stderr_output: stderr_text
+        }
+    }
+}
+
+/// Extracts `Mcp-Session-Id` case-insensitively from raw HTTP response headers.
+pub fn parse_mcp_session_id(headers_text: str) -> str {
+    for raw_line in headers_text.lines() {
+        let line = raw_line.trim()
+        let lower = std.text.ascii_lower_str(line.clone())
+        if lower.starts_with("mcp-session-id:") {
+            let pair = try {
+                std.text.split_once(line, ":")?
+            } catch {
+                std.NotFound { .. } => return ""
+            }
+            return pair.after.trim()
+        }
+    }
+    ""
+}
+
+/// Extracts the JSON-RPC payload from either an `application/json` body or an SSE `text/event-stream` body.
+pub fn extract_mcp_http_payload(body: str) -> str {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 {
+        return ""
+    }
+    if trimmed.starts_with("{") {
+        return trimmed
+    }
+    let last_data = ""
+    for raw_line in body.lines() {
+        let line = raw_line.trim()
+        let payload = try {
+            std.text.strip_prefix(line, "data:")?.trim()
+        } catch {
+            std.NotFound { .. } => ""
+        }
+        if payload.len() > 0 && payload != "[DONE]" {
+            last_data = payload
+        }
+    }
+    if last_data.len() > 0 {
+        last_data
+    } else {
+        trimmed
+    }
+}
+
+fn split_http_headers_and_body(raw_stdout: str) -> (str, str, str) {
+    let marker = "\n__BLOOD_STATUS__:"
+    let status = ""
+    let content = raw_stdout.clone()
+    try {
+        let pair = std.text.rsplit_once(raw_stdout.clone(), marker)?
+        content = pair.before.clone()
+        status = pair.after.trim()
+    } catch {
+        std.NotFound { .. } => {}
+    }
+    let normalized = content.replace("\r\n", "\n")
+    try {
+        let parts = std.text.split_once(normalized.clone(), "\n\n")?
+        (status, parts.before.clone(), parts.after.clone())
+    } catch {
+        std.NotFound { .. } => (status, "", normalized)
+    }
+}
+
+fn is_http_2xx(status: str) -> bool {
+    status.starts_with("2") && status.len() == 3
+}
+
+fn mcp_http_raw_request(
+    spec: McpServerSpec,
+    method: str,
+    session_id: str,
+    body_json: str,
+) -> McpHttpResponse needs { std.sys.Process } {
+    if spec.url.trim().len() == 0 {
+        return McpHttpResponse {
+            ok: false
+            error: "MCP HTTP server '${spec.name}' has empty URL"
+        }
+    }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args.push("-sS")
+    cmd.args.push("-i")
+    cmd.args.push("--max-time")
+    cmd.args.push("15")
+    cmd.args.push("-X")
+    cmd.args.push(method.clone())
+    cmd.args.push("-H")
+    cmd.args.push("Expect:")
+    cmd.args.push("-H")
+    cmd.args.push("Accept: application/json, text/event-stream")
+    if method == "POST" {
+        cmd.args.push("-H")
+        cmd.args.push("Content-Type: application/json")
+    }
+    if spec.bearer_token.trim().len() > 0 {
+        cmd.args.push("-H")
+        cmd.args.push("Authorization: Bearer ${spec.bearer_token.trim()}")
+    }
+    if session_id.trim().len() > 0 {
+        cmd.args.push("-H")
+        cmd.args.push("Mcp-Session-Id: ${session_id.trim()}")
+    }
+    if body_json.len() > 0 {
+        cmd.args.push("--data-raw")
+        cmd.args.push(body_json.clone())
+    }
+    cmd.args.push("-w")
+    cmd.args.push("\n__BLOOD_STATUS__:%{http_code}")
+    cmd.args.push("--url")
+    cmd.args.push(spec.url.trim())
+
+    let stdout_s = ""
+    let stderr_s = ""
+    let failed = false
+    try {
+        let out = std.sys.Process.run(cmd)?
+        stdout_s = out.stdout.clone()
+        stderr_s = out.stderr.clone()
+    } catch {
+        std.sys.IoError { .. } => {
+            return McpHttpResponse {
+                ok: false
+                error: "failed to spawn /usr/bin/curl for MCP HTTP server '${spec.name}'"
+            }
+        }
+        std.sys.Nonzero { output } => {
+            failed = true
+            stdout_s = output.stdout.clone()
+            stderr_s = output.stderr.clone()
+        }
+    }
+    let (status_code, hdrs, body) = split_http_headers_and_body(stdout_s)
+    let sid = parse_mcp_session_id(hdrs.clone())
+
+    if failed {
+        let msg = if stderr_s.trim().len() > 0 {
+            stderr_s.trim()
+        } else {
+            "curl returned nonzero status"
+        }
+        return McpHttpResponse {
+            ok: false
+            status_code
+            session_id: sid
+            headers: hdrs
+            body
+            error: "MCP HTTP transport failed (${spec.name}): $msg"
+            stderr_output: stderr_s
+        }
+    }
+
+    McpHttpResponse {
+        ok: is_http_2xx(status_code.clone())
+        status_code
+        session_id: sid
+        headers: hdrs
+        body
+        error: if is_http_2xx(status_code.clone()) {
+            ""
+        } else {
+            "MCP HTTP ${status_code} from ${spec.url}: ${body.trim()}"
+        }
+        stderr_output: stderr_s
+    }
+}
+
+/// Opens a Streamable HTTP MCP session via `initialize` and `notifications/initialized`.
+pub fn mcp_http_init_session(spec: McpServerSpec) -> McpHttpResponse needs { std.sys.Process } {
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"blood-t3","version":"0.1.0"}}}"#
+    let init_resp = mcp_http_raw_request(spec.clone(), "POST", "", init_req)
+    if !init_resp.ok {
+        return init_resp
+    }
+    let _ = mcp_http_raw_request(
+        spec,
+        "POST",
+        init_resp.session_id.clone(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    init_resp
+}
+
+/// Sends a JSON-RPC request on an existing Streamable HTTP MCP session.
+pub fn mcp_http_send_with_session(
+    spec: McpServerSpec,
+    session_id: str,
+    request_line: str,
+) -> McpHttpResponse needs { std.sys.Process } {
+    mcp_http_raw_request(spec, "POST", session_id, request_line)
+}
+
+/// Terminates an existing Streamable HTTP MCP session with `DELETE`.
+pub fn mcp_http_close_session(
+    spec: McpServerSpec,
+    session_id: str,
+) -> McpHttpResponse needs { std.sys.Process } {
+    mcp_http_raw_request(spec, "DELETE", session_id, "")
+}
+
+fn mcp_http_exchange(
+    spec: McpServerSpec,
+    request_line: str,
+    request_id: str,
+) -> McpToolResult needs { std.sys.Process } {
+    let init_resp = mcp_http_init_session(spec.clone())
+    if !init_resp.ok {
+        return McpToolResult {
+            ok: false
+            error: init_resp.error
+            stderr_output: init_resp.stderr_output
+        }
+    }
+    let sid = init_resp.session_id.clone()
+    let call_resp = mcp_http_send_with_session(spec.clone(), sid.clone(), request_line)
+    if sid.len() > 0 {
+        let _ = mcp_http_close_session(spec, sid)
+    }
+    if !call_resp.ok {
+        return McpToolResult {
+            ok: false
+            error: call_resp.error
+            stderr_output: call_resp.stderr_output
+        }
+    }
+    let payload = extract_mcp_http_payload(call_resp.body)
+    if payload.len() == 0 {
+        return McpToolResult {
+            ok: false
+            error: "MCP HTTP request id=$request_id returned empty body"
+            stderr_output: call_resp.stderr_output
+        }
+    }
+    if is_failed_response(payload.clone()) {
+        McpToolResult {
+            ok: false
+            content: ""
+            error: payload
+            stderr_output: call_resp.stderr_output
+        }
+    } else {
+        McpToolResult {
+            ok: true
+            content: payload
+            error: ""
+            stderr_output: call_resp.stderr_output
+        }
+    }
+}
+
+/// Lists tools exposed by a live stdio or Streamable HTTP MCP server via `initialize` + `tools/list`.
+pub fn mcp_list_tools(spec: McpServerSpec, cwd: str) -> McpToolResult needs { std.sys.Process } {
+    let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+    if is_http_mcp_spec(spec.clone()) {
+        mcp_http_exchange(spec, req, "2")
+    } else {
+        mcp_exchange(spec, cwd, req, "2")
+    }
+}
+
+/// Executes a tool on a live stdio or Streamable HTTP MCP server via `initialize` + `tools/call`.
+pub fn mcp_call_tool(
+    spec: McpServerSpec,
+    cwd: str,
+    tool_name: str,
+    arguments_json: str,
+) -> McpToolResult needs { std.sys.Process } {
+    let args_obj = if arguments_json.trim().len() > 0 { arguments_json.trim() } else { "{}" }
+    let parsed = try {
+        std.json.decode<std.json.Value>(args_obj)?
+    } catch {
+        std.json.Bad { .. } => return McpToolResult { ok: false, error: "tool arguments are not valid JSON" }
+    }
+    if !(parsed is .Object { .. }) {
+        return McpToolResult { ok: false, error: "tool arguments must be a JSON object" }
+    }
+    // Re-encoding keeps the request on one line, which the stdio transport requires.
+    let compact = json_text(parsed)
+    let quoted_name = std.json.encode<str>(tool_name)
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":$quoted_name,\"arguments\":$compact}}"
+    if is_http_mcp_spec(spec.clone()) {
+        mcp_http_exchange(spec, req, "2")
+    } else {
+        mcp_exchange(spec, cwd, req, "2")
+    }
+}
+
+test "mcp_client registers specs and executes live tools/list and tools/call against fixture server" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/blood-t3-mcp-test"
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = std.sys.Fs.remove(mcp_spec_path(dir))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let args: Vec<str> = Vec.new()
+        args.push("/opt/blood/t3/scripts/mcp_fixture_server.py")
+        let spec = McpServerSpec {
+            name: "fixture"
+            command: "python3"
+            args
+            enabled: true
+        }
+        let saved = register_mcp_spec(dir, spec.clone())?
+        assert saved.len() == 1
+        assert find_mcp_spec(dir, "fixture") is .Some(_)
+
+        let listed = mcp_list_tools(spec.clone(), dir)
+        assert listed.ok
+        assert listed.content.contains("workspace_info")
+        assert listed.content.contains("echo")
+
+        let called = mcp_call_tool(spec.clone(), dir, "echo", r#"{"text":"blood-t3-live"}"#)
+        assert called.ok
+        assert called.content.contains("echo: blood-t3-live")
+
+        let ws_info = mcp_call_tool(spec.clone(), dir, "workspace_info", "{}")
+        assert ws_info.ok
+        assert ws_info.content.contains("blood-t3-mcp-test")
+
+        let bad = mcp_call_tool(spec, dir, "does_not_exist", "{}")
+        assert !bad.ok
+        assert bad.error.contains("unknown tool")
+
+        let after_rm = remove_mcp_spec(dir, "fixture")?
+        assert after_rm.len() == 0
+    }
+}
+
+test "mcp_client HTTP helpers parse sessions, SSE payloads, headers, status codes, legacy json, and persist HTTP specs" {
+    provide { std.sys.Host } {
+        // Legacy stdio-only t3.mcp.json decodes cleanly with transport="stdio"
+        let legacy = r#"{"servers":[{"name":"old","command":"python3","args":["a.py"],"enabled":true}]}"#
+        let decoded = std.json.decode<McpRegistryFile>(legacy)?
+        assert decoded.servers.len() == 1
+        assert decoded.servers[0].transport == "stdio"
+        assert !is_http_mcp_spec(decoded.servers[0].clone())
+
+        // Case-insensitive Mcp-Session-Id parsing
+        let hdrs = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nmcp-session-id: sess-abc123\r\n"
+        assert parse_mcp_session_id(hdrs) == "sess-abc123"
+        assert parse_mcp_session_id("HTTP/1.1 200 OK\r\n\r\n") == ""
+
+        // JSON and SSE payload extraction
+        let json_body = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#
+        assert extract_mcp_http_payload(json_body) == json_body
+        let sse_body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"sse: ok\"}}\n\ndata: [DONE]\n\n"
+        assert extract_mcp_http_payload(sse_body).contains("sse: ok")
+        assert extract_mcp_http_payload("") == ""
+
+        // Header/body/status splitting
+        let raw = "HTTP/1.1 204 No Content\r\nMcp-Session-Id: sess-xyz\r\n\r\n\n__BLOOD_STATUS__:204"
+        let (st, h, b) = split_http_headers_and_body(raw)
+        assert st == "204"
+        assert is_http_2xx(st)
+        assert !is_http_2xx("401")
+        assert !is_http_2xx("404")
+        assert parse_mcp_session_id(h) == "sess-xyz"
+        assert b.trim().len() == 0
+
+        // Empty URL fails cleanly without spawning curl
+        let empty_url_spec = McpServerSpec {
+            name: "empty-http"
+            transport: "http"
+            url: ""
+            enabled: true
+        }
+        assert is_http_mcp_spec(empty_url_spec.clone())
+        let err_res = mcp_list_tools(empty_url_spec, "/tmp")
+        assert !err_res.ok
+        assert err_res.error.contains("empty URL")
+
+        // Persistence round-trip for HTTP MCP spec in t3.mcp.json
+        let dir = "/tmp/blood-t3-mcp-http-spec-test"
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            let _ = std.sys.Fs.remove(mcp_spec_path(dir))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let scheme = "http"
+        let host = "127.0.0.1"
+        let spec = McpServerSpec {
+            name: "http-fixture"
+            transport: "http"
+            url: "$scheme://$host:9999/mcp"
+            bearer_token: "secret-t3"
+            enabled: true
+        }
+        let saved = register_mcp_spec(dir, spec)?
+        assert saved.len() == 1
+        let .Some(found) = find_mcp_spec(dir, "http-fixture") else {
+            assert false
+            return
+        }
+        assert is_http_mcp_spec(found.clone())
+        assert found.bearer_token == "secret-t3"
+        let after_rm = remove_mcp_spec(dir, "http-fixture")?
+        assert after_rm.len() == 0
+    }
+}

@@ -1,0 +1,297 @@
+namespace blood_pi
+
+// The `codemode` tool: the model writes JavaScript that calls the other tools.
+// The script runs in Deno with no permissions (no files, network, environment
+// or subprocesses); it reaches the machine only through the tools. The script
+// side is js/codemode.js.
+
+const BASH_RESULT: str = "{\"type\":\"object\",\"properties\":{\"output\":{\"type\":\"string\"},\"truncated\":{\"type\":\"boolean\"},\"full_output_path\":{\"type\":\"string\"},\"full_output_error\":{\"type\":\"string\"},\"exit_code\":{\"type\":\"number\"},\"wall_time_seconds\":{\"type\":\"number\"}},\"required\":[\"output\",\"truncated\",\"exit_code\",\"wall_time_seconds\"]}"
+
+const READ_RESULT: str = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\",\"properties\":{\"type\":{\"const\":\"image\"},\"data\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}},\"required\":[\"type\",\"data\",\"mimeType\",\"note\"]}]}"
+
+const CODEMODE_DESCRIPTION: str = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.\nBefore first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call; \"…\" marks text cut short.\nAlso: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.\n`models`: classifiers and image generation."
+
+fn codemode_wanted(s: AppState) -> bool {
+    is_tool_enabled(s, "codemode") || mcp_wants_codemode(s)
+}
+
+// Offer the tool when the user turned it on, or MCP tools are only reachable from scripts.
+pub fn ensure_codemode(mut s: AppState) needs { std.sys.Process } {
+    if !codemode_wanted(s) || !s.stream_cmd.is_empty() || codemode_active(s) { return }
+    let probe = std.sys.command("sh")
+    for a in ["-c", "command -v deno"] { std.sys.arg(mut probe, a) }
+    let found = match std.sys.Process.run_status(probe) catch { std.sys.IoError { .. } => return } {
+        r => r.status is .Code(0),
+    }
+    if !found {
+        let _ = s.add_message(.System, "codemode needs Deno (https://deno.com); it is not installed.")
+        return
+    }
+    let schema = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"Raw JavaScript source.\"}},\"required\":[\"code\"]}"
+    s.mcp_tools.push(McpTool { full: "codemode", tool: "codemode", description: CODEMODE_DESCRIPTION, schema: schema })
+}
+
+pub fn codemode_active(s: AppState) -> bool {
+    for t in s.mcp_tools {
+        if t.full == "codemode" { return true }
+    }
+    false
+}
+
+// How a declared tool that resolves to a value says so while codemode is on.
+pub fn script_call_note(name: str) -> str {
+    if name == "read" {
+        return "\n\nCodemode: `tools.read(args)` resolves to `string | { data: string; mimeType: string; note: string; type: \"image\"; }`."
+    }
+    if name != "bash" { return "" }
+    "\n\nCodemode: `tools.bash(args)` resolves to `{ output, truncated, full_output_path?, full_output_error?, exit_code, wall_time_seconds }`."
+}
+
+struct ScriptTool {
+    name: str,
+    json: str,
+}
+
+fn script_tool(name: str, description: str, schema: str, space: str, output: str) -> ScriptTool {
+    let json = "{\"name\":${json_string(name)},\"description\":${json_string(description)},\"schema\":$schema"
+    if !space.is_empty() { json.push(",\"namespace\":${json_string(space)}") }
+    if !output.is_empty() { json.push(",\"output\":$output") }
+    json.push("}")
+    ScriptTool { name: name.clone(), json }
+}
+
+fn script_tools(s: AppState) -> Vec<ScriptTool> {
+    let out: Vec<ScriptTool> = []
+    let builtin = builtin_tool_defs()
+    for n in ["read", "bash", "edit", "write", "grep", "find", "ls"] {
+        if !is_tool_enabled(s, n) { continue }
+        for d in builtin {
+            if d.name == n { out.push(script_tool(d.name, d.description, d.schema, "", if n == "bash" { BASH_RESULT } else if n == "read" { READ_RESULT } else { "" })) }
+        }
+    }
+    for t in s.mcp_tools {
+        if t.full == "codemode" || t.full == "tool_search" { continue }
+        let space = if t.server.is_empty() { "" } else { "mcp__${t.server.replace("-", "_")}" }
+        let result = if t.server.is_empty() { "" } else { "{\"type\":\"object\",\"properties\":{\"content\":{\"type\":\"array\",\"items\":true},\"structuredContent\":true,\"isError\":{\"type\":\"boolean\"}},\"required\":[\"content\"]}" }
+        out.push(script_tool(t.full, t.description, t.schema, space, result))
+    }
+    out
+}
+
+// The <codemode> system prompt section: what scripts can call beyond the declared tools.
+pub fn codemode_prompt(s: AppState) -> str {
+    if !codemode_active(s) { return "" }
+    let loose: Vec<str> = []
+    for t in s.mcp_tools {
+        if t.server.is_empty() && t.exposure == "codemode" { loose.push(t.full.replace("-", "_")) }
+    }
+    let names: Vec<str> = []
+    for server in s.mcp_servers_live {
+        if server.state != "connected" { continue }
+        let listed = false
+        for t in s.mcp_tools {
+            if t.server == server.name && t.exposure != "direct" { listed = true }
+        }
+        if listed { names.push(server.name.clone()) }
+    }
+    names.sort()
+    let lines: Vec<str> = []
+    if !loose.is_empty() { lines.push("Tools scripts can call: ${std.text.join(loose, ", ")}") }
+    if !names.is_empty() {
+        lines.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:")
+    }
+    let room = 4096u64 / (if names.is_empty() { 1 } else { names.len() })
+    for name in names {
+        for server in s.mcp_servers_live {
+            if server.name != name { continue }
+            let summary = cut_summary(server_summary(server), if room > 60 { room - 40 } else { 20 })
+            lines.push("- mcp__${name.replace("-", "_")}${if summary.is_empty() { "" } else { ": $summary" }}")
+        }
+    }
+    if lines.is_empty() { return "" }
+    "<codemode>\n${std.text.join(lines, "\n")}\n</codemode>"
+}
+
+pub fn run_codemode(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let res = ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: "", is_error: true }
+    let started = StdioProcSys.bc_now_ms()
+    match codemode_session(s, call, started) {
+        .Ok(done) => {
+            finish_script(mut res, done, seconds_since(started))
+            res
+        }
+        .Err(why) => {
+            res.output = "Script failed\nWall time ${seconds_since(started)} seconds\nOutput:\n\nScript error:\n$why"
+            res
+        }
+    }
+}
+
+fn seconds_since(started: i64) -> str needs { StdioProcSys } {
+    let ms = (StdioProcSys.bc_now_ms() - started).to_u64()
+    "${ms / 1000}.${(ms % 1000) / 100}"
+}
+
+// Save images and over-long output to files, and put the header on top.
+fn finish_script(mut res: ToolResult, done: std.json.Value, wall: str) needs { std.sys.Fs, std.sys.Process } {
+    // A script that never started (a bad options line) is a plain tool error.
+    let refused = json_str_field(done, "refused")
+    if !refused.is_empty() {
+        res.output = refused
+        return
+    }
+    let failed = json_bool_field(done, "failed") ?? false
+    let texts: Vec<str> = []
+    let images: Vec<str> = []
+    if done.get_view("done") is .Some(items) {
+        for i in 0..items.len() {
+            let .Some(item) = items.at_view(i) else { continue }
+            let v = item.to_owned()
+            if json_str_field(v, "type") != "image" {
+                texts.push(json_str_field(v, "text"))
+                continue
+            }
+            let mime = json_str_field(v, "mimeType")
+            let data = json_str_field(v, "data")
+            let extension = if mime == "image/jpeg" { ".jpg" } else { ".${mime.replace("image/", "")}" }
+            let path = save_base64(data, extension)
+            let pad: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+            texts.push("[Image saved to $path ($mime, ${format_size(data.len() / 4 * 3 - pad)})]")
+            images.push("$mime;$data")
+        }
+    }
+    if done.get_view("full") is .Some(full) {
+        if full.as_str() is .Some(all) {
+            let path = temp_file(".txt")
+            let _ = std.sys.write_text(path, all) catch { std.sys.IoError { .. } => () }
+            texts.push("\n[Full output: $path (read with offset/limit)]")
+        }
+    }
+    let header = "Script ${if failed { "failed" } else { "completed" }}\nWall time $wall seconds\nOutput:\n"
+    res.output = if texts.is_empty() { header } else { "$header\n${std.text.join(texts, "\n")}" }
+    res.is_error = failed
+    res.images = images
+    if done.get_view("store") is .Some(writes) {
+        let w = writes.to_owned()
+        if !(w is .Null) { res.store = std.json.encode<std.json.Value>(w) }
+    }
+}
+
+// What earlier scripts on this branch stored.
+fn stored_writes(s: AppState) -> str {
+    let out: Vec<str> = []
+    for m in branch_path(s.messages.view_of(), s.branch_head) {
+        let .Some(tr) = m.tool_result else { continue }
+        if !tr.store.is_empty() { out.push(tr.store.clone()) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn codemode_session(s: AppState, call: ToolCall, started: i64) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let args = std.json.Value.parse(call.args_json) catch { std.json.Bad { .. } => return .Err("arguments are not JSON") }
+    let code = json_str_field(args, "code")
+    if code.trim().is_empty() {
+        return .Err("Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {\"max_output_tokens\": 1000}`.")
+    }
+    let dir = if s.agent_dir.is_empty() { s.cwd.clone() } else { s.agent_dir.clone() }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let runner = std.path.join(dir, "blood-pi-codemode.mjs")
+    let _ = std.sys.write_text(runner, codemode_runner()) catch { std.sys.IoError { .. } => return .Err("could not write the runner") }
+    let argv: Vec<str> = ["deno", "run", "--quiet", "--no-prompt", "--no-remote", "--no-npm", "--no-config", "--no-lock", "--v8-flags=--max-old-space-size=256", runner]
+    let spawned: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv.view_of(), s.cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => return .Err(detail.clone()),
+    }
+    defer { let _ = stop_child(mut child, 9i32) }
+    let tools = script_tools(s)
+    let listed: Vec<str> = []
+    for t in tools { listed.push(t.json.clone()) }
+    let spaces: Vec<str> = []
+    for server in s.mcp_servers_live {
+        if server.state != "connected" { continue }
+        let summary = if server.description.is_empty() { server_summary(server) } else { server.description.clone() }
+        spaces.push("{\"name\":${json_string("mcp__${server.name.replace("-", "_")}")},\"description\":${json_string(summary)},\"instructions\":${json_string(server.instructions)}}")
+    }
+    let init = "{\"code\":${json_string(code)},\"tools\":[${std.text.join(listed, ",")}],\"namespaces\":[${std.text.join(spaces, ",")}],\"store\":${stored_writes(s)}}"
+    if !write_child_line(child, init) { return .Err("could not start the script") }
+    let idle: u64 = 0
+    let calls: u64 = 0
+    let deadline: i64 = 0
+    // Ten minutes without a message ends the script; tool time is not counted.
+    while idle < 6000 {
+        if deadline > 0i64 && StdioProcSys.bc_now_ms() - started >= deadline {
+            return .Err("Script timed out: Execution timed out after $deadline ms")
+        }
+        match read_child_line(mut child, 100i32) {
+            .Timeout => idle += 1,
+            .Eof => return .Err("the script stopped unexpectedly (a promise that never settles, or out of memory)"),
+            .Err { detail } => return .Err(detail.clone()),
+            .Line { text } => {
+                let msg = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("bad message from the script") }
+                if msg.get_view("done").is_some() || msg.get_view("refused").is_some() { return .Ok(msg.clone()) }
+                let limit = json_u64_field(msg, "deadline")
+                if limit > 0 {
+                    deadline = limit.to_i64()
+                    continue
+                }
+                let id = json_u64_field(msg, "id")
+                calls += 1
+                if calls > 200 { return .Err("the script made more than 200 tool calls") }
+                let op = json_str_field(msg, "model")
+                let reply = if !op.is_empty() {
+                    model_request(s, op, msg)
+                } else {
+                    script_call(s, call.id, calls, tools.view_of(), msg)
+                }
+                let answer = match reply {
+                    .Ok(value) => "{\"id\":$id,\"ok\":$value}",
+                    .Err(why) => "{\"id\":$id,\"error\":${json_string(why)}}",
+                }
+                if !write_child_line(child, answer) { return .Err("the script stopped reading") }
+                idle = 0
+            }
+        }
+    }
+    .Err("the script did not finish")
+}
+
+// One `tools.name(args)` call; the value a script receives, as JSON.
+fn script_call(s: AppState, parent: str, number: u64, tools: [ScriptTool], msg: std.json.Value) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
+    let name = json_str_field(msg, "call")
+    let allowed = false
+    for t in tools {
+        if t.name == name { allowed = true }
+    }
+    if !allowed { return .Err("tool '$name' is not available") }
+    let .Some(a) = msg.get_view("args") else { return .Err("missing arguments") }
+    let given = a.to_owned()
+    let inner = tool_call_from_json("$parent-$number", name, given)
+    for t in s.mcp_tools {
+        if t.full != name || !t.argv.is_empty() { continue }
+        let refused = extension_block_reason(s, inner)
+        if !refused.is_empty() { return .Err(refused) }
+        if t.server.is_empty() { return resource_payload(s, inner) }
+        return call_server_tool(s, t, std.json.encode<std.json.Value>(given.clone()))
+    }
+    if name == "bash" {
+        let refused = extension_block_reason(s, inner)
+        if !refused.is_empty() { return .Err(refused) }
+        return script_bash(tool_context(s), inner)
+    }
+    let res = run_tool(s, inner)
+    if res.is_error { return .Err(res.output.clone()) }
+    if name == "read" {
+        if res.images.len() > 0 {
+            let at = res.images[0].find(";") catch { NotFound { .. } => return .Ok(json_string(res.output)) }
+            let mime = res.images[0][0..at].clone()
+            let data = res.images[0][(at + 1)..res.images[0].len()].clone()
+            return .Ok("{\"type\":\"image\",\"data\":${json_string(data)},\"mimeType\":${json_string(mime)},\"note\":${json_string(res.output)}}")
+        }
+    }
+    .Ok(json_string(res.output))
+}

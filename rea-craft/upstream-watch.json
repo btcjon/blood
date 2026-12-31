@@ -1,0 +1,14 @@
+{
+  "repositories": {
+    "morluto/rea": {
+      "web_url": "https://github.com/morluto/rea",
+      "head": "ecf9411a867f8360f162fd909caee0c0b4104a00",
+      "checked_at": "2026-12-30T12:10:26Z"
+    },
+    "storytold/craft-anything": {
+      "web_url": "https://github.com/storytold/craft-anything",
+      "head": "6862b13236a1d76e51caa44f3ee2aae00bc0d15f",
+      "checked_at": "2026-12-30T12:10:26Z"
+    }
+  }
+}

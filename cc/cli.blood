@@ -1,0 +1,1495 @@
+namespace claude_code_blood
+
+pub const APP_VERSION: str = "0.2.0"
+
+/// Permission policy for mutating/exec tools (`Write`, `Edit`, `Bash`).
+@derive(Copy, Eq, Show)
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    Auto,
+    Manual,
+    DontAsk,
+    Plan,
+    BypassPermissions,
+}
+
+pub fn permission_mode_label(m: PermissionMode) -> str {
+    match m {
+        .Default => "default",
+        .AcceptEdits => "acceptEdits",
+        .Auto => "auto",
+        .Manual => "manual",
+        .DontAsk => "dontAsk",
+        .Plan => "plan",
+        .BypassPermissions => "bypassPermissions",
+    }
+}
+
+pub fn permission_mode_supported_http(m: PermissionMode) -> bool {
+    match m {
+        .Default => true,
+        .AcceptEdits => true,
+        .Manual => true,
+        .Plan => true,
+        .BypassPermissions => true,
+        .Auto => false,
+        .DontAsk => false,
+    }
+}
+
+pub fn parse_permission_mode(raw: str) -> Option<PermissionMode> {
+    let s = std.text.trim(raw)
+    if s == "default" {
+        return .Some(PermissionMode.Default)
+    }
+    if s == "acceptEdits" || s == "accept-edits" || s == "edits" {
+        return .Some(PermissionMode.AcceptEdits)
+    }
+    if s == "auto" {
+        return .Some(PermissionMode.Auto)
+    }
+    if s == "manual" {
+        return .Some(PermissionMode.Manual)
+    }
+    if s == "dontAsk" || s == "dont-ask" || s == "dontask" {
+        return .Some(PermissionMode.DontAsk)
+    }
+    if s == "plan" {
+        return .Some(PermissionMode.Plan)
+    }
+    if s == "bypassPermissions" || s == "bypass" || s == "yolo" {
+        return .Some(PermissionMode.BypassPermissions)
+    }
+    .None
+}
+
+/// Parsed command-line options matching Claude Code CLI conventions.
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub print_mode: bool,
+    pub prompt: str,
+    pub resume_id: str,
+    pub continue_last: bool,
+    pub model: str,
+    pub permission_mode: PermissionMode,
+    pub max_turns: u64,
+    pub max_turns_set: bool,
+    pub system_prompt: str,
+    pub append_system_prompt: str,
+    pub allowed_tools: Vec<str>,
+    pub disallowed_tools: Vec<str>,
+    pub add_dirs: Vec<str>,
+    pub settings: str,
+    pub setting_sources: str,
+    pub fallback_model: str,
+    pub effort: str,
+    pub autocompact: str,
+    pub session_name: str,
+    pub session_id: str,
+    pub no_session_persistence: bool,
+    pub mcp_configs: Vec<str>,
+    pub strict_mcp_config: bool,
+    pub agent: str,
+    pub agents: str,
+    pub plugin_dirs: Vec<str>,
+    pub max_budget_usd: str,
+    pub output_format: str,
+    pub input_format: str,
+    pub json_schema: str,
+    pub verbose: bool,
+    pub bare: bool,
+    pub restricted: bool,
+    pub safe_mode: bool,
+    pub disable_slash_commands: bool,
+    pub brief: bool,
+    pub worktree: bool,
+    pub worktree_name: str,
+    pub tmux_mode: str,
+    pub from_pr: bool,
+    pub from_pr_value: str,
+    pub chrome: bool,
+    pub no_chrome: bool,
+    pub backend_override: str,
+    pub show_help: bool,
+    pub show_version: bool,
+    pub error: str,
+}
+
+pub fn default_cli_options() -> CliOptions {
+    CliOptions {
+        print_mode: false,
+        prompt: "",
+        resume_id: "",
+        continue_last: false,
+        model: "",
+        permission_mode: PermissionMode.Default,
+        max_turns: 20u64,
+        max_turns_set: false,
+        system_prompt: "",
+        append_system_prompt: "",
+        allowed_tools: [],
+        disallowed_tools: [],
+        add_dirs: [],
+        settings: "",
+        setting_sources: "",
+        fallback_model: "",
+        effort: "",
+        autocompact: "",
+        session_name: "",
+        session_id: "",
+        no_session_persistence: false,
+        mcp_configs: [],
+        strict_mcp_config: false,
+        agent: "",
+        agents: "",
+        plugin_dirs: [],
+        max_budget_usd: "",
+        output_format: "",
+        input_format: "",
+        json_schema: "",
+        verbose: false,
+        bare: false,
+        restricted: false,
+        safe_mode: false,
+        disable_slash_commands: false,
+        brief: false,
+        worktree: false,
+        worktree_name: "",
+        tmux_mode: "",
+        from_pr: false,
+        from_pr_value: "",
+        chrome: false,
+        no_chrome: false,
+        backend_override: "",
+
+        show_help: false,
+        show_version: false,
+        error: "",
+    }
+}
+
+pub fn validate_effort_level(raw: str) -> bool {
+    let lv = std.text.trim(raw).lower()
+    lv == "low" || lv == "medium" || lv == "high" || lv == "xhigh" || lv == "max"
+}
+
+pub fn validate_positive_decimal(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n = s.len()
+    let dots: u64 = 0u64
+    let digits: u64 = 0u64
+    let has_nonzero = false
+    while i < n {
+        let ch = s.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            digits = digits + 1u64
+            if ch != 48u8 {
+                has_nonzero = true
+            }
+        } else if ch == 46u8 {
+            dots = dots + 1u64
+            if dots > 1u64 {
+                return false
+            }
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    digits > 0u64 && has_nonzero
+}
+
+pub fn validate_setting_sources(raw: str) -> bool {
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i <= n {
+        let is_sep = if i == n { true } else { trimmed.byte(i) == 44u8 }
+        if is_sep {
+            let part = std.text.trim(trimmed[start..i])
+            if part != "user" && part != "project" && part != "local" {
+                return false
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliOptions {
+    let opts = default_cli_options()
+    let prompt_parts: Vec<str> = []
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args.get_view(i) ?? ""
+        if arg == "-h" || arg == "--help" {
+            opts.show_help = true
+            return opts
+        }
+        if arg == "-v" || arg == "--version" {
+            opts.show_version = true
+            return opts
+        }
+        if arg == "-p" || arg == "--print" {
+            opts.print_mode = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "-c" || arg == "--continue" {
+            opts.continue_last = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "-r" || arg == "--resume" {
+            if i + 1u64 >= n {
+                opts.error = "Missing session ID after ${arg}"
+                return opts
+            }
+            opts.resume_id = (args.get_view(i + 1u64) ?? "").to_owned()
+            i = i + 2u64
+            continue
+        }
+        if arg == "--model" {
+            if i + 1u64 >= n {
+                opts.error = "Missing model name after --model"
+                return opts
+            }
+            opts.model = (args.get_view(i + 1u64) ?? "").to_owned()
+            i = i + 2u64
+            continue
+        }
+        if arg == "--permission-mode" {
+            if i + 1u64 >= n {
+                opts.error = "Missing mode after --permission-mode (default|acceptEdits|auto|manual|dontAsk|plan|bypassPermissions)"
+                return opts
+            }
+            let raw = args.get_view(i + 1u64) ?? ""
+            match parse_permission_mode(raw) {
+                .Some(pm) => opts.permission_mode = pm,
+                .None => {
+                    opts.error = "Unknown permission mode: ${raw}"
+                    return opts
+                },
+            }
+            i = i + 2u64
+            continue
+        }
+        if arg == "--max-turns" {
+            if i + 1u64 >= n {
+                opts.error = "Missing number after --max-turns"
+                return opts
+            }
+            let raw = args.get_view(i + 1u64) ?? ""
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => {
+                    opts.error = "Invalid integer for --max-turns: ${raw}"
+                    return opts
+                },
+                std.Overflow { .. } => {
+                    opts.error = "Value too large for --max-turns: ${raw}"
+                    return opts
+                },
+            }
+            if parsed == 0u64 {
+                opts.error = "--max-turns must be at least 1"
+                return opts
+            }
+            opts.max_turns = parsed
+            opts.max_turns_set = true
+            i = i + 2u64
+            continue
+        }
+        if arg == "--system-prompt" {
+            if i + 1u64 >= n {
+                opts.error = "Missing text after --system-prompt"
+                return opts
+            }
+            opts.system_prompt = (args.get_view(i + 1u64) ?? "").to_owned()
+            i = i + 2u64
+            continue
+        }
+        if arg == "--append-system-prompt" {
+            if i + 1u64 >= n {
+                opts.error = "Missing text after --append-system-prompt"
+                return opts
+            }
+            opts.append_system_prompt = (args.get_view(i + 1u64) ?? "").to_owned()
+            i = i + 2u64
+            continue
+        }
+        if arg == "--allowedTools" || arg == "--allowed-tools" {
+            if i + 1u64 >= n {
+                opts.error = "Missing tool list after ${arg}"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty tool list after ${arg}"
+                return opts
+            }
+            opts.allowed_tools.push(val)
+            i = i + 2u64
+            continue
+        }
+        if arg == "--disallowedTools" || arg == "--disallowed-tools" {
+            if i + 1u64 >= n {
+                opts.error = "Missing tool list after ${arg}"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty tool list after ${arg}"
+                return opts
+            }
+            opts.disallowed_tools.push(val)
+            i = i + 2u64
+            continue
+        }
+        if arg == "--add-dir" {
+            if i + 1u64 >= n {
+                opts.error = "Missing directory path after --add-dir"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty directory path after --add-dir"
+                return opts
+            }
+            opts.add_dirs.push(val)
+            i = i + 2u64
+            continue
+        }
+        if arg == "--settings" {
+            if i + 1u64 >= n {
+                opts.error = "Missing file path or JSON after --settings"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty value after --settings"
+                return opts
+            }
+            opts.settings = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--setting-sources" {
+            if i + 1u64 >= n {
+                opts.error = "Missing sources after --setting-sources (user,project,local)"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if !validate_setting_sources(val) {
+                opts.error = "Invalid --setting-sources '${val}' (expected comma-separated: user, project, local)"
+                return opts
+            }
+            opts.setting_sources = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--fallback-model" {
+            if i + 1u64 >= n {
+                opts.error = "Missing model list after --fallback-model"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty model list after --fallback-model"
+                return opts
+            }
+            opts.fallback_model = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--effort" {
+            if i + 1u64 >= n {
+                opts.error = "Missing level after --effort (low|medium|high|xhigh|max)"
+                return opts
+            }
+            let val = std.text.trim(args.get_view(i + 1u64) ?? "").lower()
+            if !validate_effort_level(val) {
+                opts.error = "Invalid --effort '${val}' (expected low, medium, high, xhigh, or max)"
+                return opts
+            }
+            opts.effort = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--autocompact" {
+            if i + 1u64 >= n {
+                opts.error = "Missing value after --autocompact (auto|<tokens>)"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty value after --autocompact (expected auto or token count)"
+                return opts
+            }
+            opts.autocompact = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "-n" || arg == "--name" {
+            if i + 1u64 >= n {
+                opts.error = "Missing display name after ${arg}"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty display name after ${arg}"
+                return opts
+            }
+            opts.session_name = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--session-id" {
+            if i + 1u64 >= n {
+                opts.error = "Missing UUID after --session-id"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty UUID after --session-id"
+                return opts
+            }
+            opts.session_id = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--no-session-persistence" {
+            opts.no_session_persistence = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--mcp-config" {
+            if i + 1u64 >= n {
+                opts.error = "Missing file path or JSON after --mcp-config"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty value after --mcp-config"
+                return opts
+            }
+            opts.mcp_configs.push(val)
+            i = i + 2u64
+            continue
+        }
+        if arg == "--strict-mcp-config" {
+            opts.strict_mcp_config = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--agent" {
+            if i + 1u64 >= n {
+                opts.error = "Missing agent name after --agent"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty value after --agent"
+                return opts
+            }
+            opts.agent = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--agents" {
+            if i + 1u64 >= n {
+                opts.error = "Missing JSON or file path after --agents"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty value after --agents"
+                return opts
+            }
+            opts.agents = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--plugin-dir" {
+            if i + 1u64 >= n {
+                opts.error = "Missing directory path after --plugin-dir"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty directory path after --plugin-dir"
+                return opts
+            }
+            opts.plugin_dirs.push(val)
+            i = i + 2u64
+            continue
+        }
+        if arg == "--max-budget-usd" {
+            if i + 1u64 >= n {
+                opts.error = "Missing dollar amount after --max-budget-usd"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if !validate_positive_decimal(val) {
+                opts.error = "Invalid --max-budget-usd '${val}' (expected positive decimal amount, e.g. 1.50)"
+                return opts
+            }
+            opts.max_budget_usd = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--output-format" {
+            if i + 1u64 >= n {
+                opts.error = "Missing format after --output-format (text|json|stream-json)"
+                return opts
+            }
+            let val = std.text.trim(args.get_view(i + 1u64) ?? "").lower()
+            if val != "text" && val != "json" && val != "stream-json" {
+                opts.error = "Invalid --output-format '${val}' (expected text, json, or stream-json)"
+                return opts
+            }
+            opts.output_format = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--input-format" {
+            if i + 1u64 >= n {
+                opts.error = "Missing format after --input-format (text|stream-json)"
+                return opts
+            }
+            let val = std.text.trim(args.get_view(i + 1u64) ?? "").lower()
+            if val != "text" && val != "stream-json" {
+                opts.error = "Invalid --input-format '${val}' (expected text or stream-json)"
+                return opts
+            }
+            opts.input_format = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--json-schema" {
+            if i + 1u64 >= n {
+                opts.error = "Missing JSON schema after --json-schema"
+                return opts
+            }
+            let val = (args.get_view(i + 1u64) ?? "").to_owned()
+            if std.text.trim(val).is_empty() {
+                opts.error = "Empty value after --json-schema"
+                return opts
+            }
+            opts.json_schema = val
+            i = i + 2u64
+            continue
+        }
+        if arg == "--verbose" {
+            opts.verbose = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--bare" {
+            opts.bare = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--restricted" {
+            opts.restricted = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--safe-mode" {
+            opts.safe_mode = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--disable-slash-commands" {
+            opts.disable_slash_commands = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--brief" {
+            opts.brief = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "-w" || arg == "--worktree" {
+            opts.worktree = true
+            if i + 1u64 < n {
+                let next = args.get_view(i + 1u64) ?? ""
+                if !next.is_empty() && !std.text.starts_with(next, "-") {
+                    opts.worktree_name = next.to_owned()
+                    i = i + 2u64
+                    continue
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if arg == "--tmux" {
+            opts.tmux_mode = "default"
+            i = i + 1u64
+            continue
+        }
+        if arg == "--tmux=classic" {
+            opts.tmux_mode = "classic"
+            i = i + 1u64
+            continue
+        }
+        if arg == "--from-pr" {
+            opts.from_pr = true
+            if i + 1u64 < n {
+                let next = args.get_view(i + 1u64) ?? ""
+                if !next.is_empty() && !std.text.starts_with(next, "-") {
+                    opts.from_pr_value = next.to_owned()
+                    i = i + 2u64
+                    continue
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if arg == "--chrome" {
+            opts.chrome = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--no-chrome" {
+            opts.no_chrome = true
+            i = i + 1u64
+            continue
+        }
+        if arg == "--backend" {
+            if i + 1u64 >= n {
+                opts.error = "Missing backend after --backend (cli|http)"
+                return opts
+            }
+            let raw = args.get_view(i + 1u64) ?? ""
+            if raw != "cli" && raw != "http" {
+                opts.error = "Unknown backend: ${raw} (expected cli or http)"
+                return opts
+            }
+            opts.backend_override = raw.to_owned()
+            i = i + 2u64
+            continue
+        }
+        if std.text.starts_with(arg, "-") {
+            opts.error = "Unknown flag: ${arg} (run with --help for usage)"
+            return opts
+        }
+        prompt_parts.push(arg.to_owned())
+        i = i + 1u64
+    }
+    if !prompt_parts.is_empty() {
+        opts.prompt = std.text.join(prompt_parts, " ")
+    }
+    opts
+}
+
+/// Single source of truth for slash commands used by autocomplete, `/help`, `--help`, and dispatch.
+/// Pinned against official Claude Code 2.1.358 CLI and interactive command reference.
+@derive(Eq, Show)
+pub struct SlashCommandSpec {
+    pub name: str,
+    pub aliases: str,
+    pub args: str,
+    pub summary: str,
+    /// `"local"` | `"cli-sub"` | `"cli-handoff"` | `"official-tui"`
+    pub availability: str,
+}
+
+pub fn slash_command_registry() -> Vec<SlashCommandSpec> {
+    [
+        SlashCommandSpec { name: "/help", aliases: "/h", args: "", summary: "Show commands and keybindings", availability: "local" },
+        SlashCommandSpec { name: "/auth", aliases: "", args: "", summary: "Show account status via `claude auth status --text`", availability: "cli-sub" },
+        SlashCommandSpec { name: "/login", aliases: "", args: "[claudeai|console|sso]", summary: "Check status then run official `claude auth login`", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/logout", aliases: "", args: "", summary: "Run official `claude auth logout` in restored terminal", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/status", aliases: "", args: "", summary: "Show backend, model, session, effort, dirs, and auth status", availability: "cli-sub" },
+        SlashCommandSpec { name: "/model", aliases: "", args: "[name]", summary: "Show or switch active model", availability: "local" },
+        SlashCommandSpec { name: "/effort", aliases: "", args: "[low|medium|high|xhigh|max]", summary: "Show or set reasoning effort (`--effort`)", availability: "local" },
+        SlashCommandSpec { name: "/permissions", aliases: "/mode,/allowed-tools", args: "[mode]", summary: "Show or set permission mode (default|acceptEdits|auto|manual|dontAsk|plan|bypassPermissions)", availability: "local" },
+        SlashCommandSpec { name: "/plan", aliases: "", args: "", summary: "Switch to plan permission mode (`--permission-mode plan`)", availability: "local" },
+        SlashCommandSpec { name: "/theme", aliases: "", args: "[dark|light]", summary: "Switch local blood-cc TUI theme (dark|light)", availability: "local" },
+        SlashCommandSpec { name: "/resume", aliases: "/continue", args: "[id]", summary: "Open local session picker or switch to session ID", availability: "local" },
+        SlashCommandSpec { name: "/rename", aliases: "", args: "<name>", summary: "Rename session (forwarded to official CLI in `-p` mode)", availability: "cli-sub" },
+        SlashCommandSpec { name: "/branch", aliases: "/fork", args: "[name]", summary: "Fork session on next turn (`--fork-session`)", availability: "local" },
+        SlashCommandSpec { name: "/add-dir", aliases: "", args: "<path>", summary: "Add working directory (`--add-dir`)", availability: "local" },
+        SlashCommandSpec { name: "/clear", aliases: "/reset,/new", args: "", summary: "Clear transcript and start a fresh session", availability: "local" },
+        SlashCommandSpec { name: "/compact", aliases: "", args: "[focus]", summary: "Hand off to official interactive CLI to run semantic /compact", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/autocompact", aliases: "", args: "[auto|tokens]", summary: "Set official CLI `--autocompact` threshold (auto or >=100k tokens)", availability: "local" },
+        SlashCommandSpec { name: "/trim-view", aliases: "", args: "", summary: "Trim older visible transcript entries (view-only)", availability: "local" },
+        SlashCommandSpec { name: "/context", aliases: "", args: "", summary: "Show active transcript and workspace context stats", availability: "local" },
+        SlashCommandSpec { name: "/memory", aliases: "", args: "[open]", summary: "Inspect workspace CLAUDE.md instructions (read-only; `open` hands off)", availability: "local" },
+        SlashCommandSpec { name: "/skills", aliases: "", args: "[open]", summary: "List workspace and user skills/commands (read-only; `open` hands off)", availability: "local" },
+        SlashCommandSpec { name: "/hooks", aliases: "", args: "[open]", summary: "Inspect configured hooks in settings.json (read-only; `open` hands off)", availability: "local" },
+        SlashCommandSpec { name: "/init", aliases: "", args: "", summary: "Create or overwrite starter CLAUDE.md (with confirmation)", availability: "local" },
+        SlashCommandSpec { name: "/rewind", aliases: "", args: "[local|open]", summary: "Official checkpoint rewind handoff, or `local` to pop last exchange", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/cost", aliases: "/usage", args: "", summary: "Show cumulative token usage and cost", availability: "local" },
+        SlashCommandSpec { name: "/diff", aliases: "", args: "[stat|patch|staged|head|status]", summary: "Inspect local git diff and working-tree review views", availability: "local" },
+        SlashCommandSpec { name: "/backend", aliases: "", args: "[cli|http]", summary: "Switch between official CLI and direct API backend", availability: "local" },
+        SlashCommandSpec { name: "/mcp", aliases: "", args: "[list|get|add|add-json|remove|login|logout|reset-project-choices|serve|open]", summary: "Manage MCP servers via `claude mcp`", availability: "cli-sub" },
+        SlashCommandSpec { name: "/plugin", aliases: "/plugins", args: "[list|details|configure|enable|disable|install|uninstall|update|validate|marketplace|prune|eval|init|test|tag]", summary: "Manage plugins via `claude plugin`", availability: "cli-sub" },
+        SlashCommandSpec { name: "/agents", aliases: "", args: "[--all|open]", summary: "List background agents via `claude agents --json`", availability: "cli-sub" },
+        SlashCommandSpec { name: "/logs", aliases: "", args: "<id>", summary: "Show background session logs (`claude logs`)", availability: "cli-sub" },
+        SlashCommandSpec { name: "/stop", aliases: "/kill", args: "<id>", summary: "Stop a background session (`claude stop`)", availability: "cli-sub" },
+        SlashCommandSpec { name: "/rm", aliases: "", args: "<id>", summary: "Remove a background session (`claude rm`)", availability: "cli-sub" },
+        SlashCommandSpec { name: "/attach", aliases: "", args: "<id>", summary: "Attach to a background session (`claude attach`)", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/doctor", aliases: "", args: "", summary: "Run official `claude doctor` health check", availability: "cli-sub" },
+        SlashCommandSpec { name: "/update", aliases: "/upgrade", args: "", summary: "Run official `claude update` in restored terminal", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/handoff", aliases: "", args: "", summary: "Open unmodified official `claude` TUI with session continuity", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/config", aliases: "/settings", args: "[open]", summary: "Inspect active runtime & .claude/settings*.json (read-only; `open` hands off)", availability: "local" },
+        SlashCommandSpec { name: "/code-review", aliases: "/review", args: "[stat|staged|head|patch|open]", summary: "Local git diff review summary (pass `open` for official AI review)", availability: "local" },
+        SlashCommandSpec { name: "/security-review", aliases: "", args: "[open]", summary: "Security review workflow (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/batch", aliases: "", args: "[open]", summary: "Parallel worktree batch (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/vim", aliases: "", args: "[on|off|open]", summary: "Toggle local Vim modal prompt editing (or `open` for official TUI)", availability: "local" },
+        SlashCommandSpec { name: "/ide", aliases: "", args: "[open]", summary: "Launch official `claude --ide` with session continuity", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/remote-control", aliases: "/rc", args: "[open]", summary: "Remote control (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/keybindings", aliases: "", args: "[open]", summary: "Inspect .claude/keybindings.json and active blood-cc keys (read-only)", availability: "local" },
+        SlashCommandSpec { name: "/export", aliases: "", args: "[filename]", summary: "Export current transcript as plain text (refuses overwrite)", availability: "local" },
+        SlashCommandSpec { name: "/cd", aliases: "", args: "<path>", summary: "Change active working directory for this session", availability: "local" },
+        SlashCommandSpec { name: "/tasks", aliases: "", args: "", summary: "List background tasks/agents via `claude agents --json`", availability: "cli-sub" },
+        SlashCommandSpec { name: "/reload-skills", aliases: "", args: "", summary: "Re-scan project and user skill/command directories", availability: "local" },
+        SlashCommandSpec { name: "/btw", aliases: "", args: "<question>|open", summary: "Ask ephemeral side question via `--fork-session` without mutating active session", availability: "cli-sub" },
+        SlashCommandSpec { name: "/copy", aliases: "", args: "[N|open]", summary: "Copy latest (or Nth-recent) assistant reply to Mac clipboard via pbcopy", availability: "local" },
+        SlashCommandSpec { name: "/focus", aliases: "", args: "[on|off|toggle|open]", summary: "Toggle distraction-free focus view (hides hints & tightens chrome)", availability: "local" },
+        SlashCommandSpec { name: "/recap", aliases: "", args: "[open]", summary: "Show local factual session recap (or `open` for official AI recap)", availability: "local" },
+        SlashCommandSpec { name: "/fast", aliases: "", args: "[open]", summary: "Toggle fast mode (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/color", aliases: "", args: "[accent|green|amber|rose|blue|muted|open]", summary: "Set independent blood-cc accent color for prompt & borders", availability: "local" },
+        SlashCommandSpec { name: "/changelog", aliases: "/release-notes", args: "[open]", summary: "Browse release notes (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/debug", aliases: "", args: "[filter|open]", summary: "Launch official `claude --debug` with session continuity", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/feedback", aliases: "/bug,/share", args: "[open]", summary: "Feedback/bug report dialog (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/insights", aliases: "", args: "[open]", summary: "Session insights HTML report (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/output-style", aliases: "", args: "[concise|explanatory|detailed|default|open]", summary: "Set response style prompt instruction (`--append-system-prompt`)", availability: "local" },
+        SlashCommandSpec { name: "/reload-plugins", aliases: "", args: "[open]", summary: "Hand off to official `claude` to reload plugins (no headless reload in 2.1.358; use `/plugin list` to inspect)", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/desktop", aliases: "/app", args: "[open]", summary: "Open active session in Claude Desktop (`claude --desktop`)", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/teleport", aliases: "", args: "[session|open]", summary: "Resume teleport session via official `claude --teleport`", availability: "cli-handoff" },
+        SlashCommandSpec { name: "/background", aliases: "/bg", args: "[open]", summary: "Start/continue session in background (`claude --bg`)", availability: "cli-sub" },
+        SlashCommandSpec { name: "/goal", aliases: "", args: "[open]", summary: "Multi-turn goal tracking (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/list-agents", aliases: "/peers", args: "[--all|open]", summary: "List peer/background agents via `claude agents --json`", availability: "cli-sub" },
+        SlashCommandSpec { name: "/notifications", aliases: "", args: "[on|off|toggle|open]", summary: "Toggle local terminal bell on turn done / permission request", availability: "local" },
+        SlashCommandSpec { name: "/privacy-settings", aliases: "", args: "[open]", summary: "Privacy settings (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/rate-limit-options", aliases: "", args: "[open]", summary: "Rate-limit wait/options menu (native official TUI; pass `open` to hand off)", availability: "official-tui" },
+        SlashCommandSpec { name: "/exit", aliases: "/quit,/q", args: "", summary: "Exit blood-cc", availability: "local" },
+    ]
+}
+
+priv fn alias_matches_prefix(aliases: str, query: str) -> bool {
+    if aliases.is_empty() {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = aliases.len()
+    while i <= n {
+        let is_sep = if i == n { true } else { aliases.byte(i) == 44u8 }
+        if is_sep {
+            let part = std.text.trim(aliases[start..i])
+            if std.text.starts_with(part, query) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn alias_matches_exact(aliases: str, head: str) -> bool {
+    if aliases.is_empty() {
+        return false
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = aliases.len()
+    while i <= n {
+        let is_sep = if i == n { true } else { aliases.byte(i) == 44u8 }
+        if is_sep {
+            let part = std.text.trim(aliases[start..i])
+            if part == head {
+                return true
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Filter the slash command registry for the interactive autocomplete menu.
+pub fn filter_slash_commands(raw_input: str) -> Vec<SlashCommandSpec> {
+    let trimmed = std.text.trim(raw_input)
+    let out: Vec<SlashCommandSpec> = []
+    if !std.text.starts_with(trimmed, "/") {
+        return out
+    }
+    let has_space = false
+    let bi: u64 = 0u64
+    let bn = trimmed.len()
+    while bi < bn {
+        let ch = trimmed.byte(bi)
+        if ch == 32u8 || ch == 9u8 {
+            has_space = true
+            break
+        }
+        bi = bi + 1u64
+    }
+    if has_space {
+        return out
+    }
+    let query = trimmed.lower()
+    let reg = slash_command_registry()
+    let i: u64 = 0u64
+    let n = reg.len()
+    while i < n {
+        match reg.get_view(i) {
+            .Some(spec) => {
+                if query == "/" || std.text.starts_with(spec.name, query) || alias_matches_prefix(spec.aliases, query) {
+                    out.push(SlashCommandSpec {
+                        name: spec.name.clone(),
+                        aliases: spec.aliases.clone(),
+                        args: spec.args.clone(),
+                        summary: spec.summary.clone(),
+                        availability: spec.availability.clone(),
+                    })
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn format_slash_help_lines() -> Vec<str> {
+    let lines: Vec<str> = []
+    let reg = slash_command_registry()
+    let i: u64 = 0u64
+    let n = reg.len()
+    while i < n {
+        match reg.get_view(i) {
+            .Some(spec) => {
+                let tag = if spec.availability == "official-tui" {
+                    " [official TUI]"
+                } else if spec.availability == "cli-handoff" {
+                    " [official handoff]"
+                } else if spec.availability == "cli-sub" {
+                    " [official CLI]"
+                } else {
+                    ""
+                }
+                let lhs = if spec.args.is_empty() {
+                    spec.name.clone()
+                } else {
+                    "${spec.name} ${spec.args}"
+                }
+                lines.push("  ${lhs}  —  ${spec.summary}${tag}")
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    lines
+}
+
+pub fn help_text() -> str {
+    let out = "blood-cc ${APP_VERSION} - Independent Blood client compatible with official Claude Code CLI & Anthropic Messages API
+
+"
+    out.push("USAGE:
+")
+    out.push("  claude_code_blood [OPTIONS] [PROMPT]
+
+")
+    out.push("OPTIONS:
+")
+    out.push("  -p, --print                Run one-shot non-interactive prompt (reads stdin if piped)
+")
+    out.push("  -c, --continue             Resume the most recent session in this directory
+")
+    out.push("  -r, --resume <id>          Resume a specific session ID
+")
+    out.push("      --model <name>         Set model (default: claude-sonnet-5-6)
+")
+    out.push("      --fallback-model <m>   Fallback models on CLI backend only (comma-separated)
+")
+    out.push("      --allowedTools <tools> Tool allowlist on CLI backend only (alias: --allowed-tools)
+")
+    out.push("      --disallowedTools <t>  Tool denylist on CLI backend only (alias: --disallowed-tools)
+")
+    out.push("      --add-dir <dir>        Extra accessible directory on CLI backend only (repeatable)
+")
+    out.push("      --settings <file|json> Settings file or JSON string on CLI backend only
+")
+    out.push("      --setting-sources <s>  Sources on CLI backend only (user,project,local)
+")
+    out.push("      --effort <level>       Effort on CLI backend only (low|medium|high|xhigh|max)
+")
+    out.push("      --autocompact <v>      Auto-compact window on CLI backend only (auto|<tokens>)
+")
+    out.push("  -n, --name <name>          Session display name on CLI backend only
+")
+    out.push("      --session-id <uuid>    Specific session UUID on CLI backend only
+")
+    out.push("      --no-session-persistence Don't persist session to disk (CLI backend only)
+")
+    out.push("      --mcp-config <c>       MCP config file or JSON on CLI backend only (repeatable)
+")
+    out.push("      --strict-mcp-config    Only use --mcp-config servers (CLI backend only)
+")
+    out.push("      --agent <name>         Default agent name on CLI backend only
+")
+    out.push("      --agents <json|file>   Inline/file agent definitions on CLI backend only
+")
+    out.push("      --plugin-dir <dir>     Extra plugin directory on CLI backend only (repeatable)
+")
+    out.push("      --max-budget-usd <amt> Max spend in USD on CLI backend only (--print)
+")
+    out.push("      --output-format <f>    Output format on CLI backend only (text|json|stream-json)
+")
+    out.push("      --input-format <f>     Input format on CLI backend only (text|stream-json)
+")
+    out.push("      --json-schema <schema> JSON schema for structured output (CLI backend only)
+")
+    out.push("      --verbose              Enable verbose mode (CLI backend only)
+")
+    out.push("      --bare                 Minimal startup without hooks/skills/auto-memory (CLI only)
+")
+    out.push("      --restricted           Restricted mode (CLI backend only)
+")
+    out.push("      --safe-mode            Safe mode (CLI backend only)
+")
+    out.push("      --disable-slash-commands Disable slash commands (CLI backend only)
+")
+    out.push("      --brief                Enable brief output mode (CLI backend only)
+")
+    out.push("  -w, --worktree [name]      Create git worktree for session (CLI backend only)
+")
+    out.push("      --tmux[=classic]       Create tmux session for --worktree (CLI backend only)
+")
+    out.push("      --from-pr [value]      Resume session linked to a PR (CLI backend only)
+")
+    out.push("      --chrome / --no-chrome Toggle Claude in Chrome (CLI backend only)
+")
+    out.push("      --permission-mode <m>  default | acceptEdits | auto | manual | dontAsk | plan | bypassPermissions
+")
+    out.push("      --max-turns <n>        Max agentic tool turns in HTTP mode only (default: 20)
+")
+    out.push("      --system-prompt <text> Replace the default system prompt for the session
+")
+    out.push("      --append-system-prompt <text> Append text to the end of the default system prompt
+")
+    out.push("      --backend <cli|http>   Force official claude CLI or direct HTTP/TLS API
+")
+    out.push("  -v, --version              Print version and exit
+")
+    out.push("  -h, --help                 Print this help and exit
+
+")
+    out.push("INTERACTIVE SLASH COMMANDS (type / for autocomplete menu):
+")
+    let cmd_lines = format_slash_help_lines()
+    let i: u64 = 0u64
+    let n = cmd_lines.len()
+    while i < n {
+        match cmd_lines.get_view(i) {
+            .Some(line) => {
+                out.push(line)
+                out.push("
+")
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    out.push("
+COMPLIANCE:
+")
+    out.push("  Subscription path invokes the unmodified official `claude` executable directly.
+")
+    out.push("  Sign in through Anthropic's flow; blood-cc never reads or stores Claude.ai tokens.
+")
+    out.push("  Direct API path requires an explicit ANTHROPIC_API_KEY (default: api.anthropic.com).
+")
+    out.push("  See: https://code.claude.com/docs/en/legal-and-compliance
+")
+    out
+}
+
+/// Interactive slash commands accepted by the TUI prompt input.
+@derive(Eq, Show)
+pub enum SlashCmd {
+    Help,
+    Auth,
+    Login { method: str },
+    Logout,
+    Clear,
+    Resume { id: str },
+    Rename { name: str },
+    Branch { name: str },
+    AddDir { path: str },
+    Effort { level: str },
+    Model { name: str },
+    Mode { raw: str },
+    Plan,
+    Theme { name: str },
+    Backend { raw: str },
+    Status,
+    Cost,
+    Context,
+    Memory { open: bool },
+    Skills { open: bool },
+    Hooks { open: bool },
+    Init,
+    Rewind { mode: str },
+    Diff { mode: str },
+    Vim { arg: str },
+    Keybindings { open: bool },
+    Export { filename: str },
+    Cd { path: str },
+    Tasks,
+    ReloadSkills,
+    Copy { arg: str },
+    Color { name: str },
+    Focus { arg: str },
+    Recap { open: bool },
+    Config { open: bool },
+    OutputStyle { style: str },
+    CodeReview { mode: str },
+    Notifications { arg: str },
+    ReloadPlugins { open: bool },
+    Btw { question: str },
+    Background { open: bool },
+    ListAgents { rest: str },
+    Ide { open: bool },
+    Debug { filter: str },
+    Desktop { open: bool },
+    Teleport { session: str },
+    Compact { focus: str },
+    Autocompact { value: str },
+    TrimView,
+    Mcp { rest: str },
+    Plugin { rest: str },
+    Agents { rest: str },
+    Logs { id: str },
+    Stop { id: str },
+    Rm { id: str },
+    Attach { id: str },
+    Doctor,
+    Update,
+    Handoff,
+    OfficialTuiOnly { name: str, open: bool },
+    Quit,
+    Unknown { cmd: str },
+}
+
+pub fn parse_slash_command(input: str) -> Option<SlashCmd> {
+    let trimmed = std.text.trim(input)
+    if !std.text.starts_with(trimmed, "/") {
+        return .None
+    }
+    let parts = std.text.split_whitespace(trimmed)
+    if parts.is_empty() {
+        return .None
+    }
+    let head = (parts.get_view(0u64) ?? "").lower()
+    let arg = if parts.len() > 1u64 {
+        (parts.get_view(1u64) ?? "").to_owned()
+    } else {
+        ""
+    }
+    let rest_parts: Vec<str> = []
+    let ri: u64 = 1u64
+    while ri < parts.len() {
+        rest_parts.push((parts.get_view(ri) ?? "").to_owned())
+        ri = ri + 1u64
+    }
+    let rest = std.text.join(rest_parts, " ")
+
+    if head == "/help" || head == "/h" {
+        return .Some(SlashCmd.Help)
+    }
+    if head == "/auth" {
+        return .Some(SlashCmd.Auth)
+    }
+    if head == "/login" {
+        return .Some(SlashCmd.Login { method: arg })
+    }
+    if head == "/logout" {
+        return .Some(SlashCmd.Logout)
+    }
+    if head == "/clear" || head == "/reset" || head == "/new" {
+        return .Some(SlashCmd.Clear)
+    }
+    if head == "/resume" || head == "/continue" {
+        return .Some(SlashCmd.Resume { id: arg })
+    }
+    if head == "/rename" {
+        return .Some(SlashCmd.Rename { name: rest })
+    }
+    if head == "/branch" || head == "/fork" {
+        return .Some(SlashCmd.Branch { name: rest })
+    }
+    if head == "/add-dir" {
+        return .Some(SlashCmd.AddDir { path: rest })
+    }
+    if head == "/effort" {
+        return .Some(SlashCmd.Effort { level: arg })
+    }
+    if head == "/model" {
+        return .Some(SlashCmd.Model { name: arg })
+    }
+    if head == "/mode" || head == "/permissions" || head == "/allowed-tools" {
+        return .Some(SlashCmd.Mode { raw: arg })
+    }
+    if head == "/plan" {
+        return .Some(SlashCmd.Plan)
+    }
+    if head == "/theme" {
+        return .Some(SlashCmd.Theme { name: arg })
+    }
+    if head == "/backend" {
+        return .Some(SlashCmd.Backend { raw: arg })
+    }
+    if head == "/status" {
+        return .Some(SlashCmd.Status)
+    }
+    if head == "/cost" || head == "/usage" {
+        return .Some(SlashCmd.Cost)
+    }
+    if head == "/context" {
+        return .Some(SlashCmd.Context)
+    }
+    if head == "/memory" {
+        return .Some(SlashCmd.Memory { open: arg.lower() == "open" })
+    }
+    if head == "/skills" {
+        return .Some(SlashCmd.Skills { open: arg.lower() == "open" })
+    }
+    if head == "/hooks" {
+        return .Some(SlashCmd.Hooks { open: arg.lower() == "open" })
+    }
+    if head == "/init" {
+        return .Some(SlashCmd.Init)
+    }
+    if head == "/rewind" {
+        return .Some(SlashCmd.Rewind { mode: arg })
+    }
+    if head == "/diff" {
+        return .Some(SlashCmd.Diff { mode: arg })
+    }
+    if head == "/vim" {
+        return .Some(SlashCmd.Vim { arg: arg })
+    }
+    if head == "/keybindings" {
+        return .Some(SlashCmd.Keybindings { open: arg.lower() == "open" })
+    }
+    if head == "/export" {
+        return .Some(SlashCmd.Export { filename: rest })
+    }
+    if head == "/cd" {
+        return .Some(SlashCmd.Cd { path: rest })
+    }
+    if head == "/tasks" {
+        return .Some(SlashCmd.Tasks)
+    }
+    if head == "/reload-skills" {
+        return .Some(SlashCmd.ReloadSkills)
+    }
+    if head == "/copy" {
+        return .Some(SlashCmd.Copy { arg: arg })
+    }
+    if head == "/color" {
+        return .Some(SlashCmd.Color { name: arg })
+    }
+    if head == "/focus" {
+        return .Some(SlashCmd.Focus { arg: arg })
+    }
+    if head == "/recap" {
+        return .Some(SlashCmd.Recap { open: arg.lower() == "open" })
+    }
+    if head == "/config" || head == "/settings" {
+        return .Some(SlashCmd.Config { open: arg.lower() == "open" })
+    }
+    if head == "/output-style" {
+        return .Some(SlashCmd.OutputStyle { style: arg })
+    }
+    if head == "/code-review" || head == "/review" {
+        return .Some(SlashCmd.CodeReview { mode: arg })
+    }
+    if head == "/notifications" {
+        return .Some(SlashCmd.Notifications { arg: arg })
+    }
+    if head == "/reload-plugins" {
+        return .Some(SlashCmd.ReloadPlugins { open: arg.lower() == "open" })
+    }
+    if head == "/btw" {
+        return .Some(SlashCmd.Btw { question: rest })
+    }
+    if head == "/background" || head == "/bg" {
+        return .Some(SlashCmd.Background { open: arg.lower() == "open" })
+    }
+    if head == "/list-agents" || head == "/peers" {
+        return .Some(SlashCmd.ListAgents { rest: rest })
+    }
+    if head == "/ide" {
+        return .Some(SlashCmd.Ide { open: arg.lower() == "open" })
+    }
+    if head == "/debug" {
+        return .Some(SlashCmd.Debug { filter: rest })
+    }
+    if head == "/desktop" || head == "/app" {
+        return .Some(SlashCmd.Desktop { open: arg.lower() == "open" })
+    }
+    if head == "/teleport" {
+        return .Some(SlashCmd.Teleport { session: rest })
+    }
+    if head == "/compact" {
+        return .Some(SlashCmd.Compact { focus: rest })
+    }
+    if head == "/autocompact" {
+        return .Some(SlashCmd.Autocompact { value: arg })
+    }
+    if head == "/trim-view" {
+        return .Some(SlashCmd.TrimView)
+    }
+    if head == "/mcp" {
+        return .Some(SlashCmd.Mcp { rest: rest })
+    }
+    if head == "/plugin" || head == "/plugins" {
+        return .Some(SlashCmd.Plugin { rest: rest })
+    }
+    if head == "/agents" {
+        return .Some(SlashCmd.Agents { rest: rest })
+    }
+    if head == "/logs" {
+        return .Some(SlashCmd.Logs { id: arg })
+    }
+    if head == "/stop" || head == "/kill" {
+        return .Some(SlashCmd.Stop { id: arg })
+    }
+    if head == "/rm" {
+        return .Some(SlashCmd.Rm { id: arg })
+    }
+    if head == "/attach" {
+        return .Some(SlashCmd.Attach { id: arg })
+    }
+    if head == "/doctor" {
+        return .Some(SlashCmd.Doctor)
+    }
+    if head == "/update" || head == "/upgrade" {
+        return .Some(SlashCmd.Update)
+    }
+    if head == "/handoff" {
+        return .Some(SlashCmd.Handoff)
+    }
+    if head == "/quit" || head == "/exit" || head == "/q" {
+        return .Some(SlashCmd.Quit)
+    }
+
+    // Commands present in official Claude Code TUI only (with optional `open` handoff)
+    let reg = slash_command_registry()
+    let i: u64 = 0u64
+    let n = reg.len()
+    while i < n {
+        match reg.get_view(i) {
+            .Some(spec) => {
+                if spec.availability == "official-tui" && (spec.name == head || alias_matches_exact(spec.aliases, head)) {
+                    let want_open = arg.lower() != "info"
+                    return .Some(SlashCmd.OfficialTuiOnly { name: spec.name.clone(), open: want_open })
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+
+    .Some(SlashCmd.Unknown { cmd: head })
+}
+
+test "parse cli flags and positional prompt" {
+    let args: Vec<str> = ["-p", "--model", "claude-opus-4-6", "--permission-mode", "acceptEdits", "--max-turns", "8", "--system-prompt", "replace me", "--append-system-prompt", "append me", "fix", "tests"]
+    let opts = parse_cli_args(args)
+    assert(opts.error.is_empty())
+    assert(opts.print_mode)
+    assert(opts.model == "claude-opus-4-6")
+    assert(opts.permission_mode == PermissionMode.AcceptEdits)
+    assert(opts.max_turns == 8u64)
+    assert(opts.max_turns_set)
+    assert(opts.system_prompt == "replace me")
+    assert(opts.append_system_prompt == "append me")
+    assert(opts.prompt == "fix tests")
+}
+
+test "parse cli errors and help" {
+    let h_args: Vec<str> = ["--help"]
+    assert(parse_cli_args(h_args).show_help)
+    let v_args: Vec<str> = ["-v"]
+    assert(parse_cli_args(v_args).show_version)
+    let bad_args: Vec<str> = ["--bogus"]
+    assert(!parse_cli_args(bad_args).error.is_empty())
+    let miss_args: Vec<str> = ["--resume"]
+    assert(!parse_cli_args(miss_args).error.is_empty())
+    let miss_sp: Vec<str> = ["--system-prompt"]
+    assert(!parse_cli_args(miss_sp).error.is_empty())
+    let miss_asp: Vec<str> = ["--append-system-prompt"]
+    assert(!parse_cli_args(miss_asp).error.is_empty())
+    let ht = help_text()
+    assert(std.text.contains(ht, "--system-prompt"))
+    assert(std.text.contains(ht, "--append-system-prompt"))
+}
+
+test "parse slash commands and registry filtering" {
+    assert(parse_slash_command("/help") == .Some(SlashCmd.Help))
+    assert(parse_slash_command("/auth") == .Some(SlashCmd.Auth))
+    assert(parse_slash_command("/login sso") == .Some(SlashCmd.Login { method: "sso" }))
+    assert(parse_slash_command("/logout") == .Some(SlashCmd.Logout))
+    assert(parse_slash_command("/resume sess_42") == .Some(SlashCmd.Resume { id: "sess_42" }))
+    assert(parse_slash_command("/rename my task") == .Some(SlashCmd.Rename { name: "my task" }))
+    assert(parse_slash_command("/branch alt") == .Some(SlashCmd.Branch { name: "alt" }))
+    assert(parse_slash_command("/add-dir ../shared") == .Some(SlashCmd.AddDir { path: "../shared" }))
+    assert(parse_slash_command("/effort high") == .Some(SlashCmd.Effort { level: "high" }))
+    assert(parse_slash_command("/model claude-opus-4-6") == .Some(SlashCmd.Model { name: "claude-opus-4-6" }))
+    assert(parse_slash_command("/permissions acceptEdits") == .Some(SlashCmd.Mode { raw: "acceptEdits" }))
+    assert(parse_permission_mode("plan") == .Some(PermissionMode.Plan))
+    assert(parse_slash_command("/plan") == .Some(SlashCmd.Plan))
+    assert(parse_slash_command("/theme light") == .Some(SlashCmd.Theme { name: "light" }))
+    assert(parse_slash_command("/memory") == .Some(SlashCmd.Memory { open: false }))
+    assert(parse_slash_command("/memory open") == .Some(SlashCmd.Memory { open: true }))
+    assert(parse_slash_command("/skills") == .Some(SlashCmd.Skills { open: false }))
+    assert(parse_slash_command("/skills open") == .Some(SlashCmd.Skills { open: true }))
+    assert(parse_slash_command("/hooks") == .Some(SlashCmd.Hooks { open: false }))
+    assert(parse_slash_command("/hooks open") == .Some(SlashCmd.Hooks { open: true }))
+    assert(parse_slash_command("/init") == .Some(SlashCmd.Init))
+    assert(parse_slash_command("/rewind local") == .Some(SlashCmd.Rewind { mode: "local" }))
+    assert(parse_slash_command("/autocompact auto") == .Some(SlashCmd.Autocompact { value: "auto" }))
+    assert(parse_slash_command("/compact keep errors") == .Some(SlashCmd.Compact { focus: "keep errors" }))
+    assert(parse_slash_command("/trim-view") == .Some(SlashCmd.TrimView))
+    assert(parse_slash_command("/mcp list") == .Some(SlashCmd.Mcp { rest: "list" }))
+    assert(parse_slash_command("/plugin details foo") == .Some(SlashCmd.Plugin { rest: "details foo" }))
+    assert(parse_slash_command("/agents --all") == .Some(SlashCmd.Agents { rest: "--all" }))
+    assert(parse_slash_command("/doctor") == .Some(SlashCmd.Doctor))
+    assert(parse_slash_command("/update") == .Some(SlashCmd.Update))
+    assert(parse_slash_command("/handoff") == .Some(SlashCmd.Handoff))
+    assert(parse_slash_command("/config") == .Some(SlashCmd.Config { open: false }))
+    assert(parse_slash_command("/config open") == .Some(SlashCmd.Config { open: true }))
+    assert(parse_slash_command("/output-style concise") == .Some(SlashCmd.OutputStyle { style: "concise" }))
+    assert(parse_slash_command("/code-review staged") == .Some(SlashCmd.CodeReview { mode: "staged" }))
+    assert(parse_slash_command("/notifications on") == .Some(SlashCmd.Notifications { arg: "on" }))
+    assert(parse_slash_command("/reload-plugins") == .Some(SlashCmd.ReloadPlugins { open: false }))
+    assert(parse_slash_command("/rc open") == .Some(SlashCmd.OfficialTuiOnly { name: "/remote-control", open: true }))
+    assert(parse_slash_command("/r") == .Some(SlashCmd.Unknown { cmd: "/r" }))
+    assert(parse_slash_command("/exit") == .Some(SlashCmd.Quit))
+    assert(parse_slash_command("hello world") == .None)
+    assert(parse_slash_command("/nope") == .Some(SlashCmd.Unknown { cmd: "/nope" }))
+
+    let all = filter_slash_commands("/")
+    assert(parse_slash_command("/vim on") == .Some(SlashCmd.Vim { arg: "on" }))
+    assert(parse_slash_command("/keybindings") == .Some(SlashCmd.Keybindings { open: false }))
+    assert(parse_slash_command("/diff patch") == .Some(SlashCmd.Diff { mode: "patch" }))
+    assert(parse_slash_command("/export out.txt") == .Some(SlashCmd.Export { filename: "out.txt" }))
+    assert(parse_slash_command("/cd sub") == .Some(SlashCmd.Cd { path: "sub" }))
+    assert(parse_slash_command("/tasks") == .Some(SlashCmd.Tasks))
+    assert(parse_slash_command("/reload-skills") == .Some(SlashCmd.ReloadSkills))
+    assert(parse_slash_command("/copy") == .Some(SlashCmd.Copy { arg: "" }))
+    assert(parse_slash_command("/copy 2") == .Some(SlashCmd.Copy { arg: "2" }))
+    assert(parse_slash_command("/color amber") == .Some(SlashCmd.Color { name: "amber" }))
+    assert(parse_slash_command("/focus on") == .Some(SlashCmd.Focus { arg: "on" }))
+    assert(parse_slash_command("/recap") == .Some(SlashCmd.Recap { open: false }))
+    assert(parse_slash_command("/recap open") == .Some(SlashCmd.Recap { open: true }))
+    assert(parse_slash_command("/btw what is 2+2?") == .Some(SlashCmd.Btw { question: "what is 2+2?" }))
+    assert(parse_slash_command("/bg") == .Some(SlashCmd.Background { open: false }))
+    assert(parse_slash_command("/peers --all") == .Some(SlashCmd.ListAgents { rest: "--all" }))
+    assert(parse_slash_command("/ide") == .Some(SlashCmd.Ide { open: false }))
+    assert(parse_slash_command("/debug hooks") == .Some(SlashCmd.Debug { filter: "hooks" }))
+    assert(parse_slash_command("/desktop") == .Some(SlashCmd.Desktop { open: false }))
+    assert(parse_slash_command("/teleport sess_1") == .Some(SlashCmd.Teleport { session: "sess_1" }))
+    assert(all.len() >= 65u64)
+    let perm_matches = filter_slash_commands("/perm")
+    assert(perm_matches.len() == 1u64)
+    assert(filter_slash_commands("/mode").len() == 2u64)
+    assert(filter_slash_commands("/model claude").is_empty())
+    let ht = help_text()
+    assert(std.text.contains(ht, "/mcp"))
+    assert(std.text.contains(ht, "/plugin"))
+    assert(std.text.contains(ht, "/agents"))
+    assert(std.text.contains(ht, "/trim-view"))
+    assert(std.text.contains(ht, "/handoff"))
+
+    // Every official-tui entry hands off directly when bare or with `open`, and shows info with `info`
+    let reg = slash_command_registry()
+    let ti: u64 = 0u64
+    let official_count: u64 = 0u64
+    while ti < reg.len() {
+        match reg.get_view(ti) {
+            .Some(spec) => {
+                if spec.availability == "official-tui" {
+                    official_count = official_count + 1u64
+                    assert(parse_slash_command(spec.name) == .Some(SlashCmd.OfficialTuiOnly { name: spec.name.clone(), open: true }))
+                    assert(parse_slash_command("${spec.name} open") == .Some(SlashCmd.OfficialTuiOnly { name: spec.name.clone(), open: true }))
+                    assert(parse_slash_command("${spec.name} info") == .Some(SlashCmd.OfficialTuiOnly { name: spec.name.clone(), open: false }))
+                }
+            },
+            .None => {},
+        }
+        ti = ti + 1u64
+    }
+    assert(official_count == 10u64)
+}
+
+// Print mode and claude's own subcommands go to claude untouched, so flags, output
+// and exit codes match it exactly. `.None` means blood-cc handles the run itself.
+pub fn passthrough_args(args: [str], api_key: bool, env_backend: str) -> Option<Vec<str>> {
+    let kept: Vec<str> = []
+    let chosen = env_backend.clone()
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--" {
+            while i < args.len() { kept.push(args[i].clone()); i = i + 1u64 }
+            break
+        }
+        if args[i] == "--backend" && i + 1u64 < args.len() {
+            chosen = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if args[i].starts_with("--backend=") {
+            chosen = args[i]["--backend=".len()..args[i].len()].clone()
+            i = i + 1u64
+            continue
+        }
+        kept.push(args[i].clone())
+        i = i + 1u64
+    }
+    if !kept.is_empty() {
+        let subcommands = ["agents", "attach", "auth", "auto-mode", "doctor", "gateway", "install", "kill", "logs", "mcp", "plugin", "plugins", "project", "purge", "respawn", "rm", "setup-token", "stop", "ultrareview", "update", "upgrade"]
+        for name in subcommands {
+            if kept[0] == name { return .Some(kept) }
+        }
+    }
+    // Same choice as `load_backend_config`: the HTTP path is blood-cc's own.
+    // An unknown backend name stays here so it is reported rather than ignored.
+    if !(chosen == "cli" || (chosen.is_empty() && !api_key)) { return .None }
+    for a in kept {
+        if a == "--" { break }
+        if a == "-p" || a == "--print" { return .Some(kept) }
+    }
+    .None
+}
+
+test "print mode and subcommands go to claude; the http path and the TUI do not" {
+    let p = ["--backend", "cli", "-p", "hi", "--model=haiku"]
+    assert passthrough_args(p, false, "") is .Some(_)
+    assert passthrough_args(["mcp", "list"], true, "") is .Some(_)
+    assert passthrough_args(["-p", "hi"], true, "").is_none()
+    assert passthrough_args(["-p", "hi"], false, "http").is_none()
+    assert passthrough_args(["--model", "x"], false, "").is_none()
+    assert passthrough_args(["-p", "hi"], false, "bogus").is_none()
+    assert passthrough_args(["--", "-p"], false, "").is_none()
+}

@@ -1,0 +1,282 @@
+namespace blood_pi
+
+// llama.cpp router server: its model list becomes the "llama.cpp" provider, and
+// /llama loads, unloads and downloads models.
+
+pub fn llama_server_url(value: str) -> str {
+    let out = value.trim().clone()
+    if out.is_empty() { return "http://127.0.0.1:9931" }
+    while out.ends_with("/") { out = out[0..(out.len() - 1)].clone() }
+    if out.ends_with("/v1") { out = out[0..(out.len() - 3)].clone() }
+    out
+}
+
+struct LlamaServer {
+    url: str,
+    key: str,
+}
+
+// The configured server, or .None when llama.cpp is not set up.
+fn llama_server(agent_dir: str, models_json: str) -> Option<LlamaServer> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cred = load_credential(agent_dir, "llama.cpp")
+    let base = env_value("LLAMA_BASE_URL", cred.env.view_of())
+    if base.is_empty() && cred.kind != "api_key" { return .None }
+    let found = provider_auth(agent_dir, models_json, "llama.cpp")
+    .Some(LlamaServer { url: llama_server_url(base), key: found.key.clone() })
+}
+
+// One request to the server. The key goes to curl on stdin, not in argv.
+fn llama_call(server: LlamaServer, method: str, path: str, body: str) -> Result<str, str> needs { std.sys.Process } {
+    let config = "url = \"${server.url}$path\"\n"
+    if !server.key.is_empty() { config.push("header = \"Authorization: Bearer ${server.key}\"\n") }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--max-time", "15", "-X"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, method)
+    if !body.is_empty() {
+        std.sys.arg(mut cmd, "-H")
+        std.sys.arg(mut cmd, "Content-Type: application/json")
+        std.sys.arg(mut cmd, "--data-binary")
+        std.sys.arg(mut cmd, body)
+    }
+    for a in ["-w", "\n%{http_code}", "-K", "-"] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => return .Err("Could not start curl.")
+    }
+    let _ = child.write_all(std.bytes.of_str(config).view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { break }
+    }
+    let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let text = out.to_str() catch { std.Malformed { .. } => "" }
+    let cut: u64 = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == 10 { cut = i }
+    }
+    let reply = text[0..cut].clone()
+    let status = if cut < text.len() { text[(cut + 1)..text.len()].clone() } else { text.clone() }
+    if status == "000" || status.is_empty() { return .Err("Could not reach llama.cpp server at ${server.url}") }
+    if !status.starts_with("2") {
+        let message = json_member_str(json_member(reply, "error"), "message")
+        return .Err(if message.is_empty() { "llama.cpp returned HTTP $status" } else { message })
+    }
+    .Ok(reply)
+}
+
+struct LlamaModel {
+    id: str,
+    status: str,
+    raw: str,
+}
+
+fn llama_list(server: LlamaServer) -> Result<Vec<LlamaModel>, str> needs { std.sys.Process } {
+    let reply = llama_call(server, "GET", "/models", "")?
+    let data = json_member(reply, "data")
+    let doc = std.json.Value.parse(data) catch { std.json.Bad { .. } => return .Err("llama.cpp returned an invalid model catalog") }
+    let out: Vec<LlamaModel> = []
+    for i in 0..doc.len() {
+        let .Some(item) = doc.at_view(i) else { continue }
+        let raw = item.encode()
+        let status = json_member_str(json_member(raw, "status"), "value")
+        let id = json_str_field(item, "id")
+        if id.is_empty() || status.is_empty() { return .Err("Server is not running in llama.cpp router mode") }
+        out.push(LlamaModel { id: id, status: status, raw: raw })
+    }
+    .Ok(out)
+}
+
+fn number_at(raw: str, key: str) -> u64 {
+    std.num.parse_u64(json_member(raw, key)) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+fn string_items(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return out }
+    for i in 0..doc.len() {
+        let .Some(v) = doc.at_view(i) else { continue }
+        if v.as_str() is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+fn llama_context_window(model: LlamaModel) -> u64 {
+    let meta = json_member(model.raw, "meta")
+    let running = number_at(meta, "n_ctx")
+    if running > 0 { return running }
+    let args = string_items(json_member(json_member(model.raw, "status"), "args"))
+    for i in 0..args.len() {
+        if i + 1 < args.len() && (args[i] == "--ctx-size" || args[i] == "-c" || args[i] == "-ctx") {
+            let n = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if n > 0 { return n }
+        }
+    }
+    let trained = number_at(meta, "n_ctx_train")
+    if trained > 0 { trained } else { 128000 }
+}
+
+// The thinking fields a model's chat template supports, as models.json members.
+fn llama_thinking(props: str) -> str {
+    let levels = string_items(json_member(json_member(props, "chat_template_caps"), "reasoning_effort_levels"))
+    let known = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    let any = false
+    for level in known {
+        if levels.contains(level.clone()) { any = true }
+    }
+    let base = "\"supportsStore\":false,\"supportsStrictMode\":false,\"maxTokensField\":\"max_tokens\",\"supportsReasoningEffort\":false,\"supportsDeveloperRole\":false"
+    if any {
+        let map: Vec<str> = []
+        if levels.contains("none") { map.push("\"off\":\"none\"") }
+        for level in known {
+            map.push(if levels.contains(level.clone()) { "\"$level\":\"$level\"" } else { "\"$level\":null" })
+        }
+        return "\"reasoning\":true,\"thinkingLevelMap\":{${std.text.join(map, ",")}},\"compat\":{$base,\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$$var\":\"thinking.enabled\"},\"reasoning_effort\":{\"$$var\":\"thinking.effort\"}}}"
+    }
+    if json_member_str(props, "chat_template").contains("enable_thinking") {
+        return "\"reasoning\":true,\"thinkingLevelMap\":{\"off\":\"off\",\"minimal\":null,\"low\":null,\"medium\":\"medium\",\"high\":null,\"xhigh\":null},\"compat\":{$base,\"thinkingFormat\":\"qwen-chat-template\"}"
+    }
+    "\"reasoning\":false,\"compat\":{$base}"
+}
+
+// models.json with the server's usable models listed under providers."llama.cpp".
+pub fn with_llama_models(models_json: str, agent_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(server) = llama_server(agent_dir, models_json) else { return models_json.clone() }
+    let models = match llama_list(server) {
+        .Ok(list) => list,
+        .Err(_) => return models_json.clone(),
+    }
+    let autoload = false
+    for m in models {
+        if m.status == "unloaded" {
+            if llama_call(server, "GET", "/props", "") is .Ok(props) { autoload = json_member(props, "models_autoload") == "true" }
+            break
+        }
+    }
+    let entries: Vec<str> = []
+    for m in models {
+        let loaded = m.status == "loaded" || m.status == "sleeping"
+        let failed = json_member(json_member(m.raw, "status"), "failed") == "true"
+        if !(loaded || (autoload && m.status == "unloaded" && !failed)) { continue }
+        let outputs = string_items(json_member(json_member(m.raw, "architecture"), "output_modalities"))
+        if outputs.contains("decisions") && !outputs.contains("text") { continue }
+        let props = if loaded {
+            match llama_call(server, "GET", "/props?model=${url_escape(m.id)}&autoload=false", "") {
+                .Ok(p) => p,
+                .Err(_) => "",
+            }
+        } else {
+            ""
+        }
+        let window = llama_context_window(m)
+        let image = string_items(json_member(json_member(m.raw, "architecture"), "input_modalities")).contains("image")
+        entries.push("{\"id\":${json_string(m.id.clone())},\"contextWindow\":$window,\"maxTokens\":$window,\"input\":[\"text\"${if image { ",\"image\"" } else { "" }}],${llama_thinking(props)}}")
+    }
+    let block = "{\"providers\":{\"llama.cpp\":{\"api\":\"openai-completions\",\"baseUrl\":${json_string("${server.url}/v1")},\"models\":[${std.text.join(entries, ",")}]}}}"
+    if models_json.is_empty() { return block }
+    let providers = merge_json_objects(json_member(models_json, "providers"), json_member(block, "providers"))
+    merge_json_objects(models_json, "{\"providers\":$providers}")
+}
+
+fn url_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((c / 16u8).to_u64()))
+            out.push_byte(hex.byte((c % 16u8).to_u64()))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+fn llama_status_table(models: [LlamaModel]) -> str {
+    if models.is_empty() { return "No models. Download one with /llama download <owner/repository[:quant]>." }
+    let lines: Vec<str> = []
+    for m in models { lines.push("  ${m.status}  ${m.id}") }
+    std.text.join(lines, "\n")
+}
+
+// Poll until `id` reaches `want`, for up to `seconds`.
+fn llama_wait(server: LlamaServer, id: str, want: str, seconds: u64) -> Result<str, str> needs { std.sys.Process } {
+    for _ in 0..(seconds * 4) {
+        let models = llama_list(server)?
+        let status = ""
+        let failed = false
+        for m in models {
+            if m.id == id {
+                status = m.status.clone()
+                failed = json_member(json_member(m.raw, "status"), "failed") == "true"
+            }
+        }
+        if status == want || (want == "unloaded" && status.is_empty()) { return .Ok(status) }
+        if failed { return .Err("Model failed to load") }
+        let sleep = std.sys.command("sleep")
+        std.sys.arg(mut sleep, "0.25")
+        let _ = std.sys.Process.run_status(sleep) catch { std.sys.IoError { .. } => return .Err("Could not wait.") }
+    }
+    .Err("still not $want after ${seconds}s")
+}
+
+// The /llama command. `args`: "", "load <id>", "unload <id>", "download <repo[:quant]>".
+pub fn llama_command(mut s: AppState, args: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !s.interactive { return "/llama is available in interactive mode" }
+    let agent_dir = agent_dir_for(s.home, s.agent_dir)
+    let .Some(server) = llama_server(agent_dir, s.models_json) else {
+        return "Configure llama.cpp first: set LLAMA_BASE_URL (and LLAMA_API_KEY if the server needs one)."
+    }
+    let words = args.trim()
+    let space = words.len()
+    for i in 0..words.len() {
+        if words.byte(i) == 32 {
+            space = i
+            break
+        }
+    }
+    let action = words[0..space].clone()
+    let model = words[space..words.len()].trim().clone()
+    let done = match llama_action(server, action, model) {
+        .Ok(text) => text,
+        .Err(why) => why,
+    }
+    // Newly loaded models can be selected at once.
+    s.models_json = with_llama_models(load_models_json(agent_dir), agent_dir)
+    let others: Vec<str> = []
+    for spec in s.available_models {
+        if !spec.starts_with("llama.cpp/") { others.push(spec.clone()) }
+    }
+    for id in provider_model_ids(s.models_json, "llama.cpp") { others.push("llama.cpp/$id") }
+    s.available_models = others
+    done
+}
+
+fn llama_action(server: LlamaServer, action: str, model: str) -> Result<str, str> needs { std.sys.Process } {
+    let body = "{\"model\":${json_string(model.clone())}}"
+    if action.is_empty() {
+        let models = llama_list(server)?
+        return .Ok("llama.cpp models at ${server.url}\n${llama_status_table(models.view_of())}\n\n/llama load|unload <model>, /llama download <owner/repository[:quant]>. Select with /model llama.cpp/<model>.")
+    }
+    if model.is_empty() { return .Err("Usage: /llama load|unload <model>, /llama download <owner/repository[:quant]>") }
+    match action {
+        "load" => {
+            let _ = llama_call(server, "POST", "/models/load", body)?
+            let _ = llama_wait(server, model, "loaded", 600)?
+            .Ok("Loaded $model")
+        }
+        "unload" => {
+            let _ = llama_call(server, "POST", "/models/unload", body)?
+            let _ = llama_wait(server, model, "unloaded", 60)?
+            .Ok("Unloaded $model")
+        }
+        "download" => {
+            let _ = llama_call(server, "POST", "/models", body)?
+            .Ok("Download started for $model. /llama shows its status.")
+        }
+        _ => .Err("Usage: /llama [load|unload|download] <model>"),
+    }
+}

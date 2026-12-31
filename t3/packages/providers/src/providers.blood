@@ -1,0 +1,565 @@
+namespace providers
+
+/// Descriptor for a registered coding-agent instance on this machine.
+/// Routing is by instance_id + capabilities, keeping driver quirks behind adapters.
+@derive(Eq, Show)
+pub struct ProviderInstance {
+    pub instance_id: str
+    pub executable: str
+    pub resolved_path: str = ""
+    pub label: str = ""
+    pub available: bool = false
+    pub capabilities: contracts.ProviderCapabilities
+}
+
+pub fn ProviderInstance.active_executable(inst: ProviderInstance) -> str {
+    if inst.resolved_path.len() > 0 {
+        inst.resolved_path.clone()
+    } else {
+        inst.executable.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderError {
+    NotFound
+    UnsupportedCapability
+    Unavailable
+    ExecutionFailed
+}
+
+pub struct ProviderRegistry {
+    pub instances: Vec<ProviderInstance> = Vec.new()
+}
+
+pub fn ProviderRegistry.new() -> ProviderRegistry {
+    ProviderRegistry { instances: Vec.new() }
+}
+
+/// Registers the default set of local coding-agent instances supported by blood-t3.
+pub fn ProviderRegistry.with_defaults() -> ProviderRegistry {
+    let reg = ProviderRegistry.new()
+    reg.register(move ProviderInstance {
+        instance_id: "inst-claude-default"
+        executable: "claude"
+        label: "Claude Code"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-codex-default"
+        executable: "codex"
+        label: "Codex CLI"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-opencode-default"
+        executable: "opencode"
+        label: "OpenCode"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-pi-default"
+        executable: "pi"
+        label: "Pi"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-copilot-default"
+        executable: "copilot"
+        label: "GitHub Copilot CLI"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-cursor-default"
+        executable: "cursor-agent"
+        label: "Cursor Agent"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-kiro-default"
+        executable: "kiro"
+        label: "Kiro"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg.register(move ProviderInstance {
+        instance_id: "inst-grok-default"
+        executable: "grok"
+        label: "Grok Build"
+        capabilities: contracts.ProviderCapabilities {}
+    })
+    reg
+}
+
+pub fn ProviderRegistry.register(mut r: ProviderRegistry, move inst: ProviderInstance) {
+    r.instances.push(move inst)
+}
+
+fn env_override_name(instance_id: str) -> str {
+    if instance_id == "inst-claude-default" {
+        "BLOOD_T3_CLAUDE_BIN"
+    } else if instance_id == "inst-codex-default" {
+        "BLOOD_T3_CODEX_BIN"
+    } else if instance_id == "inst-opencode-default" {
+        "BLOOD_T3_OPENCODE_BIN"
+    } else if instance_id == "inst-pi-default" {
+        "BLOOD_T3_PI_BIN"
+    } else if instance_id == "inst-copilot-default" {
+        "BLOOD_T3_COPILOT_BIN"
+    } else if instance_id == "inst-cursor-default" {
+        "BLOOD_T3_CURSOR_BIN"
+    } else if instance_id == "inst-kiro-default" {
+        "BLOOD_T3_KIRO_BIN"
+    } else if instance_id == "inst-grok-default" {
+        "BLOOD_T3_GROK_BIN"
+    } else {
+        ""
+    }
+}
+
+fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn try_which(executable: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("which")
+    cmd.args.push(executable.clone())
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    let resolved = out.stdout.trim()
+    if resolved.len() > 0 && resolved.starts_with("/") {
+        .Some(resolved)
+    } else {
+        .None
+    }
+}
+
+/// Resolves an executable to an absolute path, supporting explicit env overrides,
+/// direct absolute paths, current PATH entries, Finder-safe Homebrew/user bin fallbacks,
+/// and `which` invoked with separate program + argv.
+pub fn resolve_executable_path(
+    instance_id: str,
+    executable: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    // 1. Explicit per-provider override env var (for custom installs or test stubs).
+    let env_key = env_override_name(instance_id)
+    if env_key.len() > 0 {
+        if std.sys.Env.var(env_key) is .Some(override_path) {
+            let trimmed = override_path.trim()
+            if trimmed.len() > 0 && file_exists_quiet(trimmed.clone()) {
+                return .Some(trimmed)
+            }
+        }
+    }
+
+    // 2. Direct absolute path.
+    if executable.starts_with("/") {
+        if file_exists_quiet(executable.clone()) {
+            return .Some(executable.clone())
+        }
+        return .None
+    }
+
+    // 3. Search current PATH entries.
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let d = dir.trim()
+            if d.len() == 0 {
+                continue
+            }
+            let cand = std.path.join(d, executable.clone())
+            if file_exists_quiet(cand.clone()) {
+                return .Some(cand)
+            }
+        }
+    }
+
+    // 4. Finder/GUI fallback directories (macOS Finder launches with a minimal PATH).
+    let fallbacks: Vec<str> = Vec.new()
+    fallbacks.push("/opt/homebrew/bin")
+    fallbacks.push("/usr/local/bin")
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if h.len() > 0 {
+            fallbacks.push(std.path.join(h, ".local/bin"))
+            fallbacks.push(std.path.join(h, ".bun/bin"))
+            fallbacks.push(std.path.join(h, ".npm-global/bin"))
+        }
+    }
+    fallbacks.push("/usr/bin")
+    fallbacks.push("/bin")
+
+    for dir in fallbacks {
+        let cand = std.path.join(dir, executable.clone())
+        if file_exists_quiet(cand.clone()) {
+            return .Some(cand)
+        }
+    }
+
+    // 5. Fallback to `which <executable>` using separate program + argv.
+    try_which(executable)
+}
+
+/// Probes local machine to mark installed provider CLIs and store their resolved absolute paths.
+pub fn ProviderRegistry.probe_local(mut r: ProviderRegistry) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for inst in mut r.instances {
+        match resolve_executable_path(inst.instance_id.clone(), inst.executable.clone()) {
+            .Some(abs_path) => {
+                inst.resolved_path = abs_path
+                inst.available = true
+            }
+            .None => {
+                inst.resolved_path = ""
+                inst.available = false
+            }
+        }
+    }
+}
+
+pub fn ProviderRegistry.find_instance(r: ProviderRegistry, instance_id: str) -> ProviderInstance fails { ProviderError } {
+    for inst in r.instances {
+        if inst.instance_id == instance_id {
+            return inst.clone()
+        }
+    }
+    fail .NotFound
+}
+
+pub fn ProviderRegistry.capabilities_for(
+    r: ProviderRegistry,
+    instance_id: str,
+) -> contracts.ProviderCapabilities fails { ProviderError } {
+    let inst = r.find_instance(instance_id)?
+    inst.capabilities
+}
+
+pub fn ProviderRegistry.can_handoff(
+    r: ProviderRegistry,
+    instance_id: str,
+) -> bool fails { ProviderError } {
+    let caps = r.capabilities_for(instance_id)?
+    caps.mid_thread_handoff
+}
+
+/// Formats durable thread messages into a handoff prompt when switching providers mid-thread.
+pub fn build_handoff_context(messages: [contracts.ThreadMessage], max_messages: u64) -> str {
+    let total = messages.len()
+    let start = if total > max_messages { total - max_messages } else { 0 }
+    let out = ""
+    for i in start..total {
+        let m = messages[i]
+        let role = match m.role {
+            .User => "USER"
+            .Assistant => "ASSISTANT"
+            .System => "SYSTEM"
+        }
+        out.push("[$role] ${m.content}\n")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderTransport {
+    Claude
+    Codex
+    OpenCode
+    Pi
+    Generic
+}
+
+pub struct TurnSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: str
+    pub transport: ProviderTransport
+}
+
+pub fn transport_for(instance_id: str, executable: str) -> ProviderTransport {
+    // A known instance id wins; the path is only a hint for unknown instances.
+    if instance_id == "inst-claude-default" {
+        .Claude
+    } else if instance_id == "inst-codex-default" {
+        .Codex
+    } else if instance_id == "inst-opencode-default" {
+        .OpenCode
+    } else if instance_id == "inst-pi-default" {
+        .Pi
+    } else if instance_id.len() > 0 {
+        .Generic
+    } else if executable.contains("claude") {
+        .Claude
+    } else if executable.contains("codex") {
+        .Codex
+    } else if executable.contains("opencode") {
+        .OpenCode
+    } else if executable == "pi" || executable.ends_with("/pi") {
+        .Pi
+    } else {
+        .Generic
+    }
+}
+
+/// Maps abstract permission mode to Claude Code 2.1.358's documented `--permission-mode` choices.
+/// Never silently broadens `Ask` permissions.
+pub fn claude_permission_mode(mode: contracts.PermissionMode) -> str {
+    match mode {
+        .Ask => "manual"
+        .AutoEdit => "acceptEdits"
+        .FullAuto => "bypassPermissions"
+    }
+}
+
+/// Maps abstract permission mode to provider-specific CLI flag guidance (for display/audit).
+pub fn permission_flag(mode: contracts.PermissionMode) -> str {
+    match mode {
+        .Ask => "manual / read-only"
+        .AutoEdit => "acceptEdits / workspace-write"
+        .FullAuto => "bypassPermissions / full-auto"
+    }
+}
+
+/// Builds a provider-specific direct-argv `TurnSpec` (no generic shell template).
+/// - Claude Code 2.1.358: `-p --permission-mode <manual|acceptEdits|bypassPermissions>`
+///   with `--permission-prompts none` for non-interactive `manual`/`acceptEdits` so prompting
+///   actions are denied instead of broadened.
+/// - Codex CLI 0.180.0: `codex exec -C <ws>` with documented sandbox & approval flags
+///   (`--sandbox read-only --approvals-reviewer user` for `Ask`,
+///    `--sandbox workspace-write --approve-for-me` for `AutoEdit`,
+///    `--dangerously-bypass-approvals-and-sandbox` for `FullAuto`).
+/// - OpenCode (when installed): `opencode run <prompt>` (never emits `--permission-mode`).
+/// - Pi (when installed): `pi -p <prompt>` (never emits `--permission-mode`).
+pub fn build_turn_spec(
+    instance_id: str,
+    executable: str,
+    workspace_path: str,
+    permission_mode: contracts.PermissionMode,
+    prompt: str,
+) -> TurnSpec {
+    let transport = transport_for(instance_id, executable.clone())
+    let args: Vec<str> = Vec.new()
+    match transport {
+        .Claude => {
+            let mode = claude_permission_mode(permission_mode)
+            args.push("-p")
+            args.push("--permission-mode")
+            args.push(mode)
+            match permission_mode {
+                .Ask | .AutoEdit => {
+                    args.push("--permission-prompts")
+                    args.push("none")
+                }
+                .FullAuto => ()
+            }
+            args.push(prompt.clone())
+        }
+        .Codex => {
+            args.push("exec")
+            args.push("-C")
+            args.push(workspace_path.clone())
+            match permission_mode {
+                .Ask => {
+                    args.push("--sandbox")
+                    args.push("read-only")
+                    args.push("--approvals-reviewer")
+                    args.push("user")
+                }
+                .AutoEdit => {
+                    args.push("--sandbox")
+                    args.push("workspace-write")
+                    args.push("--approve-for-me")
+                }
+                .FullAuto => {
+                    args.push("--dangerously-bypass-approvals-and-sandbox")
+                }
+            }
+            args.push("--color")
+            args.push("never")
+            args.push(prompt.clone())
+        }
+        .OpenCode => {
+            args.push("run")
+            args.push(prompt.clone())
+        }
+        .Pi => {
+            args.push("-p")
+            args.push(prompt.clone())
+        }
+        .Generic => {
+            args.push("-p")
+            args.push(prompt.clone())
+        }
+    }
+    TurnSpec {
+        program: executable.clone()
+        args
+        cwd: workspace_path.clone()
+        transport
+    }
+}
+
+fn posix_shell_quote(s: str) -> str {
+    let out = "'"
+    let first = true
+    for part in s.split("'") {
+        if !first {
+            out = "${out}'\\''"
+        }
+        first = false
+        out = "${out}${part}"
+    }
+    "${out}'"
+}
+
+/// Renders a safe single-quoted POSIX shell line from a `TurnSpec` (for detached daemon wrappers
+/// that keep stdout and stderr separated). Always prepends Homebrew/user bin dirs to `PATH` so
+/// Node-based shims like `/opt/homebrew/bin/codex` resolve under Finder's minimal PATH.
+pub fn format_turn_command_for(
+    instance_id: str,
+    executable: str,
+    workspace_path: str,
+    permission_mode: contracts.PermissionMode,
+    prompt: str,
+) -> str {
+    let spec = build_turn_spec(instance_id, executable, workspace_path, permission_mode, prompt)
+    let ws = posix_shell_quote(spec.cwd)
+    let parts = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:$$PATH\"; cd $ws && ${posix_shell_quote(spec.program)}"
+    for a in spec.args {
+        parts = "$parts ${posix_shell_quote(a)}"
+    }
+    parts
+}
+
+/// Claude command for an interactive turn: the prompt and permission answers
+/// arrive as JSON lines on stdin, so neither appears in the argument list.
+pub fn format_claude_live_command(
+    instance_id: str,
+    executable: str,
+    workspace_path: str,
+    permission_mode: contracts.PermissionMode,
+) -> str {
+    let spec = build_turn_spec(instance_id, executable, workspace_path, permission_mode, "")
+    let ws = posix_shell_quote(spec.cwd)
+    let parts = "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:$$PATH\"; cd $ws && ${posix_shell_quote(spec.program)}"
+    let skip = false
+    for i in 0..spec.args.len() {
+        let a = spec.args[i].clone()
+        if skip { skip = false; continue }
+        if a == "--permission-prompts" { skip = true; continue }
+        if a.len() == 0 { continue }
+        parts = "$parts ${posix_shell_quote(a)}"
+    }
+    "$parts --input-format stream-json --permission-prompt-tool stdio"
+}
+
+/// Compatibility helper using inferred transport from `executable`.
+pub fn format_turn_command(
+    executable: str,
+    workspace_path: str,
+    permission_mode: contracts.PermissionMode,
+    prompt: str,
+) -> str {
+    format_turn_command_for("", executable, workspace_path, permission_mode, prompt)
+}
+
+/// Executes a single turn directly with provider-specific argv (no `sh -c`).
+/// Returns stdout only; stderr/non-zero exits surface as `ProviderError.ExecutionFailed`.
+pub fn ProviderRegistry.run_prompt(
+    r: ProviderRegistry,
+    instance_id: str,
+    workspace_path: str,
+    permission_mode: contracts.PermissionMode,
+    prompt: str,
+) -> str needs { std.sys.Process } fails { ProviderError } {
+    let inst = r.find_instance(instance_id.clone())?
+    if !inst.available {
+        fail .Unavailable
+    }
+    let exe = inst.active_executable()
+    let spec = build_turn_spec(inst.instance_id, exe, workspace_path, permission_mode, prompt)
+    let cmd = std.sys.command(spec.program)
+    cmd.cwd = spec.cwd
+    for a in spec.args {
+        cmd.args.push(a.clone())
+    }
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail .ExecutionFailed
+    }
+    out.stdout.clone()
+}
+
+test "probe_local resolves absolute path with separate argv and Finder fallbacks" {
+    provide { std.sys.Host } {
+        let reg = ProviderRegistry.new()
+        reg.register(move ProviderInstance {
+            instance_id: "inst-sh"
+            executable: "sh"
+            label: "Shell"
+            capabilities: contracts.ProviderCapabilities {}
+        })
+        reg.register(move ProviderInstance {
+            instance_id: "inst-missing"
+            executable: "definitely-nonexistent-blood-t3-bin-9999"
+            label: "Missing"
+            capabilities: contracts.ProviderCapabilities {}
+        })
+        reg.probe_local()
+        assert reg.instances[0].available
+        assert reg.instances[0].resolved_path.starts_with("/")
+        assert !reg.instances[1].available
+        assert reg.instances[1].resolved_path.len() == 0
+    }
+}
+
+test "build_turn_spec emits provider-specific argv without broadening Ask" {
+    let c_ask = build_turn_spec("inst-claude-default", "/opt/homebrew/bin/claude", "/repo", .Ask, "hi")
+    assert c_ask.transport == .Claude
+    assert c_ask.args[0] == "-p"
+    assert c_ask.args[1] == "--permission-mode"
+    assert c_ask.args[2] == "manual"
+    assert c_ask.args[3] == "--permission-prompts"
+    assert c_ask.args[4] == "none"
+
+    let c_edit = build_turn_spec("inst-claude-default", "/opt/homebrew/bin/claude", "/repo", .AutoEdit, "hi")
+    assert c_edit.args[2] == "acceptEdits"
+
+    let c_full = build_turn_spec("inst-claude-default", "/opt/homebrew/bin/claude", "/repo", .FullAuto, "hi")
+    assert c_full.args[2] == "bypassPermissions"
+
+    let x_ask = build_turn_spec("inst-codex-default", "/opt/homebrew/bin/codex", "/repo", .Ask, "hi")
+    assert x_ask.transport == .Codex
+    assert x_ask.args[0] == "exec"
+    assert x_ask.args[1] == "-C"
+    assert x_ask.args[2] == "/repo"
+    assert x_ask.args[3] == "--sandbox"
+    assert x_ask.args[4] == "read-only"
+    assert x_ask.args[5] == "--approvals-reviewer"
+    assert x_ask.args[6] == "user"
+    let x_line = format_turn_command_for("inst-codex-default", "/opt/homebrew/bin/codex", "/repo", .Ask, "hi")
+    assert !x_line.contains("--permission-mode")
+
+    let x_edit = build_turn_spec("inst-codex-default", "/opt/homebrew/bin/codex", "/repo", .AutoEdit, "hi")
+    assert x_edit.args[4] == "workspace-write"
+    assert x_edit.args[5] == "--approve-for-me"
+
+    let x_full = build_turn_spec("inst-codex-default", "/opt/homebrew/bin/codex", "/repo", .FullAuto, "hi")
+    assert x_full.args[3] == "--dangerously-bypass-approvals-and-sandbox"
+
+    let oc = format_turn_command_for("inst-opencode-default", "/usr/local/bin/opencode", "/repo", .Ask, "hi")
+    assert !oc.contains("--permission-mode")
+    assert oc.contains("'run'")
+
+    let pi = format_turn_command_for("inst-pi-default", "/usr/local/bin/pi", "/repo", .Ask, "hi")
+    assert !pi.contains("--permission-mode")
+    assert pi.contains("'-p'")
+}

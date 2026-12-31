@@ -1,0 +1,526 @@
+namespace blood_pi
+
+pub fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") || cwd.is_empty() {
+        return path.clone()
+    }
+    std.path.join(cwd, path)
+}
+
+pub fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0
+    }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos + needle.len() <= haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound { .. } => break }
+        count += 1
+        pos = found + needle.len()
+    }
+    count
+}
+
+pub fn tool_read(cwd: str, path: str, offset: u64 = 0, limit: u64 = 0) -> ToolResult needs { std.sys.Fs } {
+    let full = resolve_path(cwd, path)
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { kind, .. } => return ToolResult {
+            tool_call_id: "",
+            name: "read",
+            output: "error reading $path: ${kind.message()}",
+            is_error: true,
+        }
+        std.Malformed { .. } => return ToolResult {
+            tool_call_id: "",
+            name: "read",
+            output: "error reading $path: invalid UTF-8",
+            is_error: true,
+        }
+    }
+    let lines = text.lines()
+    let total = lines.len()
+    let start: u64 = if offset > 0 { offset - 1 } else { 0 }
+    if start >= total {
+        return ToolResult {
+            tool_call_id: "",
+            name: "read",
+            output: "(offset $offset exceeds $total lines in $path)",
+            is_error: false,
+        }
+    }
+    let end = if limit > 0 && start + limit < total { start + limit } else { total }
+    let out = ""
+    for i in start..end {
+        if i > start {
+            out.push("\n")
+        }
+        let ln = i + 1
+        out.push("$ln | ${lines[i]}")
+    }
+    if end < total {
+        out.push("\n... (${total - end} more lines)")
+    }
+    ToolResult {
+        tool_call_id: "",
+        name: "read",
+        output: out,
+        is_error: false,
+    }
+}
+
+pub fn tool_write(cwd: str, path: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    let full = resolve_path(cwd, path)
+    let parent = std.path.parent(full) catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    let err_msg = ""
+    let failed = false
+    std.sys.write_text(full, content) catch {
+        std.sys.IoError { kind, .. } => {
+            err_msg = kind.message()
+            failed = true
+        }
+    }
+    if failed {
+        return ToolResult {
+            tool_call_id: "",
+            name: "write",
+            output: "error writing $path: $err_msg",
+            is_error: true,
+        }
+    }
+    let line_count = content.lines().len()
+    ToolResult {
+        tool_call_id: "",
+        name: "write",
+        output: "wrote ${content.len()} bytes ($line_count lines) to $path",
+        is_error: false,
+    }
+}
+
+pub struct EditArgs {
+    pub path: str,
+    pub old_text: str,
+    pub new_text: str,
+}
+
+pub fn tool_edit_args(cwd: str, args: EditArgs) -> ToolResult needs { std.sys.Fs } {
+    if args.old_text.is_empty() {
+        return ToolResult {
+            tool_call_id: "",
+            name: "edit",
+            output: "error editing ${args.path}: old_text cannot be empty",
+            is_error: true,
+        }
+    }
+    let full = resolve_path(cwd, args.path)
+    let current = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { kind, .. } => return ToolResult {
+            tool_call_id: "",
+            name: "edit",
+            output: "error reading ${args.path}: ${kind.message()}",
+            is_error: true,
+        }
+        std.Malformed { .. } => return ToolResult {
+            tool_call_id: "",
+            name: "edit",
+            output: "error reading ${args.path}: invalid UTF-8",
+            is_error: true,
+        }
+    }
+    let matches = count_occurrences(current, args.old_text)
+    if matches == 0 {
+        return ToolResult {
+            tool_call_id: "",
+            name: "edit",
+            output: "error editing ${args.path}: old_text not found",
+            is_error: true,
+        }
+    }
+    if matches > 1 {
+        return ToolResult {
+            tool_call_id: "",
+            name: "edit",
+            output: "error editing ${args.path}: old_text matched $matches locations (must be unique)",
+            is_error: true,
+        }
+    }
+    let updated = current.replace(args.old_text, args.new_text)
+    let err_msg = ""
+    let failed = false
+    std.sys.write_text(full, updated) catch {
+        std.sys.IoError { kind, .. } => {
+            err_msg = kind.message()
+            failed = true
+        }
+    }
+    if failed {
+        return ToolResult {
+            tool_call_id: "",
+            name: "edit",
+            output: "error writing ${args.path}: $err_msg",
+            is_error: true,
+        }
+    }
+    let diff = format_edit_diff(args.old_text, args.new_text)
+    ToolResult {
+        tool_call_id: "",
+        name: "edit",
+        output: "edited ${args.path}\n$diff",
+        is_error: false,
+    }
+}
+
+pub fn tool_edit(cwd: str, path: str, old_text: str, new_text: str) -> ToolResult needs { std.sys.Fs } {
+    tool_edit_args(cwd, EditArgs {
+        path: path.clone(),
+        old_text: old_text.clone(),
+        new_text: new_text.clone(),
+    })
+}
+
+pub fn format_edit_diff(old_text: str, new_text: str) -> str {
+    let out = ""
+    for line in old_text.lines() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("- $line")
+    }
+    for line in new_text.lines() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push("+ $line")
+    }
+    out
+}
+
+pub fn tool_bash(cwd: str, command: str) -> ToolResult needs { std.sys.Process } {
+    // A command that never ends must not hang the agent: its whole process group is
+    // stopped after the limit, and also when the user interrupts.
+    let cmd = std.sys.command("/usr/bin/perl")
+    let limiter = "my $$t = $$ENV{BLOOD_GROK_BASH_TIMEOUT} || 120; my $$p = fork; if (!$$p) { setpgrp(0, 0); exec @ARGV; exit 127 } my $$stop = sub { kill('KILL', -$$p) }; $$SIG{ALRM} = sub { $$stop->(); print STDERR \"stopped after $${t}s; start long-running commands with background_bash\\n\"; exit 124 }; $$SIG{INT} = $$SIG{TERM} = $$SIG{HUP} = sub { $$stop->(); exit 130 }; alarm $$t; waitpid $$p, 0; exit(($$? & 127) ? 128 + ($$? & 127) : $$? >> 8)"
+    for a in ["-e", limiter, "--", "/bin/sh", "-c"] { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.arg(mut cmd, command)
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let run_res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return ToolResult {
+            tool_call_id: "",
+            name: "bash",
+            output: "error running command: ${kind.message()}",
+            is_error: true,
+        }
+    }
+    let combined = run_res.stdout.trim()
+    let err_trim = run_res.stderr.trim()
+    if !err_trim.is_empty() {
+        if !combined.is_empty() {
+            combined.push("\n")
+        }
+        combined.push("[stderr] $err_trim")
+    }
+    let is_err = !(run_res.status is .Code(0))
+    if is_err {
+        let code_str = match run_res.status {
+            .Code(c) => "exit $c",
+            .Signal(sig) => "signal $sig",
+            .Unknown => "exit unknown",
+        }
+        if !combined.is_empty() {
+            combined.push("\n")
+        }
+        combined.push("($code_str)")
+    }
+    if combined.is_empty() {
+        combined = "(no output)"
+    }
+    ToolResult {
+        tool_call_id: "",
+        name: "bash",
+        output: combined,
+        is_error: is_err,
+    }
+}
+
+pub fn tool_ls(cwd: str, path: str) -> ToolResult needs { std.sys.Fs } {
+    let rel = if path.trim().is_empty() { "." } else { path.trim() }
+    let full = resolve_path(cwd, rel)
+    let entries = std.sys.Fs.list(full) catch {
+        std.sys.IoError { kind, .. } => return ToolResult {
+            tool_call_id: "",
+            name: "ls",
+            output: "error listing $rel: ${kind.message()}",
+            is_error: true,
+        }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        let name = e.name.clone()
+        if e.kind == .Dir {
+            name.push("/")
+        }
+        names.push(name)
+    }
+    names.sort()
+    let out = if names.is_empty() {
+        "(empty directory)"
+    } else {
+        std.text.join(names, "\n")
+    }
+    ToolResult {
+        tool_call_id: "",
+        name: "ls",
+        output: out,
+        is_error: false,
+    }
+}
+
+pub fn tool_find(cwd: str, pattern: str) -> ToolResult needs { std.sys.Fs } {
+    let needle = ascii_lower(pattern.trim())
+    let entries = std.sys.Fs.list(cwd) catch {
+        std.sys.IoError { kind, .. } => return ToolResult {
+            tool_call_id: "",
+            name: "find",
+            output: "error searching $cwd: ${kind.message()}",
+            is_error: true,
+        }
+    }
+    let matches: Vec<str> = []
+    for e in entries {
+        if needle.is_empty() || ascii_lower(e.name).contains(needle) {
+            let item = e.name.clone()
+            if e.kind == .Dir {
+                item.push("/")
+            }
+            matches.push(item)
+        }
+    }
+    matches.sort()
+    let out = if matches.is_empty() {
+        "no matches for '$pattern'"
+    } else {
+        std.text.join(matches, "\n")
+    }
+    ToolResult {
+        tool_call_id: "",
+        name: "find",
+        output: out,
+        is_error: false,
+    }
+}
+
+pub fn tool_grep(cwd: str, path: str, pattern: str) -> ToolResult needs { std.sys.Fs } {
+    if pattern.is_empty() {
+        return ToolResult {
+            tool_call_id: "",
+            name: "grep",
+            output: "error: grep pattern cannot be empty",
+            is_error: true,
+        }
+    }
+    let target = if path.trim().is_empty() { "." } else { path.trim() }
+    let full = resolve_path(cwd, target)
+    let text = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { kind, .. } => return ToolResult {
+            tool_call_id: "",
+            name: "grep",
+            output: "error reading $target: ${kind.message()}",
+            is_error: true,
+        }
+        std.Malformed { .. } => return ToolResult {
+            tool_call_id: "",
+            name: "grep",
+            output: "error reading $target: invalid UTF-8",
+            is_error: true,
+        }
+    }
+    let lines = text.lines()
+    let out = ""
+    let hits: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].contains(pattern) {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("$target:${i + 1}: ${lines[i]}")
+            hits += 1
+            if hits >= 100 {
+                out.push("\n... (truncated at 100 matches)")
+                break
+            }
+        }
+    }
+    if hits == 0 {
+        out = "no matches for '$pattern' in $target"
+    }
+    ToolResult {
+        tool_call_id: "",
+        name: "grep",
+        output: out,
+        is_error: false,
+    }
+}
+
+pub fn execute_tool(cwd: str, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let res = match call.name {
+        "read" => tool_read(cwd, call.path, call.offset, call.limit),
+        "write" => tool_write(cwd, call.path, call.content),
+        "edit" => tool_edit_args(cwd, EditArgs {
+            path: call.path.clone(),
+            old_text: call.old_text.clone(),
+            new_text: call.new_text.clone(),
+        }),
+        "bash" => tool_bash(cwd, call.command),
+        "ls" => tool_ls(cwd, call.path),
+        "find" => tool_find(cwd, call.pattern),
+        "grep" => tool_grep(cwd, if call.path.is_empty() { "." } else { call.path }, call.pattern),
+        _ => ToolResult {
+            tool_call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "unknown tool: ${call.name}",
+            is_error: true,
+        },
+    }
+    ToolResult {
+        tool_call_id: call.id.clone(),
+        name: res.name,
+        output: res.output,
+        is_error: res.is_error,
+    }
+}
+
+pub fn tool_summary(call: ToolCall) -> str {
+    match call.name {
+        "read" => if call.limit > 0 {
+            "read ${call.path} (offset=${call.offset}, limit=${call.limit})"
+        } else {
+            "read ${call.path}"
+        },
+        "write" => "write ${call.path} (${call.content.len()} bytes)",
+        "edit" => "edit ${call.path}",
+        "bash" => "bash: ${call.command}",
+        "ls" => if call.path.is_empty() { "ls ." } else { "ls ${call.path}" },
+        "find" => "find ${call.pattern}",
+        "grep" => "grep '${call.pattern}' ${call.path}",
+        _ => call.name.clone(),
+    }
+}
+
+pub fn json_str_field(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn json_u64_field(obj: std.json.Value, key: str) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+pub fn tool_call_from_json(id: str, name: str, args: std.json.Value) -> ToolCall {
+    ToolCall {
+        id: id.clone(),
+        name: name.clone(),
+        path: json_str_field(args, "path"),
+        content: json_str_field(args, "content"),
+        old_text: json_str_field(args, "old_text"),
+        new_text: json_str_field(args, "new_text"),
+        command: json_str_field(args, "command"),
+        pattern: json_str_field(args, "pattern"),
+        offset: json_u64_field(args, "offset"),
+        limit: json_u64_field(args, "limit"),
+        args_json: if !is_builtin_tool(name) { std.json.encode<std.json.Value>(args.clone()) } else { "" },
+    }
+}
+
+pub fn tool_args_json_str(call: ToolCall) -> str {
+    if !call.args_json.is_empty() { return call.args_json.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    match call.name {
+        "read" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            if call.offset > 0 {
+                b.push_str(",\"offset\":")
+                b.push_u64(call.offset)
+            }
+            if call.limit > 0 {
+                b.push_str(",\"limit\":")
+                b.push_u64(call.limit)
+            }
+        }
+        "write" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            b.push_str(",\"content\":")
+            std.json.push_str(mut b, call.content)
+        }
+        "edit" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            b.push_str(",\"old_text\":")
+            std.json.push_str(mut b, call.old_text)
+            b.push_str(",\"new_text\":")
+            std.json.push_str(mut b, call.new_text)
+        }
+        "bash" => {
+            b.push_str("\"command\":")
+            std.json.push_str(mut b, call.command)
+        }
+        "ls" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+        }
+        "find" => {
+            b.push_str("\"pattern\":")
+            std.json.push_str(mut b, call.pattern)
+        }
+        "grep" => {
+            b.push_str("\"path\":")
+            std.json.push_str(mut b, call.path)
+            b.push_str(",\"pattern\":")
+            std.json.push_str(mut b, call.pattern)
+        }
+        _ => ()
+    }
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn tool_schemas_anthropic() -> str {
+    let s = "["
+    s.push("{\"name\":\"read\",\"description\":\"Read a file with optional 1-based offset and limit.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"write\",\"description\":\"Write content to a file, creating parent directories.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},")
+    s.push("{\"name\":\"edit\",\"description\":\"Replace a unique exact occurrence of old_text with new_text in a file.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}},")
+    s.push("{\"name\":\"bash\",\"description\":\"Execute a shell command using sh -c.\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}")
+    s.push("]")
+    s
+}
+
+pub fn tool_schemas_openai() -> str {
+    let s = "["
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a file with optional 1-based offset and limit.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"write\",\"description\":\"Write content to a file, creating parent directories.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Replace a unique exact occurrence of old_text with new_text in a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}},")
+    s.push("{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Execute a shell command using sh -c.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}")
+    s.push("]")
+    s
+}
+
+pub fn tool_schemas_gemini() -> str {
+    let s = "[{\"functionDeclarations\":["
+    s.push("{\"name\":\"read\",\"description\":\"Read a file with optional 1-based offset and limit.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"write\",\"description\":\"Write content to a file, creating parent directories.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},")
+    s.push("{\"name\":\"edit\",\"description\":\"Replace a unique exact occurrence of old_text with new_text in a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}},")
+    s.push("{\"name\":\"bash\",\"description\":\"Execute a shell command using sh -c.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}")
+    s.push("]}]")
+    s
+}

@@ -1,0 +1,1303 @@
+namespace blood_pi
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode {
+    Interactive,
+    Print,
+    Json,
+    Rpc,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ThemeKind {
+    Dark,
+    Light,
+    Nord,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub path: str = "",
+    pub content: str = "",
+    pub old_text: str = "",
+    pub new_text: str = "",
+    pub command: str = "",
+    pub pattern: str = "",
+    pub offset: u64 = 0,
+    pub limit: u64 = 0,
+    pub args_json: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolResult {
+    pub tool_call_id: str,
+    pub name: str,
+    pub output: str,
+    pub is_error: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    pub id: u64,
+    pub parent_id: u64 = 0,
+    pub role: Role,
+    pub content: str,
+    pub codex_turn_id: str = "",
+    pub thinking: str = "",
+    pub tool_call: Option<ToolCall> = .None,
+    pub tool_calls: Vec<ToolCall> = [],
+    pub tool_result: Option<ToolResult> = .None,
+    pub images: Vec<str> = [],
+    pub model: str = "",
+    pub tokens_in: u64 = 0,
+    pub tokens_out: u64 = 0,
+    pub entry_id: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionMeta {
+    pub id: str,
+    pub name: str = "",
+    pub cwd: str,
+    pub provider: str,
+    pub model: str,
+    pub codex_thread_id: str = "",
+    pub branch_head: u64 = 0,
+    pub next_id: u64 = 1,
+}
+
+@derive(Eq, Show)
+pub struct SessionInfo {
+    pub id: str,
+    pub name: str = "",
+    pub path: str,
+    pub model: str,
+    pub message_count: u64,
+    pub preview: str,
+}
+
+@derive(Eq, Show)
+pub struct SkillEntry {
+    pub name: str,
+    pub description: str = "",
+    pub path: str = "",
+    pub body: str = "",
+}
+
+@derive(Eq, Show)
+pub struct PromptTemplate {
+    pub name: str,
+    pub description: str = "",
+    pub path: str = "",
+    pub body: str = "",
+}
+
+@derive(Eq, Show)
+pub struct SlashItem {
+    pub cmd: str,
+    pub desc: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalPolicy {
+    Ask,
+    AllowAll,
+    DenyMutating,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowSession,
+    Deny,
+}
+
+@derive(Eq, Show)
+pub struct CliConfig {
+    pub output_format: str = "",
+    pub json_schema: str = "",
+    pub prompt_file: str = "",
+    pub prompt_json: str = "",
+    pub system_prompt_file: str = "",
+    pub verbatim: bool = false,
+    pub add_dirs: Vec<str> = [],
+    pub sandbox: str = "",
+    pub worktree: bool = false,
+    pub worktree_name: str = "",
+    pub worktree_ref: str = "",
+    pub agent_name: str = "",
+    pub agents_json: str = "",
+    pub trust: bool = false,
+    pub debug_file: str = "",
+    pub allow_rules: Vec<str> = [],
+    pub deny_rules: Vec<str> = [],
+    pub cwd: str = "",
+    pub permission_mode: str = "",
+    pub no_memory: bool = false,
+    pub memory_flush: bool = false,
+    pub no_web: bool = false,
+    pub no_subagents: bool = false,
+    pub no_plan: bool = false,
+    pub mode: Mode = .Interactive,
+    pub prompt: str = "",
+    pub continue_last: bool = false,
+    pub resume_session: bool = false,
+    pub fork_last: bool = false,
+    pub model: str = "",
+    pub provider: str = "",
+    pub base_url: str = "",
+    pub stream_cmd: str = "",
+    pub codex_bin: str = "",
+    pub codex_thread_id: str = "",
+    pub reasoning_effort: str = "",
+    pub system_prompt: str = "",
+    pub approval_policy: str = "",
+    pub session_dir: str = "",
+    pub agent_dir: str = "",
+    pub session_name: str = "",
+    pub export_in: str = "",
+    pub export_out: str = "",
+    pub skill_paths: Vec<str> = [],
+    pub no_skills: bool = false,
+    pub prompt_template_paths: Vec<str> = [],
+    pub no_prompt_templates: bool = false,
+    pub session_open: str = "",
+    pub session_id_opt: str = "",
+    pub fork_target: str = "",
+    pub list_models: bool = false,
+    pub list_models_query: str = "",
+    pub models_patterns: str = "",
+    pub tools_spec: str = "",
+    pub exclude_tools_spec: str = "",
+    pub no_tools: bool = false,
+    pub no_builtin_tools: bool = false,
+    pub append_system_prompt: str = "",
+    pub append_system_prompts: Vec<str> = [],
+    pub at_files: Vec<str> = [],
+    pub no_context_files: bool = false,
+    pub api_key: str = "",
+    pub extension_paths: Vec<str> = [],
+    pub no_extensions: bool = false,
+    pub no_mcp: bool = false,
+    pub theme_path: str = "",
+    pub use_theme: str = "",
+    pub no_themes: bool = false,
+    pub approve_project: bool = false,
+    pub no_approve_project: bool = false,
+    pub verbose: bool = false,
+    pub tui_mode: str = "fullscreen",
+    pub extra_tools: bool = false,
+    pub max_turns: u64 = 20,
+    pub no_session: bool = false,
+    pub offline: bool = false,
+    pub show_help: bool = false,
+    pub show_version: bool = false,
+    pub unknown_flag: str = "",
+}
+
+@derive(Eq, Show)
+pub enum SlashCmd {
+    Help,
+    Model { spec: str },
+    Clear,
+    Compact,
+    Session,
+    Sessions,
+    Resume { id: str },
+    Rename { name: str },
+    Clone,
+    Export { path: str },
+    Tree,
+    Fork { msg_id: u64 },
+    Undo,
+    Tools,
+    Approval { mode: str },
+    Plan,
+    Context,
+    Skills,
+    Prompts,
+    Reload,
+    UseSkill { name: str, args: str },
+    Thinking { level: str },
+    ShowThinking,
+    Cd { path: str },
+    Settings { spec: str },
+    ScopedModels { spec: str },
+    Import { path: str },
+    Share { path: str },
+    Login { provider: str },
+    Copy,
+    Hotkeys,
+    Changelog,
+    Bug { text: str },
+    Trust { mode: str },
+    Logout { provider: str },
+    Theme { name: str },
+    Quit,
+    Unknown { name: str, args: str },
+}
+
+@derive(Eq, Show)
+pub struct ProviderStatus {
+    pub provider: str,
+    pub model: str,
+    pub api_key: str,
+    pub base_url: str,
+    pub has_api_key: bool,
+    pub key_env_var: str,
+    pub codex_bin: str = "",
+}
+
+@derive(Eq, Show)
+pub struct ProviderReply {
+    pub thinking: str = "",
+    pub text: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub tokens_in: u64 = 0,
+    pub tokens_out: u64 = 0,
+    pub stop_reason: str = "",
+    pub is_error: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum StreamMsg {
+    Chunk { text: str, thinking: str },
+    Finished { reply: ProviderReply },
+}
+
+pub struct AppState {
+    pub session_id: str,
+    pub session_name: str = "",
+    pub session_dir: str = "",
+    pub agent_dir: str = "",
+    pub home: str = ".",
+    pub cwd: str,
+    pub git_branch: str = "",
+    pub provider: str,
+    pub model: str,
+    pub api_key: str = "",
+    pub base_url: str = "",
+    pub stream_cmd: str = "",
+    pub codex_bin: str = "",
+    pub codex_thread_id: str = "",
+    pub codex_fork_from: str = "",
+    pub codex_fork_before_turn_id: str = "",
+    pub codex_account: str = "",
+    pub reasoning_effort: str = "",
+    pub base_instructions: str = "",
+    pub developer_instructions: str = "",
+    pub system_prompt: str,
+    pub has_api_key: bool = false,
+    pub offline: bool = false,
+    pub no_session: bool = false,
+    pub extra_tools: bool = false,
+    pub no_skills: bool = false,
+    pub no_prompt_templates: bool = false,
+    pub extra_skill_paths: Vec<str>,
+    pub extra_prompt_paths: Vec<str>,
+    pub max_turns: u64 = 20,
+    pub approval_policy: ApprovalPolicy = .Ask,
+    pub session_approved_tools: Vec<str>,
+    pub theme: ThemeKind = .Dark,
+    pub show_thinking: bool = true,
+    pub messages: Vec<Message>,
+    pub branch_head: u64 = 0,
+    pub next_id: u64 = 1,
+    pub tokens_in: u64 = 0,
+    pub tokens_out: u64 = 0,
+    pub context_files: Vec<str>,
+    pub skills: Vec<SkillEntry>,
+    pub prompt_templates: Vec<PromptTemplate>,
+    pub history: Vec<str>,
+    pub settings_sources: Vec<str>,
+    pub blood_default_provider: str = "",
+    pub blood_default_model: str = "",
+    pub scoped_models: Vec<str>,
+    pub packages: Vec<str>,
+    pub mcp_servers: Vec<str>,
+    pub entry_nonce: str = "bp",
+    pub session_file: str = "",
+    pub mcp_tools: Vec<McpTool> = [],
+    pub mcp_ready: bool = false,
+    pub plugin_dirs: Vec<str> = [],
+    pub hooks: Vec<Hook> = [],
+    pub agents: Vec<AgentDef> = [],
+    pub auto_mode: bool = false,
+    pub memory_flush: bool = false,
+    pub loop_note: str = "",
+    pub interactive: bool = false,
+    pub goal: str = "",
+    pub output_format: str = "",
+    pub json_schema: str = "",
+    pub verbatim: bool = false,
+    pub sandbox: Sandbox = Sandbox {},
+    pub cli_key: bool = false,
+    pub no_memory: bool = false,
+    pub session_started: bool = false,
+    pub stop_blocks: u64 = 0,
+    pub allow_rules: Vec<str> = [],
+    pub ask_rules: Vec<str> = [],
+    pub deny_rules: Vec<str> = [],
+    pub no_web: bool = false,
+    pub no_subagents: bool = false,
+    pub plan_mode: bool = false,
+    pub policy_before_plan: ApprovalPolicy = .Ask,
+    pub ext_ready: bool = false,
+    pub ext_gate: bool = false,
+    pub ext_argv: Vec<str> = [],
+    pub ext_commands: Vec<str> = [],
+    pub oauth_provider: str = "",
+    pub abort_requested: bool = false,
+    pub run_failed: bool = false,
+    pub abort_retry_requested: bool = false,
+    pub steer_all: bool = false,
+    pub follow_all: bool = false,
+    pub clock_iso: str = "1970-01-01T00:00:00.000Z",
+    pub clock_ms: u64 = 0,
+    pub steer_queue: Vec<str> = [],
+    pub follow_queue: Vec<str> = [],
+    pub key_remaps: Vec<str> = [],
+    pub pending_images: Vec<str> = [],
+    pub retry_max: u64 = 3,
+    pub retry_delay_ms: u64 = 2000,
+    pub compaction_enabled: bool = true,
+    pub compaction_reserve: u64 = 16384,
+    pub compaction_keep: u64 = 20000,
+    pub no_tools: bool = false,
+    pub no_builtin_tools: bool = false,
+    pub enabled_tools: Vec<str>,
+    pub excluded_tools: Vec<str>,
+    pub picker_open: bool = false,
+    pub picker_idx: u64 = 0,
+    pub picker_items: Vec<SessionInfo>,
+    pub thinking_picker_open: bool = false,
+    pub thinking_picker_idx: u64 = 0,
+    pub thinking_picker_query: str = "",
+    pub fork_picker_open: bool = false,
+    pub fork_picker_idx: u64 = 0,
+    pub fork_picker_items: Vec<u64>,
+    pub tree_picker_open: bool = false,
+    pub tree_picker_idx: u64 = 0,
+    pub tree_picker_items: Vec<u64>,
+    pub extension_paths: Vec<str>,
+    pub no_extensions: bool = false,
+    pub no_mcp: bool = false,
+    pub no_context_files: bool = false,
+    pub theme_path: str = "",
+    pub no_themes: bool = false,
+    pub custom_palette: Option<Palette> = .None,
+    pub approve_project: bool = false,
+    pub no_approve_project: bool = false,
+    pub verbose: bool = false,
+    pub tui_mode: str = "fullscreen",
+    pub slash_menu_idx: u64 = 0,
+    pub slash_menu_dismissed: bool = false,
+    pub status_text: str = "ready",
+    pub term_width: u64 = 80,
+    pub term_height: u64 = 24,
+    pub scroll_offset: u64 = 0,
+    pub running: bool = true,
+}
+
+pub const PI_VERSION: str = "0.2.0-blood"
+
+pub const DEFAULT_SYSTEM_PROMPT: str = "You are Pi, a minimal terminal coding agent running natively in Blood. You have four core tools: read, write, edit, and bash. Be direct, concise, and precise. Use tools to inspect and modify files rather than guessing."
+
+pub fn AppState.new(cwd: str, provider: str, model: str) -> AppState {
+    AppState {
+        session_id: "session-001",
+        cwd: cwd.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        system_prompt: DEFAULT_SYSTEM_PROMPT,
+        extra_skill_paths: [],
+        extra_prompt_paths: [],
+        session_approved_tools: [],
+        messages: [],
+        context_files: [],
+        skills: [],
+        prompt_templates: [],
+        settings_sources: [],
+        scoped_models: [],
+        packages: [],
+        mcp_servers: [],
+        enabled_tools: [],
+        excluded_tools: [],
+        picker_items: [],
+        fork_picker_items: [],
+        tree_picker_items: [],
+        extension_paths: [],
+        history: [],
+    }
+}
+
+pub fn parse_approval_policy(s: str) -> Option<ApprovalPolicy> {
+    let low = ascii_lower(s.trim())
+    match low {
+        "ask" | "confirm" | "prompt" => .Some(.Ask),
+        "allow" | "auto" | "allow-all" => .Some(.AllowAll),
+        "deny" | "deny-mutating" | "readonly" => .Some(.DenyMutating),
+        _ => .None,
+    }
+}
+
+// Only the read-only built-ins run without asking.
+pub fn tool_needs_approval(name: str) -> bool {
+    match name {
+        "read" | "ls" | "find" | "grep" => false,
+        _ => true,
+    }
+}
+
+pub fn is_session_approved(s: AppState, name: str) -> bool {
+    for t in s.session_approved_tools {
+        if t == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn approve_for_session(mut s: AppState, name: str) {
+    if !is_session_approved(s, name) {
+        s.session_approved_tools.push(name.clone())
+    }
+}
+
+pub fn AppState.add_message(
+    mut s: AppState,
+    role: Role,
+    content: str,
+    thinking: str = "",
+    tool_call: Option<ToolCall> = .None,
+    tool_calls: Vec<ToolCall> = [],
+    tool_result: Option<ToolResult> = .None,
+    tokens_in: u64 = 0,
+    tokens_out: u64 = 0,
+    images: Vec<str> = [],
+) -> u64 {
+    let attached = images.clone()
+    if role == .User && attached.is_empty() {
+        attached = s.pending_images.clone()
+        s.pending_images = []
+    }
+    let id = s.next_id
+    let parent = s.branch_head
+    s.next_id = id + 1
+    s.branch_head = id
+    s.tokens_in += tokens_in
+    s.tokens_out += tokens_out
+    s.messages.push(Message {
+        id,
+        parent_id: parent,
+        role,
+        content: content.clone(),
+        thinking: thinking.clone(),
+        tool_call: tool_call.clone(),
+        tool_calls: tool_calls.clone(),
+        tool_result: tool_result.clone(),
+        images: attached,
+        model: s.model.clone(),
+        tokens_in,
+        tokens_out,
+    })
+    id
+}
+
+pub fn parse_mode(s: str) -> Option<Mode> {
+    let low = ascii_lower(s.trim())
+    match low {
+        "interactive" | "tui" | "text" => .Some(.Interactive),
+        "print" | "p" => .Some(.Print),
+        "json" => .Some(.Json),
+        "rpc" => .Some(.Rpc),
+        _ => .None,
+    }
+}
+
+pub fn parse_theme(s: str) -> Option<ThemeKind> {
+    let low = ascii_lower(s.trim())
+    match low {
+        "dark" => .Some(.Dark),
+        "light" => .Some(.Light),
+        "nord" => .Some(.Nord),
+        _ => .None,
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_cli_args(args: [str]) -> CliConfig {
+    let cfg = CliConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "-h" | "--help" => {
+                cfg.show_help = true
+                i += 1
+            }
+            "-v" | "--version" => {
+                cfg.show_version = true
+                i += 1
+            }
+            "-p" | "--print" | "--single" => {
+                // `--mode json -p` asks for JSON output, in either order.
+                if cfg.mode != .Json && cfg.mode != .Rpc { cfg.mode = .Print }
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    let nxt = args[i + 1]
+                    if nxt.starts_with("@") && nxt.len() > 1 {
+                        cfg.at_files.push(nxt[1..nxt.len()].clone())
+                    } else {
+                        cfg.prompt = nxt.clone()
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "-c" | "--continue" => {
+                cfg.continue_last = true
+                i += 1
+            }
+            "-r" | "--resume" => {
+                // As in Grok: with an ID open that session, without one the latest.
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    cfg.session_open = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.continue_last = true
+                    i += 1
+                }
+            }
+            "--sessions" => {
+                cfg.resume_session = true
+                i += 1
+            }
+            "--allow" | "--allowedTools" | "--allowed-tools" => {
+                if i + 1 < args.len() {
+                    cfg.allow_rules.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "$a needs a rule"
+                    i += 1
+                }
+            }
+            "--deny" | "--disallowedTools" => {
+                if i + 1 < args.len() {
+                    cfg.deny_rules.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "$a needs a rule"
+                    i += 1
+                }
+            }
+            "--cwd" => {
+                if i + 1 < args.len() {
+                    cfg.cwd = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--permission-mode" => {
+                if i + 1 < args.len() {
+                    cfg.permission_mode = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--permission-mode needs a value"
+                    i += 1
+                }
+            }
+            "--always-approve" => {
+                cfg.approval_policy = "allow"
+                i += 1
+            }
+            "--output-format" => {
+                if i + 1 < args.len() {
+                    cfg.output_format = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--output-format needs a value"
+                    i += 1
+                }
+            }
+            "--json-schema" => {
+                if i + 1 < args.len() {
+                    cfg.json_schema = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--json-schema needs a value"
+                    i += 1
+                }
+            }
+            "--prompt-file" => {
+                if i + 1 < args.len() {
+                    cfg.prompt_file = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--prompt-file needs a value"
+                    i += 1
+                }
+            }
+            "--prompt-json" => {
+                if i + 1 < args.len() {
+                    cfg.prompt_json = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--prompt-json needs a value"
+                    i += 1
+                }
+            }
+            "--system-prompt-file" => {
+                if i + 1 < args.len() {
+                    cfg.system_prompt_file = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--system-prompt-file needs a value"
+                    i += 1
+                }
+            }
+            "--sandbox" => {
+                if i + 1 < args.len() {
+                    cfg.sandbox = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--sandbox needs a value"
+                    i += 1
+                }
+            }
+            "--worktree-ref" | "--ref" => {
+                if i + 1 < args.len() {
+                    cfg.worktree_ref = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--worktree-ref needs a value"
+                    i += 1
+                }
+            }
+            "--agent" => {
+                if i + 1 < args.len() {
+                    cfg.agent_name = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--agent needs a value"
+                    i += 1
+                }
+            }
+            "--agents" => {
+                if i + 1 < args.len() {
+                    cfg.agents_json = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--agents needs a value"
+                    i += 1
+                }
+            }
+            "--debug-file" => {
+                if i + 1 < args.len() {
+                    cfg.debug_file = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--debug-file needs a value"
+                    i += 1
+                }
+            }
+            "--verbatim" => {
+                cfg.verbatim = true
+                i += 1
+            }
+            "--trust" => {
+                cfg.trust = true
+                i += 1
+            }
+            "--include-partial-messages" | "--no-alt-screen" | "--fullscreen" | "--minimal" | "--debug" => {
+                // Accepted for Grok command lines; nothing extra to switch on here.
+                i += 1
+            }
+            "--add-dir" => {
+                if i + 1 < args.len() {
+                    cfg.add_dirs.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--add-dir needs a folder"
+                    i += 1
+                }
+            }
+            "-w" | "--worktree" => {
+                cfg.worktree = true
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    cfg.worktree_name = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--fork-session" => {
+                cfg.fork_last = true
+                i += 1
+            }
+            "--disallowed-tools" => {
+                if i + 1 < args.len() {
+                    if !cfg.exclude_tools_spec.is_empty() { cfg.exclude_tools_spec.push(",") }
+                    cfg.exclude_tools_spec.push(args[i + 1])
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--memory-flush" => {
+                cfg.memory_flush = true
+                i += 1
+            }
+            "--no-memory" => {
+                cfg.no_memory = true
+                i += 1
+            }
+            "--disable-web-search" => {
+                cfg.no_web = true
+                i += 1
+            }
+            "--no-subagents" => {
+                cfg.no_subagents = true
+                i += 1
+            }
+            "--no-plan" => {
+                cfg.no_plan = true
+                i += 1
+            }
+            "--session" => {
+                if i + 1 < args.len() {
+                    cfg.session_open = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--session-id" | "-s" => {
+                if i + 1 < args.len() {
+                    cfg.session_id_opt = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--fork" => {
+                cfg.fork_last = true
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    cfg.fork_target = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--list-models" => {
+                cfg.list_models = true
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    cfg.list_models_query = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--models" => {
+                if i + 1 < args.len() {
+                    cfg.models_patterns = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--no-tools" | "-nt" => {
+                cfg.no_tools = true
+                i += 1
+            }
+            "--no-builtin-tools" | "-nbt" => {
+                cfg.no_builtin_tools = true
+                i += 1
+            }
+            "--exclude-tools" | "-xt" => {
+                if i + 1 < args.len() {
+                    cfg.exclude_tools_spec = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--" => {
+                i += 1
+                while i < args.len() {
+                    let arg_v = args[i]
+                    if arg_v.starts_with("@") && arg_v.len() > 1 {
+                        cfg.at_files.push(arg_v[1..arg_v.len()].clone())
+                    } else if cfg.prompt.is_empty() {
+                        cfg.prompt = arg_v.clone()
+                    } else {
+                        cfg.prompt.push(" ")
+                        cfg.prompt.push(arg_v)
+                    }
+                    i += 1
+                }
+            }
+            "--api-key" => {
+                if i + 1 < args.len() {
+                    cfg.api_key = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--extension" | "-e" => {
+                if i + 1 < args.len() {
+                    cfg.extension_paths.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--no-extensions" | "-ne" => {
+                cfg.no_extensions = true
+                i += 1
+            }
+            "--no-mcp" => {
+                cfg.no_mcp = true
+                i += 1
+            }
+            "--theme" => {
+                if i + 1 < args.len() {
+                    cfg.theme_path = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--use-theme" => {
+                if i + 1 < args.len() {
+                    cfg.use_theme = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--no-themes" => {
+                cfg.no_themes = true
+                i += 1
+            }
+            "--approve" | "-a" => {
+                cfg.approve_project = true
+                cfg.no_approve_project = false
+                i += 1
+            }
+            "--no-approve" | "-na" => {
+                cfg.no_approve_project = true
+                cfg.approve_project = false
+                i += 1
+            }
+            "--verbose" => {
+                cfg.verbose = true
+                i += 1
+            }
+            "--tui-mode" => {
+                if i + 1 < args.len() {
+                    cfg.tui_mode = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--no-context-files" | "-nc" => {
+                cfg.no_context_files = true
+                i += 1
+            }
+            "--append-system-prompt" | "--rules" => {
+                if i + 1 < args.len() {
+                    if !cfg.append_system_prompt.is_empty() {
+                        cfg.append_system_prompt.push("\n\n")
+                    }
+                    cfg.append_system_prompt.push(args[i + 1].clone())
+                    cfg.append_system_prompts.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--tools" | "-t" => {
+                if i + 1 < args.len() {
+                    let nxt = args[i + 1]
+                    let is_flag = nxt.starts_with("--")
+                        || nxt == "-p" || nxt == "-c" || nxt == "-r" || nxt == "-t"
+                        || nxt == "-xt" || nxt == "-nt" || nxt == "-nbt" || nxt == "-nc"
+                        || nxt == "-e" || nxt == "-ne" || nxt == "-ns" || nxt == "-np"
+                        || nxt == "-n" || nxt == "-h" || nxt == "-v" || nxt == "-a" || nxt == "-na"
+                    if !is_flag {
+                        cfg.tools_spec = nxt.clone()
+                        i += 2
+                    } else {
+                        cfg.extra_tools = true
+                        i += 1
+                    }
+                } else {
+                    cfg.extra_tools = true
+                    i += 1
+                }
+            }
+            "--no-session" => {
+                cfg.no_session = true
+                i += 1
+            }
+            "--offline" => {
+                cfg.offline = true
+                i += 1
+            }
+            "--no-skills" | "-ns" => {
+                cfg.no_skills = true
+                i += 1
+            }
+            "--no-prompt-templates" | "-np" => {
+                cfg.no_prompt_templates = true
+                i += 1
+            }
+            "--skill" => {
+                if i + 1 < args.len() {
+                    cfg.skill_paths.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--prompt-template" => {
+                if i + 1 < args.len() {
+                    cfg.prompt_template_paths.push(args[i + 1].clone())
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--session-dir" => {
+                if i + 1 < args.len() {
+                    cfg.session_dir = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--agent-dir" => {
+                if i + 1 < args.len() {
+                    cfg.agent_dir = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--name" | "-n" => {
+                if i + 1 < args.len() {
+                    cfg.session_name = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--export" => {
+                if i + 1 < args.len() {
+                    cfg.export_in = args[i + 1].clone()
+                    if i + 2 < args.len() && !args[i + 2].starts_with("-") {
+                        cfg.export_out = args[i + 2].clone()
+                        i += 3
+                    } else {
+                        i += 2
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            "--model" | "-m" => {
+                if i + 1 < args.len() {
+                    cfg.model = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--provider" => {
+                if i + 1 < args.len() {
+                    cfg.provider = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--base-url" => {
+                if i + 1 < args.len() {
+                    cfg.base_url = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--stream-cmd" => {
+                if i + 1 < args.len() {
+                    cfg.stream_cmd = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--codex-bin" => {
+                if i + 1 < args.len() {
+                    cfg.codex_bin = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--codex-thread" | "--resume-id" => {
+                if i + 1 < args.len() {
+                    cfg.codex_thread_id = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--effort" | "--reasoning-effort" | "--thinking" => {
+                if i + 1 < args.len() {
+                    cfg.reasoning_effort = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--approval" => {
+                if i + 1 < args.len() {
+                    cfg.approval_policy = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--max-turns" => {
+                if i + 1 < args.len() {
+                    let n = std.num.parse_u64(args[i + 1]) catch {
+                        std.Malformed { .. } | std.Overflow { .. } => 20u64
+                    }
+                    if n > 0 {
+                        cfg.max_turns = n
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--system" | "--system-prompt" | "--system-prompt-override" => {
+                if i + 1 < args.len() {
+                    cfg.system_prompt = args[i + 1].clone()
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            "--mode" => {
+                if i + 1 < args.len() {
+                    if parse_mode(args[i + 1]) is .Some(m) {
+                        cfg.mode = m
+                    } else {
+                        cfg.unknown_flag = args[i + 1].clone()
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            _ => {
+                if a.starts_with("-") {
+                    cfg.unknown_flag = a.clone()
+                } else if a.starts_with("@") && a.len() > 1 {
+                    cfg.at_files.push(a[1..a.len()].clone())
+                } else if cfg.prompt.is_empty() {
+                    cfg.prompt = a.clone()
+                } else {
+                    cfg.prompt.push(" ")
+                    cfg.prompt.push(a)
+                }
+                i += 1
+            }
+        }
+    }
+    cfg
+}
+
+pub fn parse_slash_command(input: str) -> Option<SlashCmd> {
+    let trimmed = input.trim()
+    if !trimmed.starts_with("/") {
+        return .None
+    }
+    let body = trimmed[1..trimmed.len()]
+    let parts = split_first_word(body)
+    let cmd = ascii_lower(parts.0)
+    let arg = parts.1.trim()
+    if cmd.starts_with("skill:") {
+        let sname = parts.0[6..parts.0.len()].trim()
+        return .Some(.UseSkill { name: sname, args: arg })
+    }
+    match cmd {
+        "help" | "?" => .Some(.Help),
+        "model" | "m" => .Some(.Model { spec: arg }),
+        "clear" | "new" => .Some(.Clear),
+        "compact" => .Some(.Compact),
+        "session" | "status" => .Some(.Session),
+        "sessions" => .Some(.Sessions),
+        "resume" => .Some(.Resume { id: arg }),
+        "name" | "rename" => .Some(.Rename { name: arg }),
+        "clone" => .Some(.Clone),
+        "export" => .Some(.Export { path: arg }),
+        "tree" | "history" => .Some(.Tree),
+        "fork" => {
+            let id = std.num.parse_u64(arg) catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            .Some(.Fork { msg_id: id })
+        }
+        "undo" => .Some(.Undo),
+        "tools" => .Some(.Tools),
+        "approval" | "approve" => .Some(.Approval { mode: arg }),
+        "plan" => .Some(.Plan),
+        "context" | "ctx" => .Some(.Context),
+        "skills" => .Some(.Skills),
+        "prompts" | "templates" => .Some(.Prompts),
+        "reload" => .Some(.Reload),
+        "thinking" => .Some(.Thinking { level: arg }),
+        "show-thinking" => .Some(.ShowThinking),
+        "settings" => .Some(.Settings { spec: arg }),
+        "scoped-models" => .Some(.ScopedModels { spec: arg }),
+        "import" => .Some(.Import { path: arg }),
+        "share" => .Some(.Share { path: arg }),
+        "cd" => .Some(.Cd { path: arg }),
+        "login" | "auth" => .Some(.Login { provider: arg }),
+        "copy" => .Some(.Copy),
+        "hotkeys" => .Some(.Hotkeys),
+        "changelog" => .Some(.Changelog),
+        "bug" => .Some(.Bug { text: arg }),
+        "trust" => .Some(.Trust { mode: arg }),
+        "logout" => .Some(.Logout { provider: arg }),
+        "theme" => .Some(.Theme { name: arg }),
+        "quit" | "exit" | "q" => .Some(.Quit),
+        _ => .Some(.Unknown { name: parts.0.clone(), args: parts.1.clone() }),
+    }
+}
+
+pub fn split_first_word(s: str) -> (str, str) {
+    let t = s.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 32 || b == 9 {
+            return (t[0..i].clone(), t[i..t.len()].trim())
+        }
+    }
+    (t, "")
+}
+
+pub fn all_slash_commands() -> [str; 59] {
+    [
+        "/help", "/model", "/scoped-models", "/settings",
+        "/tools", "/approval", "/plan", "/context", "/skills",
+        "/prompts", "/reload", "/session", "/sessions",
+        "/resume", "/name", "/clone", "/export",
+        "/import", "/share", "/tree", "/fork",
+        "/undo", "/compact", "/clear", "/thinking", "/show-thinking",
+        "/cd", "/theme", "/login", "/quit",
+        "/copy", "/hotkeys", "/changelog", "/bug", "/trust", "/logout",
+        "/rewind", "/delete", "/effort", "/always-approve", "/auto-review", "/workflow", "/workflows", "/deep-research", "/dream", "/view-plan", "/memory",
+        "/remember", "/forget", "/flush", "/hooks", "/plugins", "/mcps",
+        "/todos", "/loop", "/goal", "/btw", "/doctor", "/session-info",
+    ]
+}
+
+pub fn builtin_slash_items() -> Vec<SlashItem> {
+    [
+        SlashItem { cmd: "/help", desc: "show command reference" },
+        SlashItem { cmd: "/model", desc: "show or switch provider/model" },
+        SlashItem { cmd: "/scoped-models", desc: "view or set model filter patterns" },
+        SlashItem { cmd: "/settings", desc: "view or update merged settings" },
+        SlashItem { cmd: "/tools", desc: "list active tools" },
+        SlashItem { cmd: "/approval", desc: "ask | allow | deny | reset" },
+        SlashItem { cmd: "/plan", desc: "toggle plan mode" },
+        SlashItem { cmd: "/context", desc: "list loaded context files" },
+        SlashItem { cmd: "/skills", desc: "list discovered skills" },
+        SlashItem { cmd: "/prompts", desc: "list discovered prompt templates" },
+        SlashItem { cmd: "/reload", desc: "reload context, skills, templates" },
+        SlashItem { cmd: "/session", desc: "show session status and thread id" },
+        SlashItem { cmd: "/sessions", desc: "list saved sessions" },
+        SlashItem { cmd: "/resume", desc: "resume a saved session by id" },
+        SlashItem { cmd: "/name", desc: "set session display name (/rename)" },
+        SlashItem { cmd: "/clone", desc: "clone current session to new id" },
+        SlashItem { cmd: "/export", desc: "export transcript (.html/.md/.jsonl)" },
+        SlashItem { cmd: "/import", desc: "import a JSONL session file" },
+        SlashItem { cmd: "/share", desc: "upload gist for viewer URL (/share <path> for local HTML)" },
+        SlashItem { cmd: "/tree", desc: "open navigable session branch tree" },
+        SlashItem { cmd: "/fork", desc: "fork from a user message into a new session" },
+        SlashItem { cmd: "/undo", desc: "rewind before last user turn" },
+        SlashItem { cmd: "/copy", desc: "copy the last reply" },
+        SlashItem { cmd: "/hotkeys", desc: "show keyboard shortcuts" },
+        SlashItem { cmd: "/changelog", desc: "show what changed" },
+        SlashItem { cmd: "/bug", desc: "write a bug report file" },
+        SlashItem { cmd: "/trust", desc: "trust or ignore this project" },
+        SlashItem { cmd: "/logout", desc: "how to remove saved credentials" },
+        SlashItem { cmd: "/compact", desc: "summarize older branch messages" },
+        SlashItem { cmd: "/clear", desc: "start a fresh empty session" },
+        SlashItem { cmd: "/thinking", desc: "show or set reasoning effort" },
+        SlashItem { cmd: "/show-thinking", desc: "toggle thinking block display" },
+        SlashItem { cmd: "/cd", desc: "change working directory" },
+        SlashItem { cmd: "/theme", desc: "switch theme (dark/light/nord)" },
+        SlashItem { cmd: "/login", desc: "show Codex & API key auth info" },
+        SlashItem { cmd: "/quit", desc: "exit Pi" },
+    ]
+}
+
+pub fn filtered_slash_items(
+    prefix: str,
+    skills: [SkillEntry],
+    templates: [PromptTemplate],
+) -> Vec<SlashItem> {
+    let out: Vec<SlashItem> = []
+    if !prefix.starts_with("/") || prefix.contains(" ") || prefix.contains("\n") {
+        return out
+    }
+    let low = ascii_lower(prefix)
+    for item in builtin_slash_items() {
+        if item.cmd.starts_with(low) {
+            out.push(item.clone())
+        }
+    }
+    for sk in skills {
+        let cmd = "/skill:${sk.name}"
+        if ascii_lower(cmd).starts_with(low) {
+            let d = if sk.description.is_empty() { "skill" } else { sk.description.clone() }
+            out.push(SlashItem { cmd, desc: d })
+        }
+    }
+    for tpl in templates {
+        let cmd = "/${tpl.name}"
+        if ascii_lower(cmd).starts_with(low) {
+            let d = if tpl.description.is_empty() { "prompt template" } else { tpl.description.clone() }
+            out.push(SlashItem { cmd, desc: d })
+        }
+    }
+    out
+}

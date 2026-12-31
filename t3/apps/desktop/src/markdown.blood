@@ -1,0 +1,109 @@
+namespace t3_desktop
+
+// Markdown blocks and spans beyond paragraphs: links, tables, quotes and rules.
+
+pub struct LinkSpan {
+    pub from: u64,
+    pub to: u64,
+    pub url: str,
+}
+
+/// `[label](url)` starting at `at`: where the label ends and where the whole link ends.
+pub fn link_at(line: str, at: u64) -> Option<(u64, u64)> {
+    if line.byte(at) != 91u8 { return .None }
+    let mid = at + 1
+    while mid + 1 < line.len() && !(line.byte(mid) == 93u8 && line.byte(mid + 1) == 40u8) { mid = mid + 1 }
+    if mid + 1 >= line.len() || mid == at + 1 { return .None }
+    let end = mid + 2
+    while end < line.len() && line.byte(end) != 41u8 { end = end + 1 }
+    if end >= line.len() { return .None }
+    .Some((mid, end + 1))
+}
+
+/// Where a bare web address starting at `at` stops; `at` when there is none.
+pub fn url_end(line: str, at: u64) -> u64 {
+    if at + 8 > line.len() || line.byte(at) != 104u8 || line[at..at + 8] != "https://" { return at }
+    let end = at + 8
+    while end < line.len() && line.byte(end) != 32u8 && line.byte(end) != 41u8 && line.byte(end) != 93u8 { end = end + 1 }
+    // Sentence punctuation is not part of the address.
+    while end > at + 8 && (line.byte(end - 1) == 46u8 || line.byte(end - 1) == 44u8) { end = end - 1 }
+    if end == at + 8 { at } else { end }
+}
+
+pub fn is_table_line(line: str) -> bool {
+    let t = line.trim()
+    t.len() > 1 && t.byte(0) == 124u8 && t.byte(t.len() - 1) == 124u8
+}
+
+/// The cells of a `| a | b |` row.
+pub fn table_cells(line: str) -> Vec<str> {
+    let t = line.trim().clone()
+    let cells: Vec<str> = Vec.new()
+    let inner = t[1..t.len() - 1].clone()
+    for part in inner.split("|") { cells.push(part.trim().replace("**", "").replace("`", "")) }
+    cells
+}
+
+/// The `|---|---|` line under a header row.
+pub fn is_divider(line: str) -> bool {
+    let t = line.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b != 124u8 && b != 45u8 && b != 58u8 && b != 32u8 { return false }
+    }
+    t.len() > 2
+}
+
+fn draw_table(rows: Vec<str>, mut v: ui.View<Msg>) {
+    let head = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+    let cell = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xD4D4D4, 1.0)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x262626, 1.0)) })
+    let grid: Vec<str> = Vec.new()
+    for i in 0..rows.len() {
+        if !is_divider(rows[i].clone()) { grid.push(rows[i].clone()) }
+    }
+    let widest: Vec<u64> = Vec.new()
+    for r in 0..grid.len() {
+        let cells = table_cells(grid[r].clone())
+        for c in 0..cells.len() {
+            if c == widest.len() { widest.push(3u64) }
+            if cells[c].len() > widest[c] { widest[c] = cells[c].len() }
+        }
+    }
+    let total = 0u64
+    for c in 0..widest.len() {
+        if widest[c] > 60 { widest[c] = 60 }
+        total = total + widest[c]
+    }
+    if total == 0 { return }
+    let room = 620.0f32
+    for r in 0..grid.len() {
+        let cells = table_cells(grid[r].clone())
+        v.row_ix(r, ui.Box { w: .Fill, pad: ui.Insets { left: 0.0, top: 5.0, right: 0.0, bottom: 5.0 }, gap: 10.0 }) { mut v =>
+            for c in 0..cells.len() {
+                let width = room * widest[c].to_f32() / total.to_f32()
+                let chars = (width / 7.0f32).to_u64()
+                let parts = wrap_line(cells[c].clone(), if chars < 4 { 4u64 } else { chars })
+                v.col_ix(c, ui.Box { w: .Fixed(width), gap: 2.0 }) { mut v =>
+                    for p in 0..parts.len() { v.text("t_$p", parts[p].clone(), if r == 0 { head } else { cell }) }
+                }
+            }
+        }
+        v.col_at("rule", r, ui.Box { w: .Fill, h: .Fixed(1.0), style: line }) { mut v => v.spacer("fill", .Fill, .Hug) }
+    }
+}
+
+test "links, addresses and table rows are recognised" {
+    assert link_at("[docs](https://a.test/x) end", 0) is .Some((5, 24))
+    assert link_at("[1] and (2)", 0) is .None
+    assert url_end("see https://a.test/x.", 4) == 20u64
+    assert url_end("https:// nothing", 0) == 0u64
+    assert is_table_line("| a | b |")
+    assert is_divider("|---|:--:|")
+    assert table_cells("| a | **b** |")[1] == "b"
+    let s = inline_styles("go [here](https://a.test) or https://b.test now")
+    assert s.text == "go here or https://b.test now"
+    assert s.links.len() == 2
+    assert s.links[0].url == "https://a.test"
+    assert s.kinds[3] == 3u8
+}

@@ -1,0 +1,351 @@
+namespace blood_pi
+
+pub const ESC: str = "\x1b"
+pub const RESET: str = "\x1b[0m"
+pub const BOLD: str = "\x1b[1m"
+pub const DIM: str = "\x1b[2m"
+pub const ITALIC: str = "\x1b[3m"
+pub const CLEAR_SCREEN: str = "\x1b[2J\x1b[H"
+pub const CLEAR_LINE: str = "\x1b[2K\r"
+
+@derive(Eq, Show)
+pub struct Palette {
+    pub accent: str,
+    pub muted: str,
+    pub user: str,
+    pub assistant: str,
+    pub tool: str,
+    pub ok: str,
+    pub warn: str,
+    pub err: str,
+    pub border: str,
+}
+
+pub fn palette_for(theme: ThemeKind) -> Palette {
+    match theme {
+        .System => system_palette(),
+        .Dark => Palette {
+            accent: "\x1b[38;5;204m",
+            muted: "\x1b[38;5;244m",
+            user: "\x1b[38;5;117m",
+            assistant: "\x1b[38;5;252m",
+            tool: "\x1b[38;5;221m",
+            ok: "\x1b[38;5;114m",
+            warn: "\x1b[38;5;215m",
+            err: "\x1b[38;5;203m",
+            border: "\x1b[38;5;239m",
+        },
+        .Light => Palette {
+            accent: "\x1b[38;5;160m",
+            muted: "\x1b[38;5;242m",
+            user: "\x1b[38;5;25m",
+            assistant: "\x1b[38;5;235m",
+            tool: "\x1b[38;5;130m",
+            ok: "\x1b[38;5;28m",
+            warn: "\x1b[38;5;166m",
+            err: "\x1b[38;5;160m",
+            border: "\x1b[38;5;250m",
+        },
+        .Nord => Palette {
+            accent: "\x1b[38;5;110m",
+            muted: "\x1b[38;5;243m",
+            user: "\x1b[38;5;116m",
+            assistant: "\x1b[38;5;253m",
+            tool: "\x1b[38;5;180m",
+            ok: "\x1b[38;5;150m",
+            warn: "\x1b[38;5;216m",
+            err: "\x1b[38;5;174m",
+            border: "\x1b[38;5;240m",
+        },
+    }
+}
+
+pub fn style_text(text: str, code: str, use_color: bool) -> str {
+    if !use_color || code.is_empty() {
+        return text.clone()
+    }
+    "$code$text$RESET"
+}
+
+pub fn strip_ansi(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == 27 && i + 1 < input.len() && input.byte(i + 1) == 91 {
+            i += 2
+            while i < input.len() {
+                let c = input.byte(i)
+                i += 1
+                if c >= 64 && c <= 126 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { _ => input.clone() }
+}
+
+pub fn visible_len(input: str) -> u64 {
+    let plain = strip_ansi(input)
+    let count: u64 = 0
+    for _ in plain.chars() {
+        count += 1
+    }
+    count
+}
+
+pub fn repeat_str(unit: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(unit)
+    }
+    out
+}
+
+pub fn rule_line(width: u64, ch: str, color: str, use_color: bool) -> str {
+    let w = if width > 4 { width } else { 4 }
+    style_text(repeat_str(ch, w), color, use_color)
+}
+
+pub fn truncate_text(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let keep = if max_chars > 3 { max_chars - 3 } else { max_chars }
+    let idx: u64 = 0
+    let count: u64 = 0
+    let cut_idx: u64 = 0
+    while idx < s.len() {
+        if count == keep {
+            cut_idx = idx
+        }
+        if count >= max_chars {
+            if max_chars <= 3 {
+                return s[0..idx].clone()
+            }
+            let cut = s.floor_char_boundary(cut_idx)
+            let out = s[0..cut].clone()
+            out.push("...")
+            return out
+        }
+        let d = std.text.decode_char(s, idx)
+        idx += d.len
+        count += 1
+    }
+    s.clone()
+}
+
+pub fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let w = if width < 16 { 16 } else { width }
+    let out: Vec<str> = []
+    let raw_lines = text.lines()
+    for line in raw_lines {
+        if line.is_empty() {
+            out.push("")
+            continue
+        }
+        let words = line.split(" ")
+        let cur = ""
+        let cur_len: u64 = 0
+        for word in words {
+            let wl = visible_len(word)
+            if cur.is_empty() {
+                cur = word.clone()
+                cur_len = wl
+            } else if cur_len + 1 + wl <= w {
+                cur.push(" ")
+                cur.push(word)
+                cur_len += 1 + wl
+            } else {
+                out.push(cur)
+                cur = word.clone()
+                cur_len = wl
+            }
+        }
+        out.push(cur)
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let vl = visible_len(s)
+    if vl >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    out.push(repeat_str(" ", width - vl))
+    out
+}
+
+pub fn active_palette(s: AppState) -> Palette {
+    match s.custom_palette {
+        .Some(pal) => pal.clone(),
+        .None => palette_for(s.theme),
+    }
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u64()) }
+    .None
+}
+
+priv fn hex_pair_val(s: str, off: u64) -> Option<u64> {
+    if off + 1u64 >= s.len() { return .None }
+    let hi = hex_digit_val(s.byte(off))?
+    let lo = hex_digit_val(s.byte(off + 1u64))?
+    .Some(hi * 16u64 + lo)
+}
+
+pub fn parse_theme_color(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if t.starts_with("\x1b[") {
+        return .Some(t.clone())
+    }
+    if t.starts_with("#") && t.len() == 7u64 {
+        let r = hex_pair_val(t, 1u64)?
+        let g = hex_pair_val(t, 3u64)?
+        let b = hex_pair_val(t, 5u64)?
+        return .Some("\x1b[38;2;$r;$g;${b}m")
+    }
+    let idx_opt: Option<u64> = try {
+        Option.Some(std.text.parse_u64(t)?)
+    } catch {
+        _ => Option.None
+    }
+    if idx_opt is .Some(n) {
+        if n <= 255u64 {
+            return .Some("\x1b[38;5;${n}m")
+        }
+    }
+    .None
+}
+
+priv fn resolve_theme_value(doc: std.json.Value, val: str) -> Option<str> {
+    let t = val.trim()
+    if parse_theme_color(t) is .Some(code) {
+        return .Some(code)
+    }
+    if doc.get_view("vars") is .Some(vars) {
+        let mapped = json_str_field(vars, t)
+        if !mapped.is_empty() {
+            return parse_theme_color(mapped)
+        }
+    }
+    .None
+}
+
+priv fn theme_lookup_field(doc: std.json.Value, use_colors_sub: bool, key: str) -> str {
+    if use_colors_sub {
+        if doc.get_view("colors") is .Some(c) {
+            return json_str_field(c, key)
+        }
+    }
+    json_str_field(doc, key)
+}
+
+pub fn load_custom_theme_file(path: str, base: Palette) -> Result<Palette, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => return .Err("error: cannot read theme file '$path': ${kind.message()}"),
+        std.Malformed { .. } => return .Err("error: theme file '$path' is not valid UTF-8"),
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err("error: theme file '$path' contains invalid JSON"),
+    }
+    let pal = Palette {
+        accent: base.accent.clone(),
+        muted: base.muted.clone(),
+        user: base.user.clone(),
+        assistant: base.assistant.clone(),
+        tool: base.tool.clone(),
+        ok: base.ok.clone(),
+        warn: base.warn.clone(),
+        err: base.err.clone(),
+        border: base.border.clone(),
+    }
+    let use_colors_sub = doc.get_view("colors") is .Some(_)
+    let matched: u64 = 0u64
+
+    let c_accent = theme_lookup_field(doc, use_colors_sub, "accent")
+    if !c_accent.is_empty() {
+        match resolve_theme_value(doc, c_accent) {
+            .Some(code) => { pal.accent = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_accent' for 'accent' in '$path'"),
+        }
+    }
+    let c_muted = theme_lookup_field(doc, use_colors_sub, "muted")
+    if !c_muted.is_empty() {
+        match resolve_theme_value(doc, c_muted) {
+            .Some(code) => { pal.muted = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_muted' for 'muted' in '$path'"),
+        }
+    }
+    let c_user = theme_lookup_field(doc, use_colors_sub, "user")
+    if c_user.is_empty() { c_user = theme_lookup_field(doc, use_colors_sub, "userMessageText") }
+    if !c_user.is_empty() {
+        match resolve_theme_value(doc, c_user) {
+            .Some(code) => { pal.user = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_user' for 'user' in '$path'"),
+        }
+    }
+    let c_asst = theme_lookup_field(doc, use_colors_sub, "assistant")
+    if c_asst.is_empty() { c_asst = theme_lookup_field(doc, use_colors_sub, "text") }
+    if !c_asst.is_empty() {
+        match resolve_theme_value(doc, c_asst) {
+            .Some(code) => { pal.assistant = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_asst' for 'assistant' in '$path'"),
+        }
+    }
+    let c_tool = theme_lookup_field(doc, use_colors_sub, "tool")
+    if c_tool.is_empty() { c_tool = theme_lookup_field(doc, use_colors_sub, "toolTitle") }
+    if !c_tool.is_empty() {
+        match resolve_theme_value(doc, c_tool) {
+            .Some(code) => { pal.tool = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_tool' for 'tool' in '$path'"),
+        }
+    }
+    let c_ok = theme_lookup_field(doc, use_colors_sub, "ok")
+    if c_ok.is_empty() { c_ok = theme_lookup_field(doc, use_colors_sub, "success") }
+    if !c_ok.is_empty() {
+        match resolve_theme_value(doc, c_ok) {
+            .Some(code) => { pal.ok = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_ok' for 'ok' in '$path'"),
+        }
+    }
+    let c_warn = theme_lookup_field(doc, use_colors_sub, "warn")
+    if c_warn.is_empty() { c_warn = theme_lookup_field(doc, use_colors_sub, "warning") }
+    if !c_warn.is_empty() {
+        match resolve_theme_value(doc, c_warn) {
+            .Some(code) => { pal.warn = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_warn' for 'warn' in '$path'"),
+        }
+    }
+    let c_err = theme_lookup_field(doc, use_colors_sub, "err")
+    if c_err.is_empty() { c_err = theme_lookup_field(doc, use_colors_sub, "error") }
+    if !c_err.is_empty() {
+        match resolve_theme_value(doc, c_err) {
+            .Some(code) => { pal.err = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_err' for 'err' in '$path'"),
+        }
+    }
+    let c_border = theme_lookup_field(doc, use_colors_sub, "border")
+    if !c_border.is_empty() {
+        match resolve_theme_value(doc, c_border) {
+            .Some(code) => { pal.border = code; matched += 1u64 }
+            .None => return .Err("error: invalid color '$c_border' for 'border' in '$path'"),
+        }
+    }
+    if matched == 0u64 {
+        return .Err("error: theme file '$path' contains no recognized color keys")
+    }
+    .Ok(pal)
+}

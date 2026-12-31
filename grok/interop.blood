@@ -1,0 +1,694 @@
+namespace blood_pi
+
+// Interoperability helpers for:
+//   1. Package management (`install`/`remove`/`uninstall`/`list`/`update`) via settings.json
+//   2. MCP stdio client (`initialize` -> `notifications/initialized` -> `tools/list` -> `tools/call`)
+//   3. Unmodified Pi runtime compatibility host (`--mode rpc`) for JS/TS extensions
+
+pub fn process_cwd_real() -> str needs { StdioProcSys, std.sys.Env } {
+    let buf: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        buf.push(0u8)
+        k += 1u64
+    }
+    let n = StdioProcSys.bc_getcwd(mut buf.slice_mut(0u64, 4096u64))
+    if n > 0i64 {
+        let s = decode_utf8_bytes_lossy(buf[0u64..n.to_u64()])
+        if !s.is_empty() {
+            return s
+        }
+    }
+    std.sys.Env.var_non_empty("PWD") ?? "."
+}
+
+pub fn settings_target_path(agent_dir: str, cwd: str, local_scope: bool) -> str {
+    if local_scope {
+        resolve_path(cwd, ".pi/settings.json")
+    } else {
+        std.path.join(agent_dir, "settings.json")
+    }
+}
+
+pub fn encode_str_array_json(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${json_escape(items[i])}\"")
+    }
+    out.push("]")
+    out
+}
+
+pub fn write_settings_packages(
+    path: str,
+    packages: [str],
+    mcp_servers: [str],
+) -> Result<str, str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => () }
+    }
+    let existing = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    // Preserve known top-level fields if existing JSON is present.
+    let st = PiSettings {}
+    if !existing.trim().is_empty() {
+        let _ = apply_settings_json(existing, path, mut st)
+    }
+    let out = "{"
+    let first = true
+    if !st.default_provider.is_empty() {
+        out.push("\"defaultProvider\":\"${json_escape(st.default_provider)}\"")
+        first = false
+    }
+    if !st.default_model.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"defaultModel\":\"${json_escape(st.default_model)}\"")
+        first = false
+    }
+    if !st.default_thinking_level.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"defaultThinkingLevel\":\"${json_escape(st.default_thinking_level)}\"")
+        first = false
+    }
+    if !st.theme.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"theme\":\"${json_escape(st.theme)}\"")
+        first = false
+    }
+    if !st.session_dir.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"sessionDir\":\"${json_escape(st.session_dir)}\"")
+        first = false
+    }
+    if !st.approval_policy.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"approvalPolicy\":\"${json_escape(st.approval_policy)}\"")
+        first = false
+    }
+    if !st.enabled_models.is_empty() {
+        if !first { out.push(",") }
+        out.push("\"enabledModels\":${encode_str_array_json(st.enabled_models.view_of())}")
+        first = false
+    }
+    if !first { out.push(",") }
+    out.push("\"packages\":${encode_str_array_json(packages)}")
+    if !mcp_servers.is_empty() {
+        out.push(",\"mcpServers\":${encode_str_array_json(mcp_servers)}")
+    }
+    out.push("}\n")
+    let res: Result<str, str> = try {
+        std.sys.write_text(path, out)?
+        Result.Ok(path.clone())
+    } catch {
+        e => Result.Err("failed to write '$path': $e")
+    }
+    res
+}
+
+pub fn pkg_load_lists(path: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return ([], [])
+    }
+    let st = PiSettings {}
+    if !raw.trim().is_empty() {
+        let _ = apply_settings_json(raw, path, mut st)
+    }
+    (st.packages, st.mcp_servers)
+}
+
+pub fn pkg_install(agent_dir: str, cwd: str, source: str, local_scope: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let s = source.trim()
+    if s.is_empty() {
+        return .Err("Usage: blood-grok install <source> [-l]")
+    }
+    let path = settings_target_path(agent_dir, cwd, local_scope)
+    let (pkgs, mcps) = pkg_load_lists(path)
+    for p in pkgs {
+        if p == s {
+            return .Ok("Package '$s' is already in $path")
+        }
+    }
+    pkgs.push(s.clone())
+    match write_settings_packages(path, pkgs.view_of(), mcps.view_of()) {
+        .Ok(_) => .Ok("Installed package '$s' in $path"),
+        .Err(em) => .Err(em),
+    }
+}
+
+pub fn pkg_remove(agent_dir: str, cwd: str, source: str, local_scope: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let s = source.trim()
+    if s.is_empty() {
+        return .Err("Usage: blood-grok remove <source> [-l]")
+    }
+    let path = settings_target_path(agent_dir, cwd, local_scope)
+    let (pkgs, mcps) = pkg_load_lists(path)
+    let next: Vec<str> = []
+    let removed = false
+    for p in pkgs {
+        if p == s {
+            removed = true
+        } else {
+            next.push(p.clone())
+        }
+    }
+    if !removed {
+        return .Err("Package '$s' not found in $path")
+    }
+    match write_settings_packages(path, next.view_of(), mcps.view_of()) {
+        .Ok(_) => .Ok("Removed package '$s' from $path"),
+        .Err(em) => .Err(em),
+    }
+}
+
+pub fn pkg_list_text(agent_dir: str, cwd: str) -> str needs { std.sys.Fs } {
+    let st = load_merged_settings(agent_dir, cwd)
+    if st.packages.is_empty() {
+        return "No packages configured in settings.json."
+    }
+    let out = "Configured packages (${st.packages.len()}):\n"
+    for p in st.packages {
+        out.push("  $p\n")
+    }
+    out
+}
+
+pub fn mcp_add_server(agent_dir: str, cwd: str, spec: str, local_scope: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let s = spec.trim()
+    if s.is_empty() {
+        return .Err("Usage: blood-grok mcp add <command-or-name> [-l]")
+    }
+    let path = settings_target_path(agent_dir, cwd, local_scope)
+    let (pkgs, mcps) = pkg_load_lists(path)
+    for m in mcps {
+        if m == s {
+            return .Ok("MCP server '$s' is already in $path")
+        }
+    }
+    mcps.push(s.clone())
+    match write_settings_packages(path, pkgs.view_of(), mcps.view_of()) {
+        .Ok(_) => .Ok("Added MCP server '$s' to $path"),
+        .Err(em) => .Err(em),
+    }
+}
+
+pub fn mcp_remove_server(agent_dir: str, cwd: str, spec: str, local_scope: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let s = spec.trim()
+    if s.is_empty() {
+        return .Err("Usage: blood-grok mcp remove <name> [-l]")
+    }
+    let path = settings_target_path(agent_dir, cwd, local_scope)
+    let (pkgs, mcps) = pkg_load_lists(path)
+    let next: Vec<str> = []
+    let removed = false
+    for m in mcps {
+        if m == s {
+            removed = true
+        } else {
+            next.push(m.clone())
+        }
+    }
+    if !removed {
+        return .Err("MCP server '$s' not found in $path")
+    }
+    match write_settings_packages(path, pkgs.view_of(), next.view_of()) {
+        .Ok(_) => .Ok("Removed MCP server '$s' from $path"),
+        .Err(em) => .Err(em),
+    }
+}
+
+// Talks directly to any stdio MCP server via JSON-RPC:
+// initialize -> notifications/initialized -> tools/list (and optional tools/call).
+pub fn mcp_stdio_probe(
+    argv: [str],
+    cwd: str,
+    call_tool: str = "",
+    call_args_json: str = "{}",
+) -> Result<str, str> needs { StdioProcSys } {
+    let child_res: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv, cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match child_res {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => {
+            return .Err("failed to spawn MCP server: $detail")
+        }
+    }
+    defer { let _ = stop_child(mut child, 15i32) }
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"blood-pi\",\"version\":\"$PI_VERSION\"}}}"
+    if !write_child_line(child, init_req) {
+        return .Err("failed to write MCP initialize")
+    }
+    let init_ok = false
+    let tries: u64 = 0u64
+    while tries < 40u64 {
+        tries += 1u64
+        match read_child_line(mut child, 150i32) {
+            .Timeout => continue,
+            .Eof => return .Err("MCP server closed stdout during initialize"),
+            .Err { detail } => return .Err("MCP read error: $detail"),
+            .Line { text } => {
+                if text.contains("\"id\":1") || text.contains("\"id\": 1") {
+                    init_ok = true
+                    break
+                }
+            }
+        }
+    }
+    if !init_ok {
+        return .Err("MCP server timed out waiting for initialize response")
+    }
+    let _ = write_child_line(child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+    if call_tool.is_empty() {
+        let _ = write_child_line(child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        let t2: u64 = 0u64
+        while t2 < 40u64 {
+            t2 += 1u64
+            match read_child_line(mut child, 150i32) {
+                .Timeout => continue,
+                .Eof => return .Err("MCP server closed stdout during tools/list"),
+                .Err { detail } => return .Err("MCP read error: $detail"),
+                .Line { text } => {
+                    if text.contains("\"id\":2") || text.contains("\"id\": 2") {
+                        return .Ok(text)
+                    }
+                }
+            }
+        }
+        return .Err("MCP server timed out waiting for tools/list")
+    }
+
+    let args_j = if call_args_json.trim().is_empty() { "{}" } else { call_args_json.trim() }
+    let call_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"${json_escape(call_tool)}\",\"arguments\":$args_j}}"
+    let _ = write_child_line(child, call_req)
+    let t3: u64 = 0u64
+    while t3 < 40u64 {
+        t3 += 1u64
+        match read_child_line(mut child, 150i32) {
+            .Timeout => continue,
+            .Eof => return .Err("MCP server closed stdout during tools/call"),
+            .Err { detail } => return .Err("MCP read error: $detail"),
+            .Line { text } => {
+                if text.contains("\"id\":3") || text.contains("\"id\": 3") {
+                    return .Ok(text)
+                }
+            }
+        }
+    }
+    .Err("MCP server timed out waiting for tools/call")
+}
+
+pub fn detect_pi_host_bin(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOOD_PI_HOST_BIN") is .Some(env_bin) {
+        return env_bin
+    }
+    let local_bin = std.path.join(home, ".local/bin/pi")
+    if std.sys.Fs.exists(local_bin) catch { std.sys.IoError { .. } => false } {
+        return local_bin
+    }
+    ""
+}
+
+// Builds argv for launching the unmodified installed Pi runtime via `--mode rpc`,
+// forwarding explicit user options supported by Pi 1.11.0.
+pub fn pi_host_build_argv(pi_bin: str, s: AppState) -> Vec<str> {
+    let argv: Vec<str> = [pi_bin.clone(), "--mode", "rpc"]
+    if s.no_extensions {
+        argv.push("--no-extensions")
+    }
+    for ext in s.extension_paths {
+        argv.push("-e")
+        argv.push(ext.clone())
+    }
+    if s.no_mcp {
+        argv.push("--no-mcp")
+    }
+    if s.no_tools {
+        argv.push("--no-tools")
+    }
+    if s.no_builtin_tools {
+        argv.push("--no-builtin-tools")
+    }
+    if !s.enabled_tools.is_empty() {
+        argv.push("--tools")
+        argv.push(std.text.join(s.enabled_tools, ","))
+    }
+    if !s.excluded_tools.is_empty() {
+        argv.push("--exclude-tools")
+        argv.push(std.text.join(s.excluded_tools, ","))
+    }
+    if s.no_skills {
+        argv.push("--no-skills")
+    }
+    for sk_p in s.extra_skill_paths {
+        argv.push("--skill")
+        argv.push(sk_p.clone())
+    }
+    if s.no_prompt_templates {
+        argv.push("--no-prompt-templates")
+    }
+    for pt_p in s.extra_prompt_paths {
+        argv.push("--prompt-template")
+        argv.push(pt_p.clone())
+    }
+    if s.no_themes {
+        argv.push("--no-themes")
+    } else if !s.theme_path.is_empty() {
+        argv.push("--theme")
+        argv.push(s.theme_path.clone())
+    }
+    if s.no_context_files {
+        argv.push("--no-context-files")
+    }
+    if !s.session_name.is_empty() {
+        argv.push("--name")
+        argv.push(s.session_name.clone())
+    }
+    if !s.scoped_models.is_empty() {
+        argv.push("--models")
+        argv.push(std.text.join(s.scoped_models, ","))
+    }
+    if s.offline {
+        argv.push("--offline")
+    }
+    if s.verbose {
+        argv.push("--verbose")
+    }
+    if !s.tui_mode.is_empty() {
+        argv.push("--tui-mode")
+        argv.push(s.tui_mode.clone())
+    }
+    if s.approve_project {
+        argv.push("--approve")
+    }
+    if s.no_approve_project {
+        argv.push("--no-approve")
+    }
+    if s.no_session {
+        argv.push("--no-session")
+    } else if !s.session_id.is_empty() {
+        argv.push("--session-id")
+        argv.push(s.session_id.clone())
+    }
+    if !s.session_dir.is_empty() {
+        argv.push("--session-dir")
+        argv.push(s.session_dir.clone())
+    }
+    if !s.base_instructions.is_empty() {
+        argv.push("--system-prompt")
+        argv.push(s.base_instructions.clone())
+    }
+    if !s.developer_instructions.is_empty() {
+        argv.push("--append-system-prompt")
+        argv.push(s.developer_instructions.clone())
+    }
+    if !s.reasoning_effort.is_empty() {
+        argv.push("--thinking")
+        argv.push(s.reasoning_effort.clone())
+    }
+    // Only forward --provider/--model when an explicit non-local model is set;
+    // official Pi requires --model with --provider and uses "openai-codex" rather than "codex".
+    if !s.model.is_empty() && s.provider != "local" {
+        if !s.provider.is_empty() && s.provider != "codex" {
+            argv.push("--provider")
+            argv.push(s.provider.clone())
+        }
+        argv.push("--model")
+        argv.push(s.model.clone())
+    }
+    argv
+}
+
+pub fn pi_host_run_prompt_with_state(
+    pi_bin: str,
+    s: AppState,
+    prompt: str,
+) -> Result<str, str> needs { StdioProcSys } {
+    if pi_bin.is_empty() {
+        return .Err("no unmodified Pi runtime found (set BLOOD_PI_HOST_BIN or install pi)")
+    }
+    let argv = pi_host_build_argv(pi_bin, s)
+    pi_host_run_argv(argv, s.cwd, prompt)
+}
+
+// Compatibility bridge: launches the unmodified installed Pi runtime via `--mode rpc`
+// with explicit `-e <extension>` flags to execute JS/TS extensions natively.
+pub fn pi_host_run_prompt(
+    pi_bin: str,
+    cwd: str,
+    extensions: [str],
+    prompt: str,
+) -> Result<str, str> needs { StdioProcSys } {
+    if pi_bin.is_empty() {
+        return .Err("no unmodified Pi runtime found (set BLOOD_PI_HOST_BIN or install pi)")
+    }
+    let argv: Vec<str> = [pi_bin.clone(), "--mode", "rpc"]
+    for ext in extensions {
+        argv.push("-e")
+        argv.push(ext.clone())
+    }
+    pi_host_run_argv(argv, cwd, prompt)
+}
+
+priv fn pi_host_run_argv(
+    argv: Vec<str>,
+    cwd: str,
+    prompt: str,
+) -> Result<str, str> needs { StdioProcSys } {
+    let child_res: Result<ChildProc, ProcError> = try {
+        Result.Ok(spawn_child(argv.view_of(), cwd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let child = match child_res {
+        .Ok(c) => c,
+        .Err(ProcError.SpawnFailed { detail }) | .Err(ProcError.Io { detail }) => {
+            return .Err("failed to spawn Pi host runtime: $detail")
+        }
+    }
+    defer { let _ = stop_child(mut child, 15i32) }
+
+    let req = "{\"type\":\"prompt\",\"message\":\"${json_escape(prompt)}\"}"
+    if !write_child_line(child, req) {
+        return .Err("failed to send prompt to Pi host runtime")
+    }
+    let out = ""
+    let saw_agent_end = false
+    let saw_prompt_ack = false
+    let saw_assistant_msg = false
+    let tries: u64 = 0u64
+    let idle_after_notify: u64 = 0u64
+    let saw_ui_notify = false
+    while tries < 400u64 {
+        tries += 1u64
+        match read_child_line(mut child, 150i32) {
+            .Timeout => {
+                // Extension slash commands often emit extension_ui_request (notify)
+                // and a prompt response ack without starting an LLM turn (no agent_end).
+                if saw_ui_notify && saw_prompt_ack {
+                    idle_after_notify += 1u64
+                    if idle_after_notify >= 8u64 {
+                        break
+                    }
+                }
+                continue
+            }
+            .Eof => break,
+            .Err { detail } => return .Err("Pi host read error: $detail"),
+            .Line { text } => {
+                idle_after_notify = 0u64
+                if !out.is_empty() { out.push("\n") }
+                out.push(text)
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.decode<std.json.Value>(text)?)
+                } catch {
+                    _ => Option.None
+                }
+                if parsed_opt is .Some(obj) {
+                    let ev_type = json_str_field(obj, "type")
+                    let ev_cmd = json_str_field(obj, "command")
+                    if ev_cmd == "prompt" {
+                        if json_bool_field(obj, "success") is .Some(false) {
+                            return .Err("Pi host prompt failed: $text")
+                        }
+                        saw_prompt_ack = true
+                        continue
+                    }
+                    if ev_type == "extension_ui_request" {
+                        saw_ui_notify = true
+                    }
+                    if ev_type == "message_end" {
+                        if obj.get_view("message") is .Some(mobj) {
+                            let role = json_str_field(mobj, "role")
+                            if role == "assistant" || role == "Assistant" {
+                                saw_assistant_msg = true
+                            }
+                        }
+                    }
+                    if ev_type == "agent_end" {
+                        saw_agent_end = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return .Err("Pi host runtime returned no output")
+    }
+    if !saw_agent_end && !saw_assistant_msg && !saw_ui_notify {
+        return .Err("Pi host runtime exited before extension or turn completed:\n$out")
+    }
+    .Ok(out)
+}
+
+// Delegates package/config commands (install, remove, uninstall, update, list, config)
+// directly to the official unmodified Pi runtime so real npm/git/local installs and
+// configuration run on the host instead of mutating settings.json alone.
+pub fn pi_host_passthrough(
+    pi_bin: str,
+    cwd: str,
+    args: [str],
+) -> Result<u8, str> needs { std.sys.Process, std.sys.Stdio } {
+    if pi_bin.is_empty() {
+        return .Err("no official Pi runtime found (install pi or set BLOOD_PI_HOST_BIN)")
+    }
+    let cmd = std.sys.command(pi_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let run_res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("failed to execute Pi runtime '$pi_bin': ${kind.message()}")
+        }
+    }
+    if !run_res.stdout.is_empty() {
+        let _ = write_stdout(run_res.stdout) catch { std.sys.IoError { .. } => () }
+    }
+    if !run_res.stderr.is_empty() {
+        std.sys.Stdio.eprintln(run_res.stderr.trim_end())
+    }
+    let code: u8 = match run_res.status {
+        .Code(c) => c,
+        _ => 1u8,
+    }
+    .Ok(code)
+}
+
+// Extracts human-readable assistant text or extension notify messages from
+// Pi RPC JSONL output for clean display in the interactive TUI.
+pub fn extract_pi_host_display_text(raw: str) -> str {
+    let parts: Vec<str> = []
+    let lines = raw.split("\n")
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            Option.Some(std.json.decode<std.json.Value>(t)?)
+        } catch {
+            _ => Option.None
+        }
+        if parsed_opt is .Some(obj) {
+            let ev_type = json_str_field(obj, "type")
+            if ev_type == "extension_ui_request" {
+                let method = json_str_field(obj, "method")
+                if method == "notify" {
+                    let msg = json_str_field(obj, "message")
+                    if !msg.is_empty() {
+                        parts.push(msg)
+                    }
+                }
+            } else if ev_type == "message_end" {
+                if obj.get_view("message") is .Some(mobj) {
+                    let role = json_str_field(mobj, "role")
+                    if role == "assistant" || role == "Assistant" {
+                        if mobj.get_view("content") is .Some(arr) {
+                            for i in 0..arr.len() {
+                                let .Some(item) = arr.at_view(i) else { continue }
+                                let txt = json_str_field(item, "text")
+                                if !txt.is_empty() {
+                                    parts.push(txt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return raw.clone()
+    }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("\n") }
+        out.push(parts[i])
+    }
+    out
+}
+
+// Extracts the trailing gist ID segment from a GitHub gist URL.
+pub fn parse_gist_id_from_url(url: str) -> str {
+    let t = url.trim()
+    while t.ends_with("/") {
+        t = t[0..(t.len() - 1)].clone()
+    }
+    let parts = t.split("/")
+    if parts.is_empty() {
+        return ""
+    }
+    let last = parts[parts.len() - 1].trim()
+    if last.is_empty() { "" } else { last.clone() }
+}
+
+// Official Pi 1.11.0-compatible `/share` upload via `gh gist create`.
+// Uses PI_SHARE_VIEWER_URL (default: https://pi.dev/session/).
+// Never silently fakes success if `gh` is missing or unauthenticated.
+pub fn share_session_via_gh(s: AppState) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let tmp_path = "/tmp/blood_pi_share_${s.session_id}.html"
+    let exp_res = export_session_to_path(tmp_path, s)
+    match exp_res {
+        .Err(em) => return .Err("failed to prepare share HTML: $em"),
+        .Ok(_) => (),
+    }
+    defer {
+        let _ = std.sys.Fs.remove(tmp_path) catch { std.sys.IoError { .. } => () }
+    }
+    let cmd = std.sys.command("gh")
+    std.sys.arg(mut cmd, "gist")
+    std.sys.arg(mut cmd, "create")
+    std.sys.arg(mut cmd, "--public=false")
+    std.sys.arg(mut cmd, tmp_path)
+    let run_res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("/share upload requires GitHub CLI 'gh' (${kind.message()}). Use '/share <path>' for a local HTML snapshot.")
+        }
+    }
+    let ok_code = run_res.status is .Code(0u8)
+    if !ok_code {
+        let err_txt = run_res.stderr.trim()
+        if err_txt.is_empty() { err_txt = run_res.stdout.trim() }
+        return .Err("/share upload failed via 'gh gist create': $err_txt (use '/share <path>' for a local HTML snapshot).")
+    }
+    let gist_url = run_res.stdout.trim()
+    let gist_id = parse_gist_id_from_url(gist_url)
+    if gist_id.is_empty() {
+        return .Err("/share upload succeeded but could not parse gist ID from: $gist_url")
+    }
+    let base = std.sys.Env.var_non_empty("PI_SHARE_VIEWER_URL") ?? "https://pi.dev/session/"
+    if !base.ends_with("/") {
+        base.push("/")
+    }
+    .Ok("Share URL: $base$gist_id\nGist: $gist_url")
+}

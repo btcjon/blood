@@ -1,0 +1,34 @@
+namespace t3_desktop
+
+// Search inside the project's files, with git when the folder is a repository.
+
+pub fn search_contents(dir: str, query: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = Vec.new()
+    if query.trim().len() < 3 || dir.len() == 0 { return out }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("cd \"$$1\" && { git grep -n -I -i --untracked -F -e \"$$2\" 2>/dev/null || grep -rnIiF -e \"$$2\" . 2>/dev/null; } | head -n 100")
+    cmd.args.push("search")
+    cmd.args.push(dir.clone())
+    cmd.args.push(query.clone())
+    try {
+        let done = std.sys.Process.run(cmd)?
+        for line in done.stdout.lines() { out.push(line.clone()) }
+        out
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => out
+    }
+}
+
+/// The file a "path:line:text" result names.
+pub fn result_path(line: str) -> str {
+    let at = 0u64
+    while at < line.len() && line.byte(at) != 58u8 { at = at + 1 }
+    let path = line[0..at].clone()
+    if path.starts_with("./") { path[2..path.len()].clone() } else { path }
+}
+
+test "a search result names its file" {
+    assert result_path("./src/a.py:3:x = 1") == "src/a.py"
+    assert result_path("b.md:1:hello") == "b.md"
+}

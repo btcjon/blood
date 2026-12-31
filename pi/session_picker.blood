@@ -1,0 +1,64 @@
+namespace blood_pi
+
+// `-r` on a terminal: choose one of this project's sessions, newest first.
+
+fn picker_frame(items: [SessionInfo], at: u64) -> str {
+    let out = "$CLEAR_SCREEN"
+    out.push("Resume Session\r\n↑/↓ move · enter open · esc cancel\r\n\r\n")
+    let from: u64 = if at > 15 { at - 15 } else { 0 }
+    for row in from..items.len() {
+        if row >= from + 18 { break }
+        let info = items[items.len() - 1 - row]
+        let mark = if row == at { ">" } else { " " }
+        let title = if info.name.is_empty() { info.preview.clone() } else { info.name.clone() }
+        out.push("$mark $title  (${info.message_count} msgs, ${info.id})\r\n")
+    }
+    out
+}
+
+fn picker_loop(items: [SessionInfo]) -> str needs { StdioProcSys, std.sys.Stdio } fails { std.sys.IoError } {
+    let at: u64 = 0
+    write_stdout(picker_frame(items, at))?
+    while true {
+        let bytes: Vec<u8> = []
+        match read_tty_poll(100i32) {
+            .Eof => return "",
+            .Timeout => continue,
+            .Data { bytes: got } => { bytes = got }
+        }
+        for key in decode_keys(bytes.view_of()) {
+            match key {
+                .Up => { if at > 0 { at -= 1 } }
+                .Down => { if at + 1 < items.len() { at += 1 } }
+                .Enter => return items[items.len() - 1 - at].path.clone(),
+                .Escape | .CtrlC | .CtrlD => return "",
+                _ => (),
+            }
+        }
+        write_stdout(picker_frame(items, at))?
+    }
+    ""
+}
+
+// The chosen session file, or "" when cancelled. `items` is oldest first.
+pub fn pick_session(items: [SessionInfo]) -> str needs { StdioProcSys, std.sys.Stdio, std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let mode_res: Result<std.sys.TtyMode, std.sys.IoError> = try {
+        Result.Ok(std.sys.Tty.raw_mode(fd)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = std.os.into_raw(move fd)
+    let saved = match mode_res {
+        .Ok(m) => m,
+        .Err(_) => return "",
+    }
+    defer {
+        let restore_fd = std.os.from_raw(0)
+        let _ = std.sys.Tty.restore(restore_fd, saved) catch { std.sys.IoError { .. } => () }
+        let _ = std.os.into_raw(move restore_fd)
+        let _ = write_stdout("$CURSOR_SHOW$ALT_SCREEN_OFF") catch { std.sys.IoError { .. } => () }
+    }
+    let _ = write_stdout(ALT_SCREEN_ON) catch { std.sys.IoError { .. } => return "" }
+    picker_loop(items) catch { std.sys.IoError { .. } => "" }
+}

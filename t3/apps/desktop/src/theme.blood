@@ -1,0 +1,307 @@
+namespace t3_desktop
+
+// Appearance. Screens are drawn in the dark palette; this pass recolours the
+// finished style table for the chosen scheme, theme and text size.
+
+pub struct Look {
+    pub scheme: str,
+    pub theme: str,
+    pub text: str,
+    pub width: str,
+    pub effort: str,
+    pub system_dark: bool,
+}
+
+pub fn default_look() -> Look {
+    Look { scheme: "dark", theme: "T3 Code", text: "Default", width: "Comfortable", effort: "Name", system_dark: true }
+}
+
+pub fn is_light(look: Look) -> bool {
+    look.scheme == "light" || (look.scheme == "system" && !look.system_dark)
+}
+
+/// Accent colour of a theme: (on dark, on light).
+pub fn theme_accent(theme: str) -> (u32, u32) {
+    if theme == "T3 Chat" { (0xD6457Au32, 0xB4235Au32) }
+    else if theme == "Grove" { (0x5FAE7Du32, 0x2F7D52u32) }
+    else if theme == "Ocean" { (0x5C93CFu32, 0x2C68A8u32) }
+    else if theme == "Ember" { (0xC9814Fu32, 0xA4562Au32) }
+    else if theme == "Iris" { (0x8B72DBu32, 0x6345B8u32) }
+    else { (0x4A72E8u32, 0x1D4ED8u32) }
+}
+
+/// Light-scheme grey for a dark-palette grey level.
+pub fn light_level(level: u32) -> u32 {
+    if level <= 4u32 { 0xFCFCFCu32 }
+    else if level <= 16u32 { 0xFFFFFFu32 }
+    else if level <= 20u32 { 0xF4F4F5u32 }
+    else if level <= 30u32 { 0xEBEBEDu32 }
+    else if level <= 46u32 { 0xE4E4E7u32 }
+    else if level <= 80u32 { 0xB4B4BBu32 }
+    else if level <= 180u32 { 0x71717Bu32 }
+    else { 0x18181Bu32 }
+}
+
+/// The 0..255 sRGB level of a stored channel. `ui.Color` holds linear light, so
+/// search for the level that `from_rgb` turns into this value.
+fn channel(c: f32) -> u32 {
+    let n = 0u32
+    let bit = 128u32
+    for _ in 0..8 {
+        if ui.Color.from_rgb(n + bit, 1.0).b <= c + 0.00001 { n = n + bit }
+        bit = bit / 2u32
+    }
+    n
+}
+
+fn recolor(c: ui.Color, look: Look) -> ui.Color {
+    if c.a == 0.0 || (c.a > 0.99 && c.a < 0.999) { return c }
+    let r = channel(c.r)
+    let g = channel(c.g)
+    let b = channel(c.b)
+    let light = is_light(look)
+    let (on_dark, on_light) = theme_accent(look.theme)
+    // The blue family is the accent.
+    if b > r + 90u32 && b > g + 40u32 {
+        return ui.Color.from_rgb(if light { on_light } else { on_dark }, c.a)
+    }
+    let hi = if r > g { if r > b { r } else { b } } else { if g > b { g } else { b } }
+    let lo = if r < g { if r < b { r } else { b } } else { if g < b { g } else { b } }
+    // Bright status and syntax colours need more weight on a white page.
+    if hi - lo > 12u32 {
+        return if light && g > 150u32 { ui.Color { r: c.r * 0.68, g: c.g * 0.68, b: c.b * 0.68, a: c.a } } else { c }
+    }
+    let base = ui.Color.from_rgb(if light { light_level(g) } else { r * 65536u32 + g * 256u32 + b }, c.a)
+    // Other themes wash the backgrounds faintly with their accent.
+    if look.theme == "T3 Code" || (g > 12u32 || g == 11u32) { return base }
+    let tint = ui.Color.from_rgb(if light { on_light } else { on_dark }, c.a)
+    // Mixed in linear light, so a little goes a long way on black.
+    let m: f32 = if light { 0.035 } else { 0.012 }
+    ui.Color { r: base.r + (tint.r - base.r) * m, g: base.g + (tint.g - base.g) * m, b: base.b + (tint.b - base.b) * m, a: c.a }
+}
+
+/// Lines need to stay visible on white.
+fn recolor_line(c: Option<ui.Color>, look: Look) -> Option<ui.Color> {
+    if c is .Some(found) {
+        let g = channel(found.g)
+        if is_light(look) && found.a > 0.0 && g > 16u32 && g <= 46u32 { return .Some(ui.Color.from_rgb(0xDEDEE2, found.a)) }
+        .Some(recolor(found, look))
+    } else { .None }
+}
+
+fn recolor_opt(c: Option<ui.Color>, look: Look) -> Option<ui.Color> {
+    if c is .Some(found) { .Some(recolor(found, look)) } else { .None }
+}
+
+pub fn text_scale(size: str) -> f32 {
+    if size == "Small" { 0.92 } else if size == "Large" { 1.12 } else { 1.0 }
+}
+
+pub fn chat_width(width: str) -> f32 {
+    if width == "Wide" { 860.0 } else if width == "Full" { 4000.0 } else { 680.0 }
+}
+
+pub fn apply_look(look: Look, mut v: ui.View<Msg>) {
+    let dark_default = !is_light(look) && look.theme == "T3 Code"
+    let scale = text_scale(look.text)
+    if dark_default && scale == 1.0 { return }
+    for i in 0..v.decl.styles.len() {
+        let st = v.decl.styles[i].clone()
+        if !dark_default {
+            st.bg = recolor_opt(st.bg, look)
+            st.hover_bg = recolor_opt(st.hover_bg, look)
+            st.pressed_bg = recolor_opt(st.pressed_bg, look)
+            st.border = recolor_line(st.border, look)
+            st.hover_border = recolor_line(st.hover_border, look)
+            st.pressed_border = recolor_line(st.pressed_border, look)
+            st.color = recolor_opt(st.color, look)
+            st.hover_color = recolor_opt(st.hover_color, look)
+            st.pressed_color = recolor_opt(st.pressed_color, look)
+            st.caret_ink = recolor_opt(st.caret_ink, look)
+        }
+        if st.font.size_pt > 0.0 { st.font.size_pt = st.font.size_pt * scale }
+        v.decl.styles[i] = st
+    }
+    // Text nodes carry their own copy of the font.
+    if scale != 1.0 {
+        for i in 0..v.decl.font.len() {
+            let f = v.decl.font[i].clone()
+            if f.size_pt > 0.0 {
+                f.size_pt = f.size_pt * scale
+                v.decl.font[i] = f
+            }
+        }
+    }
+}
+
+test "stored colours read back as sRGB levels" {
+    for level in [0u32, 15u32, 27u32, 99u32, 245u32, 255u32] {
+        assert channel(ui.Color.from_rgb(level * 65793u32, 1.0).g) == level
+    }
+}
+
+test "the light palette flips surfaces and text" {
+    assert light_level(0u32) == 0xFCFCFCu32
+    assert light_level(245u32) == 0x18181Bu32
+    let look = default_look()
+    assert !is_light(look)
+    look.scheme = "system"
+    look.system_dark = false
+    assert is_light(look)
+}
+
+
+/// How the composer names the reasoning level.
+pub fn effort_text(display: str, effort: str) -> str {
+    if display != "Bars" { return effort_label(effort) }
+    if effort == "low" { "▮▯▯▯▯" }
+    else if effort == "medium" { "▮▮▯▯▯" }
+    else if effort == "high" { "▮▮▮▯▯" }
+    else if effort == "xhigh" { "▮▮▮▮▯" }
+    else { "▮▮▮▮▮" }
+}
+
+pub fn parse_look(text: str) -> Look {
+    let look = default_look()
+    for line in text.lines() {
+        if line.starts_with("scheme=") { look.scheme = line[7..line.len()].clone() }
+        else if line.starts_with("theme=") { look.theme = line[6..line.len()].clone() }
+        else if line.starts_with("text=") { look.text = line[5..line.len()].clone() }
+        else if line.starts_with("width=") { look.width = line[6..line.len()].clone() }
+        else if line.starts_with("effort=") { look.effort = line[7..line.len()].clone() }
+    }
+    look
+}
+
+pub fn look_text(look: Look) -> str {
+    "scheme=${look.scheme}\ntheme=${look.theme}\ntext=${look.text}\nwidth=${look.width}\neffort=${look.effort}\n"
+}
+
+pub fn set_look(look: Look, key: str, move value: str) -> Look {
+    let next = look.clone()
+    if key == "scheme" { next.scheme = value }
+    else if key == "theme" { next.theme = value }
+    else if key == "text" { next.text = value }
+    else if key == "width" { next.width = value }
+    else if key == "effort" { next.effort = value }
+    next
+}
+
+/// macOS only reports the style when it is dark.
+pub fn system_is_dark() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/defaults")
+    for arg in ["read", "-g", "AppleInterfaceStyle"] { cmd.args.push(arg.clone()) }
+    try {
+        std.sys.Process.run(cmd)?.stdout.trim() == "Dark"
+    } catch {
+        _ => false
+    }
+}
+
+pub fn load_look_quiet(state_dir: str) -> Look needs { std.sys.Fs, std.sys.Process } {
+    let look = parse_look(read_text_quiet(std.path.join(state_dir, "appearance")))
+    look.system_dark = system_is_dark()
+    look
+}
+
+pub fn save_look_quiet(state_dir: str, look: Look) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.Fs.write_atomic(std.path.join(state_dir, "appearance"), std.bytes.of_str(look_text(look)).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn scheme_card(key: str, label: str, move value: str, current: str, mut v: ui.View<Msg>) {
+    let on = value == current
+    let edge = v.style(ui.Style { radius: 12.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(ui.Color.from_rgb(if on { 0x3D63D9u32 } else { 0x242424u32 }, 1.0)) })
+    let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xEDEDED, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(130.0), pad: ui.Insets.all(8.0), gap: 8.0, align: .Center, style: edge }) { mut v =>
+        v.row("art", ui.Box { w: .Fill, h: .Fixed(88.0), gap: 0.0 }) { mut v =>
+            // Preview halves are fixed colours, so the recolour pass cannot reach them.
+            if value != "dark" { preview("a", 0xFCFCFD, 0xE3E3E8, mut v) }
+            if value != "light" { preview("b", 0x141519, 0x2B2D35, mut v) }
+        }
+        v.text("label", label, ink)
+        v.on_click(Msg.SetLook("scheme", value.clone()))
+    }
+}
+
+/// A miniature window.
+fn preview(key: str, ground: u32, bar: u32, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(fixed(ground)), radius: 8.0 })
+    let line = v.style(ui.Style { bg: .Some(fixed(bar)), radius: 4.0 })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, justify: .Center, style: back }) { mut v =>
+        v.col("l1", ui.Box { w: .Fill, h: .Fixed(8.0), style: line }) { mut v => v.spacer("f", .Fill, .Hug) }
+        v.col("l2", ui.Box { w: .Fill, max_w: 80.0, h: .Fixed(8.0), style: line }) { mut v => v.spacer("f", .Fill, .Hug) }
+        v.col("l3", ui.Box { w: .Fill, h: .Fixed(18.0), style: line }) { mut v => v.spacer("f", .Fill, .Hug) }
+    }
+}
+
+/// A colour shown as written: `recolor` leaves this alpha alone.
+fn fixed(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 0.995)
+}
+
+fn theme_card(key: str, move name: str, look: Look, mut v: ui.View<Msg>) {
+    let on = look.theme == name
+    let edge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090909, 1.0)), radius: 12.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(ui.Color.from_rgb(if on { 0x3D63D9u32 } else { 0x242424u32 }, 1.0)) })
+    let ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xEDEDED, 1.0)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let (on_dark, _on_light) = theme_accent(name)
+    let dot = v.style(ui.Style { bg: .Some(fixed(on_dark)), radius: 17.0 })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(84.0), pad: ui.Insets.all(10.0), gap: 8.0, align: .Center, justify: .Center, style: edge }) { mut v =>
+        v.col("dot", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), style: dot }) { mut v => v.spacer("f", .Fill, .Hug) }
+        v.text("name", name, ink)
+        v.on_click(Msg.SetLook("theme", name.clone()))
+    }
+}
+
+fn option_row(key: str, title: str, detail: str, field: str, options: Vec<str>, current: str, mut v: ui.View<Msg>) {
+    v.row(key, row_box()) { mut v =>
+        row_text(title, detail, mut v)
+        v.spacer("gap", .Fill, .Hug)
+        for i in 0..options.len() {
+            v.col_ix(i, ui.Box { w: .Hug }) { mut v => choice("c", options[i].clone(), options[i] == current, Msg.SetLook(field.clone(), options[i].clone()), mut v) }
+        }
+    }
+}
+
+pub fn draw_appearance(look: Look, mut v: ui.View<Msg>) {
+    let card = card_style(mut v)
+    section_title("h_scheme", "Color scheme", mut v)
+    v.row("schemes", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+        scheme_card("s_system", "System", "system", look.scheme, mut v)
+        scheme_card("s_light", "Light", "light", look.scheme, mut v)
+        scheme_card("s_dark", "Dark", "dark", look.scheme, mut v)
+    }
+    section_title("h_themes", "Themes", mut v)
+    v.row("themes_a", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        theme_card("t_t3", "T3 Code", look, mut v)
+        theme_card("t_chat", "T3 Chat", look, mut v)
+        theme_card("t_grove", "Grove", look, mut v)
+    }
+    v.row("themes_b", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+        theme_card("t_ocean", "Ocean", look, mut v)
+        theme_card("t_ember", "Ember", look, mut v)
+        theme_card("t_iris", "Iris", look, mut v)
+    }
+    section_title("h_interface", "Interface", mut v)
+    v.col("c_interface", ui.Box { w: .Fill, style: card }) { mut v =>
+        option_row("r_text", "Text size", "Size of text across the app.", "text", ["Small", "Default", "Large"], look.text, mut v)
+        rule("u1", mut v)
+        option_row("r_width", "Chat width", "How wide messages and the composer can grow.", "width", ["Comfortable", "Wide", "Full"], look.width, mut v)
+        rule("u2", mut v)
+        option_row("r_effort", "Effort display", "Reasoning effort as its name or as bars.", "effort", ["Name", "Bars"], look.effort, mut v)
+    }
+}
+
+test "appearance choices survive a round trip" {
+    let look = set_look(set_look(default_look(), "scheme", "light"), "theme", "Iris")
+    let back = parse_look(look_text(look))
+    assert back.scheme == "light"
+    assert back.theme == "Iris"
+    assert back.width == "Comfortable"
+    assert effort_text("Bars", "high") == "▮▮▮▯▯"
+}

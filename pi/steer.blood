@@ -1,0 +1,53 @@
+namespace blood_pi
+
+// Messages typed while a reply is running. Enter steers (delivered before the
+// next model request); Alt+Enter follows up (after the agent finishes).
+
+pub fn queue_message(mut s: AppState, mut editor: LineEditor, follow_up: bool) {
+    let text = editor.text.trim().clone()
+    if text.is_empty() { return }
+    if text.starts_with("/") {
+        s.status_text = "● streaming (command kept until the reply ends)"
+        return
+    }
+    if follow_up {
+        s.follow_queue.push(text)
+        s.status_text = "● queued follow-up (${s.follow_queue.len()})"
+    } else {
+        s.steer_queue.push(text)
+        s.status_text = "● queued steering (${s.steer_queue.len()})"
+    }
+    editor.text = ""
+    editor.cursor = 0
+}
+
+// Oldest first, one message per delivery, as pi's default "one-at-a-time".
+pub fn take_queued(mut queue: Vec<str>) -> str {
+    if queue.is_empty() { return "" }
+    let first = queue[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..queue.len() { rest.push(queue[i].clone()) }
+    queue = rest
+    first
+}
+
+pub fn add_queued_user_message(mut s: AppState, text: str) needs { std.sys.Fs } {
+    s.history.push(text.clone())
+    if attach_inline_images(mut s, text) is .Err(why) {
+        let _ = s.add_message(.System, why)
+    }
+    let _ = s.add_message(.User, text)
+}
+
+// After a cancel, queued messages go back to the editor instead of being sent.
+pub fn restore_queued(mut s: AppState, mut editor: LineEditor) {
+    let all: Vec<str> = []
+    for q in s.steer_queue { all.push(q.clone()) }
+    for q in s.follow_queue { all.push(q.clone()) }
+    if all.is_empty() { return }
+    if !editor.text.is_empty() { all.push(editor.text.clone()) }
+    editor.text = std.text.join(all, "\n")
+    editor.cursor = editor.text.len()
+    s.steer_queue = []
+    s.follow_queue = []
+}

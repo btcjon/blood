@@ -1,0 +1,73 @@
+namespace t3_desktop
+
+// Short detail lines under a tool call: what an edit changed, the task list, and what came back.
+// Each starts "⏺ ↳ " so it folds away with the tool rows.
+
+fn note_lines(mark: str, text: str, most: u64) -> str {
+    let out = ""
+    let shown = 0u64
+    let more = 0u64
+    for line in text.lines() {
+        if line.trim().len() == 0 { continue }
+        if shown >= most { more = more + 1; continue }
+        let clipped = if line.len() > 160 { wrap_line(line, 160u64)[0].clone() } else { line.clone() }
+        out = "$out⏺ ↳ $mark$clipped\n"
+        shown = shown + 1
+    }
+    if more > 0 { out = "$out⏺ ↳ … $more more lines\n" }
+    out
+}
+
+/// What the call itself shows: an edit's before and after, or the task list.
+pub fn call_notes(name: str, input: view std.json.Value) -> str {
+    if name == "Edit" {
+        let before = note_lines("− ", json_str(input, "old_string"), 4u64)
+        let after = note_lines("+ ", json_str(input, "new_string"), 4u64)
+        return "$before$after"
+    }
+    if name != "TodoWrite" { return "" }
+    let .Some(todos) = input.get_view("todos") else { return "" }
+    let out = ""
+    let i = 0u64
+    while todos.at_view(i) is .Some(todo) {
+        let status = json_str(todo, "status")
+        let mark = if status == "completed" { "☑" } else if status == "in_progress" { "▸" } else { "☐" }
+        out = "$out⏺ ↳ $mark ${json_str(todo, "content")}\n"
+        i = i + 1
+    }
+    out
+}
+
+/// The first lines of what a finished tool returned.
+pub fn result_notes(event: view std.json.Value) -> str {
+    let .Some(msg) = event.get_view("message") else { return "" }
+    let .Some(content) = msg.get_view("content") else { return "" }
+    let out = ""
+    let i = 0u64
+    while content.at_view(i) is .Some(block) {
+        i = i + 1
+        if json_str(block, "type") != "tool_result" { continue }
+        let text = json_str(block, "content")
+        if text.len() == 0 {
+            if block.get_view("content") is .Some(parts) {
+                let j = 0u64
+                while parts.at_view(j) is .Some(part) {
+                    text = "$text${json_str(part, "text")}\n"
+                    j = j + 1
+                }
+            }
+        }
+        let failed = false
+        if block.get_view("is_error") is .Some(flag) {
+            if flag.as_bool() is .Some(value) { failed = value }
+        }
+        let notes = note_lines(if failed { "✕ " } else { "" }, text, 3u64)
+        out = "$out$notes"
+    }
+    out
+}
+
+test "tool output and edits show as folded detail lines" {
+    let log = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"a\",\"old_string\":\"x = 1\",\"new_string\":\"x = 2\"}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"done\"}]}}\n"
+    assert render_claude_log(log) == "⏺ Edit  a\n⏺ ↳ − x = 1\n⏺ ↳ + x = 2\n⏺ ↳ done\n"
+}

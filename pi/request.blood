@@ -1,0 +1,907 @@
+namespace blood_pi
+
+// Provider requests: URL, headers and payload for each wire API, as pi sends
+// them. Pure, so it also runs on the stream worker.
+
+pub struct HttpRequest {
+    // Which parser reads the reply: "anthropic", "openai", "responses" or "google".
+    pub kind: str,
+    pub url: str,
+    pub headers: Vec<str>,
+    pub payload: str,
+}
+
+// The model facts for this request.
+pub fn request_info(s: AppState) -> ModelInfo {
+    let prepared = s.req.info.id == s.model && s.req.info.provider == s.provider
+    let info = if prepared { s.req.info.clone() } else { model_info(s.models_json, s.provider, s.model) }
+    // --base-url names an OpenAI-compatible server, which speaks chat completions.
+    if flag_base_for(s) != "" && info.api == "openai-responses" { info.api = "openai-completions" }
+    info
+}
+
+fn flag_base_for(s: AppState) -> str {
+    let ours = s.req.flag_provider.is_empty() || s.req.flag_provider == s.provider
+    if ours && !s.req.flag_base.is_empty() { return s.req.flag_base.clone() }
+    s.req.env_base.clone()
+}
+
+// pi's default is medium, clamped to what the model offers.
+pub fn effective_thinking(s: AppState, info: ModelInfo) -> str {
+    let want = ascii_lower(s.reasoning_effort.trim())
+    clamp_thinking_level(info, if want.is_empty() { "medium" } else { want })
+}
+
+pub fn thinking_budget(s: AppState, level: str) -> u64 {
+    let name = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+    let own = json_member(s.req.budgets, name)
+    let set = std.num.parse_u64(own) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    if set > 0 { return set }
+    match name {
+        "minimal" => 1024,
+        "low" => 2048,
+        "medium" => 8192,
+        "high" => 16384,
+        _ => 0,
+    }
+}
+
+// Leave room in the window for the input, as pi does.
+pub fn clamp_max_tokens(info: ModelInfo, s: AppState, active: [Message]) -> u64 {
+    if info.context_window == 0 { return info.max_tokens }
+    let input = estimate_context_tokens(s, active)
+    let margin = (input * 15 + 99) / 100
+    if margin < 4096 { margin = 4096 }
+    let room: u64 = if info.context_window > input + margin { info.context_window - input - margin } else { 0 }
+    if room < 32768 {
+        let tight: u64 = if info.context_window > input + 4096 { info.context_window - input - 4096 } else { 0 }
+        room = if tight < 32768 { tight } else { 32768 }
+    }
+    if room < 1 { room = 1 }
+    if info.max_tokens < room { info.max_tokens } else { room }
+}
+
+fn same_origin(s: AppState, m: Message) -> bool {
+    m.origin == "${s.provider}/${s.model}"
+}
+
+fn has_text(t: str) -> bool {
+    !t.trim().is_empty()
+}
+
+// Tool call ids from the Responses API are "call_id|item_id".
+pub fn call_id_part(id: str) -> str {
+    let at = id.find("|") catch { NotFound { .. } => return id.clone() }
+    id[0..at].clone()
+}
+
+fn item_id_part(id: str) -> str {
+    let at = id.find("|") catch { NotFound { .. } => return "" }
+    id[(at + 1)..id.len()].clone()
+}
+
+// An id every API accepts: letters, digits, _ and -, at most `limit` long.
+pub fn safe_call_id(id: str, limit: u64) -> str {
+    let base = call_id_part(id)
+    let out = std.bytes.Bytes.new()
+    for i in 0..base.len() {
+        if i >= limit { break }
+        let c = base.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    out.to_str() catch { std.Malformed { .. } => "call" }
+}
+
+fn inner_array(raw: str) -> str {
+    if raw.len() < 2 || !raw.starts_with("[") { return "" }
+    raw[1..(raw.len() - 1)].clone()
+}
+
+fn cache_marker(s: AppState, info: ModelInfo) -> str {
+    if s.req.no_cache { return "" }
+    if s.req.long_cache && compat_bool(info, "supportsLongCacheRetention", true) {
+        return "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}"
+    }
+    "{\"type\":\"ephemeral\"}"
+}
+
+// Add "cache_control" to the last object of a JSON array.
+fn mark_last_object(array: str, marker: str) -> str {
+    if marker.is_empty() || !array.ends_with("}]") { return array.clone() }
+    "${array[0..(array.len() - 2)]},\"cache_control\":$marker}]"
+}
+
+fn push_extra_members(mut b: std.bytes.Bytes, object: str) {
+    if object.len() > 2 && object.starts_with("{") {
+        b.push_str(",")
+        b.push_str(object[1..(object.len() - 1)])
+    }
+}
+
+fn sampling_members(info: ModelInfo, level: str) -> str {
+    merge_json_objects(info.sampling, json_member(info.sampling_by_level, level))
+}
+
+// ---- Anthropic Messages ----
+
+fn anthropic_adaptive(info: ModelInfo) -> bool {
+    compat_bool(info, "forceAdaptiveThinking", false) || compat_bool(info, "supportsMidConvoEffort", false)
+}
+
+fn anthropic_effort(info: ModelInfo, level: str) -> str {
+    let mapped = thinking_map_value(info, level) ?? ""
+    if !mapped.is_empty() { return mapped }
+    match level {
+        "minimal" | "low" => "low",
+        "medium" => "medium",
+        _ => "high",
+    }
+}
+
+fn anthropic_messages(mut b: std.bytes.Bytes, s: AppState, info: ModelInfo, active: [Message], marker: str) {
+    let last_user: u64 = active.len()
+    for i in 0..active.len() {
+        if active[i].role == .User || active[i].role == .Tool { last_user = i }
+    }
+    let first = true
+    let in_results = false
+    for i in 0..active.len() {
+        let m = active[i]
+        let mark = i == last_user && !marker.is_empty()
+        match m.role {
+            .Tool => {
+                let .Some(tr) = m.tool_result else { continue }
+                if in_results {
+                    b.push_str(",")
+                } else {
+                    if !first { b.push_str(",") }
+                    b.push_str("{\"role\":\"user\",\"content\":[")
+                }
+                first = false
+                in_results = true
+                b.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                std.json.push_str(mut b, safe_call_id(tr.tool_call_id, 64))
+                b.push_str(",\"is_error\":")
+                b.push_str(if tr.is_error { "true" } else { "false" })
+                b.push_str(",\"content\":")
+                push_anthropic_result(mut b, tr)
+                if mark { b.push_str(",\"cache_control\":$marker") }
+                b.push_str("}")
+                if i + 1 >= active.len() || active[i + 1].role != .Tool {
+                    b.push_str("]}")
+                    in_results = false
+                }
+            }
+            .User => {
+                if m.content.is_empty() && m.images.is_empty() { continue }
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"user\",\"content\":")
+                if m.images.is_empty() && !mark {
+                    std.json.push_str(mut b, m.content)
+                } else {
+                    b.push_str("[")
+                    for img in m.images {
+                        b.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                        std.json.push_str(mut b, image_media_type(img))
+                        b.push_str(",\"data\":")
+                        std.json.push_str(mut b, image_data(img))
+                        b.push_str("}},")
+                    }
+                    b.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    if mark { b.push_str(",\"cache_control\":$marker") }
+                    b.push_str("}]")
+                }
+                b.push_str("}")
+            }
+            .Assistant => {
+                let blocks: Vec<str> = []
+                let signed = same_origin(s, m) && m.signature.starts_with("[{")
+                if signed {
+                    blocks.push(inner_array(m.signature))
+                } else if has_text(m.thinking) {
+                    // Another model's reasoning travels as plain text.
+                    if same_origin(s, m) && compat_bool(info, "allowEmptySignature", false) {
+                        blocks.push("{\"type\":\"thinking\",\"thinking\":${json_string(m.thinking)},\"signature\":\"\"}")
+                    } else {
+                        blocks.push("{\"type\":\"text\",\"text\":${json_string(m.thinking)}}")
+                    }
+                }
+                if has_text(m.content) { blocks.push("{\"type\":\"text\",\"text\":${json_string(m.content)}}") }
+                for tc in m.tool_calls {
+                    blocks.push("{\"type\":\"tool_use\",\"id\":${json_string(safe_call_id(tc.id, 64))},\"name\":${json_string(tc.name.clone())},\"input\":${tool_args_json_str(tc)}}")
+                }
+                if blocks.is_empty() { continue }
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"assistant\",\"content\":[")
+                b.push_str(std.text.join(blocks, ","))
+                b.push_str("]}")
+            }
+            .System => ()
+        }
+    }
+}
+
+pub fn build_anthropic_payload(s: AppState, active: [Message], stream: bool = true) -> str {
+    let info = request_info(s)
+    let level = effective_thinking(s, info)
+    let marker = cache_marker(s, info)
+    let max_tokens = clamp_max_tokens(info, s, active)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, s.model)
+    b.push_str(",\"max_tokens\":$max_tokens")
+    if info.reasoning {
+        if level != "off" {
+            if anthropic_adaptive(info) {
+                b.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":${json_string(anthropic_effort(info, level))}}")
+            } else {
+                let budget = thinking_budget(s, level)
+                if budget + 1024 > max_tokens { budget = if max_tokens > 2048 { max_tokens - 1024 } else { 1024 } }
+                b.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$budget,\"display\":\"summarized\"}")
+            }
+        } else if thinking_map_value(info, "off").is_some() {
+            b.push_str(",\"thinking\":{\"type\":\"disabled\"}")
+        }
+    }
+    b.push_str(",\"stream\":")
+    b.push_str(if stream { "true" } else { "false" })
+    b.push_str(",\"system\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut b, s.system_prompt)
+    if !marker.is_empty() { b.push_str(",\"cache_control\":$marker") }
+    b.push_str("}]")
+    let tools = if s.req.omit_tools { "[]" } else { anthropic_tools_with_mcp(s) }
+    if tools != "[]" {
+        let tool_marker = if compat_bool(info, "supportsCacheControlOnTools", true) { marker.clone() } else { "" }
+        b.push_str(",\"tools\":")
+        b.push_str(mark_last_object(tools, tool_marker))
+    }
+    b.push_str(",\"messages\":[")
+    anthropic_messages(mut b, s, info, active, marker)
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// ---- OpenAI chat completions ----
+
+// Endpoint defaults pi works out from the provider and URL.
+fn completions_is(info: ModelInfo, s: AppState, provider: str, host: str) -> bool {
+    s.provider == provider || info.base_url.contains(host) || flag_base_for(s).contains(host)
+}
+
+fn detected_compat(s: AppState, info: ModelInfo) -> str {
+    let zai = completions_is(info, s, "zai", "api.z.ai") || completions_is(info, s, "zai-coding-cn", "open.bigmodel.cn")
+    let together = completions_is(info, s, "together", "api.together.")
+    let moonshot = completions_is(info, s, "moonshotai", "api.moonshot.") || s.provider == "moonshotai-cn"
+    let openrouter = completions_is(info, s, "openrouter", "openrouter.ai")
+    let cf_workers = completions_is(info, s, "cloudflare-workers-ai", "api.cloudflare.com")
+    let cf_gateway = completions_is(info, s, "cloudflare-ai-gateway", "gateway.ai.cloudflare.com")
+    let nvidia = completions_is(info, s, "nvidia", "integrate.api.nvidia.com")
+    let antling = completions_is(info, s, "ant-ling", "api.ant-ling.com")
+    let cerebras = completions_is(info, s, "cerebras", "cerebras.ai")
+    let deepseek = completions_is(info, s, "deepseek", "deepseek.com")
+    let grok = completions_is(info, s, "xai", "api.x.ai")
+    let openai = completions_is(info, s, "openai", "api.openai.com")
+    let mistral = completions_is(info, s, "mistral", "api.mistral.ai")
+    let opencode = completions_is(info, s, "opencode", "opencode.ai")
+    let local = s.provider == "ollama" || s.provider == "llama.cpp"
+    let nonstandard = nvidia || cerebras || grok || together || deepseek || zai || moonshot || opencode || cf_workers || cf_gateway || antling || mistral || local || info.base_url.contains("chutes.ai")
+    let max_field = if deepseek || moonshot || cf_gateway || together || nvidia || antling || zai || mistral || info.base_url.contains("chutes.ai") { "max_tokens" } else { "max_completion_tokens" }
+    let effort_ok = !(grok || zai || moonshot || together || cf_gateway || nvidia || antling)
+    let format = if deepseek || antling { "deepseek" } else if zai { "zai" } else if together { "together" } else if openrouter { "openrouter" } else { "openai" }
+    let long = !(together || cf_workers || cf_gateway || nvidia || antling)
+    "{\"supportsStore\":${!nonstandard},\"supportsDeveloperRole\":$openai,\"supportsReasoningEffort\":$effort_ok,\"maxTokensField\":\"$max_field\",\"requiresReasoningContentOnAssistantMessages\":$deepseek,\"thinkingFormat\":\"$format\",\"sendSessionAffinityHeaders\":$openrouter,\"sessionAffinityFormat\":\"${if openrouter { "openrouter" } else { "openai" }}\",\"supportsLongCacheRetention\":$long}"
+}
+
+fn completions_info(s: AppState) -> ModelInfo {
+    let info = request_info(s)
+    info.compat = merge_json_objects(detected_compat(s, info), info.compat)
+    info
+}
+
+fn template_values(info: ModelInfo, object: str, level: str, budget: u64) -> str {
+    let doc = std.json.Value.parse(object) catch { std.json.Bad { .. } => return "" }
+    let out: Vec<str> = []
+    let on = level != "off"
+    for name in object_keys(doc.clone()) {
+        let .Some(v) = doc.get_view(name) else { continue }
+        let owned = v.to_owned()
+        let var = json_str_field(owned, "$$var")
+        if var.is_empty() {
+            out.push("${json_string(name.clone())}:${std.json.encode<std.json.Value>(owned.clone())}")
+            continue
+        }
+        if !on && (json_bool_field(owned, "omitWhenOff") ?? false) { continue }
+        if var == "thinking.enabled" {
+            out.push("${json_string(name.clone())}:$on")
+        } else if var == "thinking.budget" {
+            if budget > 0 { out.push("${json_string(name.clone())}:$budget") }
+        } else {
+            let mapped = thinking_map_value(info, level)
+            if mapped.is_none() { continue }
+            let value = mapped ?? ""
+            if !value.is_empty() {
+                out.push("${json_string(name.clone())}:${json_string(value)}")
+            } else if on {
+                out.push("${json_string(name.clone())}:${json_string(level.clone())}")
+            }
+        }
+    }
+    if out.is_empty() { "" } else { "{${std.text.join(out, ",")}}" }
+}
+
+fn push_reasoning_fields(mut b: std.bytes.Bytes, s: AppState, info: ModelInfo, level: str) {
+    let budget_field = compat_str(info, "thinkingTokenBudgetField", "")
+    if budget_field.is_empty() && compat_bool(info, "supportsThinkingTokenBudget", false) { budget_field = "thinking_budget_tokens" }
+    let budget = thinking_budget(s, level)
+    if !budget_field.is_empty() && info.reasoning && level != "off" {
+        b.push_str(",${json_string(budget_field)}:$budget")
+    }
+    if !info.reasoning { return }
+    let on = level != "off"
+    let effort_ok = compat_bool(info, "supportsReasoningEffort", true)
+    let effort = json_string(thinking_effort_value(info, level))
+    let format = compat_str(info, "thinkingFormat", "openai")
+    match format {
+        "zai" => {
+            b.push_str(if on { ",\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false}" } else { ",\"thinking\":{\"type\":\"disabled\"}" })
+            if on && effort_ok { b.push_str(",\"reasoning_effort\":$effort") }
+        }
+        "qwen" => {
+            b.push_str(",\"enable_thinking\":$on")
+            if on && effort_ok { b.push_str(",\"reasoning_effort\":$effort") }
+        }
+        "qwen-chat-template" => b.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":$on,\"preserve_thinking\":true}"),
+        "chat-template" | "baseten" => {
+            let key = if format == "baseten" { "chat_template_args" } else { "chat_template_kwargs" }
+            let values = template_values(info, json_member(info.compat, if format == "baseten" { "chatTemplateArgs" } else { "chatTemplateKwargs" }), level, budget)
+            if !values.is_empty() { b.push_str(",\"$key\":$values") }
+            if format == "baseten" && on && effort_ok { b.push_str(",\"reasoning_effort\":$effort") }
+        }
+        "deepseek" => {
+            b.push_str(if on { ",\"thinking\":{\"type\":\"enabled\"}" } else { ",\"thinking\":{\"type\":\"disabled\"}" })
+            if on && effort_ok { b.push_str(",\"reasoning_effort\":$effort") }
+        }
+        "openrouter" => {
+            if on {
+                b.push_str(",\"reasoning\":{\"effort\":$effort}")
+            } else if thinking_map_value(info, "off").is_some() {
+                let value = thinking_map_value(info, "off") ?? ""
+                b.push_str(",\"reasoning\":{\"effort\":${json_string(if value.is_empty() { "none" } else { value })}}")
+            }
+        }
+        "together" => {
+            b.push_str(",\"reasoning\":{\"enabled\":$on}")
+            if on && effort_ok { b.push_str(",\"reasoning_effort\":$effort") }
+        }
+        "string-thinking" => {
+            if on { b.push_str(",\"thinking\":$effort") }
+        }
+        _ => {
+            if on && effort_ok {
+                b.push_str(",\"reasoning_effort\":$effort")
+            } else if !on && effort_ok {
+                let value = thinking_map_value(info, "off") ?? ""
+                if !value.is_empty() { b.push_str(",\"reasoning_effort\":${json_string(value)}") }
+            }
+        }
+    }
+}
+
+fn completions_messages(mut b: std.bytes.Bytes, s: AppState, info: ModelInfo, active: [Message], marker: str) {
+    let last_user: u64 = active.len()
+    for i in 0..active.len() {
+        if active[i].role == .User { last_user = i }
+    }
+    let needs_reasoning = compat_bool(info, "requiresReasoningContentOnAssistantMessages", false) && info.reasoning
+    let tool_name = compat_bool(info, "requiresToolResultName", false)
+    let pictures: Vec<str> = []
+    for i in 0..active.len() {
+        let m = active[i]
+        let mark = i == last_user && !marker.is_empty()
+        if m.role != .Tool { push_openai_pictures(mut b, mut pictures) }
+        match m.role {
+            .User => {
+                b.push_str(",{\"role\":\"user\",\"content\":")
+                if m.images.is_empty() && !mark {
+                    std.json.push_str(mut b, m.content)
+                } else {
+                    b.push_str("[{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut b, m.content)
+                    if mark { b.push_str(",\"cache_control\":$marker") }
+                    b.push_str("}")
+                    for img in m.images {
+                        b.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                        std.json.push_str(mut b, image_data_url(img))
+                        b.push_str("}}")
+                    }
+                    b.push_str("]")
+                }
+                b.push_str("}")
+            }
+            .Assistant => {
+                if !has_text(m.content) && m.tool_calls.is_empty() { continue }
+                b.push_str(",{\"role\":\"assistant\",\"content\":")
+                if has_text(m.content) {
+                    std.json.push_str(mut b, m.content)
+                } else if compat_bool(info, "requiresNonNullAssistantContent", false) {
+                    b.push_str("\"\"")
+                } else {
+                    b.push_str("null")
+                }
+                // Reasoning goes back in the field the server sent it in.
+                let field = if same_origin(s, m) && m.signature.starts_with("reasoning") { m.signature.clone() } else { "" }
+                if !field.is_empty() && !m.thinking.is_empty() {
+                    b.push_str(",\"$field\":")
+                    std.json.push_str(mut b, m.thinking)
+                } else if needs_reasoning {
+                    b.push_str(",\"reasoning_content\":\"\"")
+                }
+                if !m.tool_calls.is_empty() {
+                    b.push_str(",\"tool_calls\":[")
+                    for j in 0..m.tool_calls.len() {
+                        if j > 0 { b.push_str(",") }
+                        let tc = m.tool_calls[j]
+                        b.push_str("{\"id\":")
+                        std.json.push_str(mut b, safe_call_id(tc.id, 64))
+                        b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                        std.json.push_str(mut b, tc.name)
+                        b.push_str(",\"arguments\":")
+                        std.json.push_str(mut b, tool_args_json_str(tc))
+                        b.push_str("}}")
+                    }
+                    b.push_str("]")
+                }
+                b.push_str("}")
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    b.push_str(",{\"role\":\"tool\",\"tool_call_id\":")
+                    std.json.push_str(mut b, safe_call_id(tr.tool_call_id, 64))
+                    b.push_str(",\"content\":")
+                    std.json.push_str(mut b, if tr.output.is_empty() && !tr.images.is_empty() { "(see attached image)" } else { tr.output })
+                    if tool_name { b.push_str(",\"name\":${json_string(tr.name.clone())}") }
+                    b.push_str("}")
+                    for img in tr.images { pictures.push(img.clone()) }
+                }
+            }
+            .System => ()
+        }
+    }
+    push_openai_pictures(mut b, mut pictures)
+}
+
+fn openai_prompt_cache_key(s: AppState) -> str {
+    let id = s.session_id.clone()
+    if id.len() > 64 { id = id[0..64].clone() }
+    id
+}
+
+pub fn build_openai_payload(s: AppState, active: [Message], stream: bool = true) -> str {
+    let info = completions_info(s)
+    let level = effective_thinking(s, info)
+    let marker = if compat_str(info, "cacheControlFormat", "") == "anthropic" { cache_marker(s, info) } else { "" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, s.model)
+    b.push_str(",\"stream\":")
+    b.push_str(if stream { "true" } else { "false" })
+    if stream && compat_bool(info, "supportsUsageInStreaming", true) {
+        b.push_str(",\"stream_options\":{\"include_usage\":true}")
+    }
+    if compat_bool(info, "supportsStore", true) { b.push_str(",\"store\":false") }
+    b.push_str(",\"${compat_str(info, "maxTokensField", "max_completion_tokens")}\":${clamp_max_tokens(info, s, active)}")
+    let long = s.req.long_cache && compat_bool(info, "supportsLongCacheRetention", true)
+    let url = "${info.base_url}${flag_base_for(s)}"
+    if !s.req.no_cache && (url.contains("api.openai.com") || long) {
+        b.push_str(",\"prompt_cache_key\":${json_string(openai_prompt_cache_key(s))}")
+        if long { b.push_str(",\"prompt_cache_retention\":\"24h\"") }
+    }
+    push_reasoning_fields(mut b, s, info, level)
+    let routing = json_member(info.compat, "openRouterRouting")
+    if !routing.is_empty() && routing != "{}" { b.push_str(",\"provider\":$routing") }
+    let gateway = json_member(info.compat, "vercelGatewayRouting")
+    if !gateway.is_empty() && gateway != "{}" { b.push_str(",\"providerOptions\":{\"gateway\":$gateway}") }
+    push_extra_members(mut b, sampling_members(info, level))
+    let tools = if s.req.omit_tools { "[]" } else { openai_tools_with_mcp(s) }
+    if tools != "[]" {
+        b.push_str(",\"tools\":")
+        b.push_str(mark_last_object(tools, marker))
+    }
+    b.push_str(",\"messages\":[{\"role\":")
+    b.push_str(if info.reasoning && compat_bool(info, "supportsDeveloperRole", true) { "\"developer\"" } else { "\"system\"" })
+    b.push_str(",\"content\":")
+    if marker.is_empty() {
+        std.json.push_str(mut b, s.system_prompt)
+    } else {
+        b.push_str("[{\"type\":\"text\",\"text\":${json_string(s.system_prompt.clone())},\"cache_control\":$marker}]")
+    }
+    b.push_str("}")
+    completions_messages(mut b, s, info, active, marker)
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// ---- OpenAI Responses ----
+
+fn responses_tools(s: AppState) -> str {
+    let doc = std.json.Value.parse(openai_tools_with_mcp(s)) catch { std.json.Bad { .. } => return "[]" }
+    let out: Vec<str> = []
+    for i in 0..doc.len() {
+        let .Some(tool) = doc.at_view(i) else { continue }
+        let .Some(f) = tool.get_view("function") else { continue }
+        let .Some(params) = f.get_view("parameters") else { continue }
+        out.push("{\"type\":\"function\",\"name\":${json_string(json_str_field(f, "name"))},\"description\":${json_string(json_str_field(f, "description"))},\"parameters\":${params.encode()},\"strict\":false}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn responses_input(s: AppState, info: ModelInfo, active: [Message]) -> str {
+    let out: Vec<str> = []
+    let role = if info.reasoning && compat_bool(info, "supportsDeveloperRole", true) { "developer" } else { "system" }
+    out.push("{\"role\":\"$role\",\"content\":${json_string(s.system_prompt.clone())}}")
+    let n: u64 = 0
+    for m in active {
+        n += 1
+        match m.role {
+            .User => {
+                let parts: Vec<str> = []
+                parts.push("{\"type\":\"input_text\",\"text\":${json_string(m.content.clone())}}")
+                for img in m.images { parts.push("{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":${json_string(image_data_url(img))}}") }
+                out.push("{\"role\":\"user\",\"content\":[${std.text.join(parts, ",")}]}")
+            }
+            .Assistant => {
+                let same = same_origin(s, m)
+                if same && m.signature.starts_with("[{") {
+                    out.push(inner_array(m.signature))
+                }
+                if has_text(m.content) {
+                    out.push("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${json_string(m.content.clone())},\"annotations\":[]}],\"status\":\"completed\",\"id\":\"msg_pi_$n\"}")
+                }
+                for tc in m.tool_calls {
+                    let item = item_id_part(tc.id)
+                    let id = if same && item.starts_with("fc_") { "\"id\":${json_string(item)}," } else { "" }
+                    out.push("{\"type\":\"function_call\",$id\"call_id\":${json_string(safe_call_id(tc.id, 64))},\"name\":${json_string(tc.name.clone())},\"arguments\":${json_string(tool_args_json_str(tc))},\"status\":\"completed\"}")
+                }
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    let result = json_string(tr.output.clone())
+                    if !tr.images.is_empty() {
+                        let parts: Vec<str> = []
+                        if !tr.output.is_empty() { parts.push("{\"type\":\"input_text\",\"text\":$result}") }
+                        for img in tr.images { parts.push("{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":${json_string(image_data_url(img))}}") }
+                        result = "[${std.text.join(parts, ",")}]"
+                    }
+                    out.push("{\"type\":\"function_call_output\",\"call_id\":${json_string(safe_call_id(tr.tool_call_id, 64))},\"output\":$result}")
+                }
+            }
+            .System => ()
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn build_responses_payload(s: AppState, active: [Message], deployment: str = "") -> str {
+    let info = request_info(s)
+    let level = effective_thinking(s, info)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    std.json.push_str(mut b, if deployment.is_empty() { s.model.clone() } else { deployment.clone() })
+    b.push_str(",\"input\":")
+    b.push_str(responses_input(s, info, active))
+    b.push_str(",\"stream\":true,\"store\":false")
+    if !s.req.no_cache {
+        b.push_str(",\"prompt_cache_key\":${json_string(openai_prompt_cache_key(s))}")
+        if s.req.long_cache && compat_bool(info, "supportsLongCacheRetention", true) { b.push_str(",\"prompt_cache_retention\":\"24h\"") }
+    }
+    if compat_bool(info, "supportsMaxOutputTokens", true) {
+        let max = clamp_max_tokens(info, s, active)
+        b.push_str(",\"max_output_tokens\":${if max < 16 { 16u64 } else { max }}")
+    }
+    let tools = if s.req.omit_tools { "[]" } else { responses_tools(s) }
+    if tools != "[]" { b.push_str(",\"tools\":$tools") }
+    if info.reasoning {
+        if level != "off" {
+            b.push_str(",\"reasoning\":{\"effort\":${json_string(thinking_effort_value(info, level))},\"summary\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"]")
+        } else if s.provider != "github-copilot" && thinking_map_value(info, "off").is_some() {
+            let value = thinking_map_value(info, "off") ?? ""
+            b.push_str(",\"reasoning\":{\"effort\":${json_string(if value.is_empty() { "none" } else { value })}}")
+        }
+    }
+    push_extra_members(mut b, sampling_members(info, level))
+    b.push_str("}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// ---- Google Generative AI ----
+
+fn google_uses_levels(info: ModelInfo) -> bool {
+    let format = compat_str(info, "thinkingConfig", "")
+    if !format.is_empty() { return format == "level" }
+    info.id.contains("gemini-3") || info.id.contains("gemini-4") || info.id.contains("gemma-4")
+}
+
+fn google_budget(s: AppState, info: ModelInfo, level: str) -> str {
+    let name = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+    let own = json_member(s.req.budgets, name)
+    if !own.is_empty() { return own }
+    let id = info.id.clone()
+    let flash_lite = id.contains("2.5-flash-lite")
+    if id.contains("2.5-pro") {
+        return match name { "minimal" => "128", "low" => "2048", "medium" => "8192", _ => "32768" }
+    }
+    if id.contains("2.5-flash") {
+        return match name { "minimal" => if flash_lite { "512" } else { "128" }, "low" => "2048", "medium" => "8192", _ => "24576" }
+    }
+    "-1"
+}
+
+fn google_thinking_config(s: AppState, info: ModelInfo, level: str) -> str {
+    if !info.reasoning { return "" }
+    if level == "off" {
+        // Level-based models that cannot switch off get their lowest level.
+        let lowest = clamp_thinking_level(info, "off")
+        if !google_uses_levels(info) || lowest == "off" { return "{\"thinkingBudget\":0}" }
+        return "{\"thinkingLevel\":\"${ascii_upper_word(thinking_effort_value(info, lowest))}\"}"
+    }
+    if google_uses_levels(info) {
+        let value = ascii_upper_word(thinking_effort_value(info, level))
+        let name = match value { "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" => value, _ => "HIGH" }
+        return "{\"includeThoughts\":true,\"thinkingLevel\":\"$name\"}"
+    }
+    "{\"includeThoughts\":true,\"thinkingBudget\":${google_budget(s, info, level)}}"
+}
+
+fn ascii_upper_word(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn google_signature(m: Message, key: str) -> str {
+    let sig = json_member_str(m.signature, key)
+    if sig.is_empty() { "" } else { ",\"thoughtSignature\":${json_string(sig)}" }
+}
+
+pub fn build_gemini_payload(s: AppState, active: [Message]) -> str {
+    let info = request_info(s)
+    let level = effective_thinking(s, info)
+    let send_ids = compat_bool(info, "requiresToolCallId", false)
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    std.json.push_str(mut b, s.system_prompt)
+    b.push_str("}]},")
+    if !s.req.omit_tools && !declared_tools(s).is_empty() { b.push_str("\"tools\":${gemini_tools_with_mcp(s)},") }
+    b.push_str("\"generationConfig\":{\"maxOutputTokens\":${clamp_max_tokens(info, s, active)}")
+    let thinking = google_thinking_config(s, info, level)
+    if !thinking.is_empty() { b.push_str(",\"thinkingConfig\":$thinking") }
+    b.push_str("},\"contents\":[")
+    let first = true
+    for m in active {
+        match m.role {
+            .User => {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+                std.json.push_str(mut b, m.content)
+                b.push_str("}")
+                for img in m.images {
+                    b.push_str(",{\"inlineData\":{\"mimeType\":")
+                    std.json.push_str(mut b, image_media_type(img))
+                    b.push_str(",\"data\":")
+                    std.json.push_str(mut b, image_data(img))
+                    b.push_str("}}")
+                }
+                b.push_str("]}")
+            }
+            .Assistant => {
+                let same = same_origin(s, m)
+                let parts: Vec<str> = []
+                if has_text(m.thinking) {
+                    if same {
+                        parts.push("{\"thought\":true,\"text\":${json_string(m.thinking.clone())}${google_signature(m, "thinking")}}")
+                    } else {
+                        parts.push("{\"text\":${json_string(m.thinking.clone())}}")
+                    }
+                }
+                let text_sig = if same { google_signature(m, "text") } else { "" }
+                if has_text(m.content) || !text_sig.is_empty() {
+                    parts.push("{\"text\":${json_string(m.content.clone())}$text_sig}")
+                }
+                let calls_sig = if same { json_member(m.signature, "calls") } else { "" }
+                for tc in m.tool_calls {
+                    let sig = json_member_str(calls_sig, tc.id)
+                    let id = if send_ids { ",\"id\":${json_string(safe_call_id(tc.id, 64))}" } else { "" }
+                    let tail = if sig.is_empty() { "" } else { ",\"thoughtSignature\":${json_string(sig)}" }
+                    parts.push("{\"functionCall\":{\"name\":${json_string(tc.name.clone())},\"args\":${tool_args_json_str(tc)}$id}$tail}")
+                }
+                if parts.is_empty() { continue }
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("{\"role\":\"model\",\"parts\":[${std.text.join(parts, ",")}]}")
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    if !first { b.push_str(",") }
+                    first = false
+                    b.push_str("{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":")
+                    std.json.push_str(mut b, tr.name)
+                    if send_ids { b.push_str(",\"id\":${json_string(safe_call_id(tr.tool_call_id, 64))}") }
+                    b.push_str(",\"response\":{\"output\":")
+                    std.json.push_str(mut b, tr.output)
+                    b.push_str("}}}")
+                    for img in tr.images {
+                        b.push_str(",{\"inlineData\":{\"mimeType\":")
+                        std.json.push_str(mut b, image_media_type(img))
+                        b.push_str(",\"data\":")
+                        std.json.push_str(mut b, image_data(img))
+                        b.push_str("}}")
+                    }
+                    b.push_str("]}")
+                }
+            }
+            .System => ()
+        }
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// ---- where and how to send it ----
+
+fn has_header(headers: [str], name: str) -> bool {
+    let want = "$name:"
+    for h in headers {
+        if ascii_lower(h).starts_with(want) { return true }
+    }
+    false
+}
+
+fn trim_slashes(base: str) -> str {
+    let out = base.clone()
+    while out.ends_with("/") { out = out[0..(out.len() - 1)].clone() }
+    out
+}
+
+// A base from --base-url may or may not name its API version.
+fn versioned_path(base: str, path: str) -> str {
+    let trimmed = trim_slashes(base)
+    let digits: u64 = 0
+    while digits < trimmed.len() {
+        let c = trimmed.byte(trimmed.len() - 1 - digits)
+        if c < 48 || c > 57 { break }
+        digits += 1
+    }
+    let versioned = digits > 0 && trimmed.len() >= digits + 2 && trimmed[(trimmed.len() - digits - 2)..(trimmed.len() - digits)] == "/v"
+    if versioned { "$trimmed/$path" } else { "$trimmed/v1/$path" }
+}
+
+fn endpoint_base(s: AppState, info: ModelInfo) -> (str, bool) {
+    let flag = flag_base_for(s)
+    if !flag.is_empty() { return (flag, true) }
+    let prepared = s.req.info.id == s.model && s.req.info.provider == s.provider
+    if !prepared && !s.base_url.is_empty() { return (s.base_url.clone(), true) }
+    if !info.base_url.is_empty() { return (info.base_url.clone(), false) }
+    if !s.base_url.is_empty() { return (s.base_url.clone(), true) }
+    match s.provider {
+        "anthropic" => ("https://api.anthropic.com", true),
+        "google" => ("https://generativelanguage.googleapis.com", true),
+        "ollama" => ("http://localhost:11434", true),
+        _ => ("https://api.openai.com", true),
+    }
+}
+
+fn session_headers(mut headers: Vec<str>, s: AppState, info: ModelInfo) {
+    if s.req.no_cache || s.session_id.is_empty() { return }
+    if !compat_bool(info, "sendSessionAffinityHeaders", false) { return }
+    let format = compat_str(info, "sessionAffinityFormat", "openai")
+    if format == "openrouter" {
+        headers.push("x-session-id: ${s.session_id}")
+        return
+    }
+    if format == "openai" { headers.push("session_id: ${s.session_id}") }
+    headers.push("x-client-request-id: ${s.session_id}")
+    headers.push("x-session-affinity: ${s.session_id}")
+}
+
+pub fn build_request(s: AppState, active: [Message]) -> Result<HttpRequest, str> {
+    if !s.req.config_error.is_empty() { return .Err(s.req.config_error.clone()) }
+    let info = request_info(s)
+    let (base, legacy) = endpoint_base(s, info)
+    let headers = s.req.headers.clone()
+    let azure = s.provider == "azure" || s.provider == "azure-openai-responses"
+    let key = s.api_key.clone()
+    match info.api {
+        "anthropic-messages" => {
+            if s.req.bearer || s.provider == "github-copilot" {
+                if !has_header(headers.view_of(), "authorization") { headers.push("Authorization: Bearer $key") }
+            } else if s.provider == "cloudflare-ai-gateway" {
+                headers.push("cf-aig-authorization: Bearer $key")
+            } else if !has_header(headers.view_of(), "x-api-key") && !key.is_empty() {
+                headers.push("x-api-key: $key")
+            }
+            headers.push("anthropic-version: 2023-06-01")
+            let level = effective_thinking(s, info)
+            if info.reasoning && level != "off" && !anthropic_adaptive(info) && !has_header(headers.view_of(), "anthropic-beta") {
+                headers.push("anthropic-beta: interleaved-thinking-2025-05-14")
+            }
+            session_headers(mut headers, s, info)
+            let trimmed = trim_slashes(base)
+            let root = if trimmed.ends_with("/v1") { trimmed[0..(trimmed.len() - 3)].clone() } else { trimmed }
+            .Ok(HttpRequest { kind: "anthropic", url: "$root/v1/messages", headers, payload: build_anthropic_payload(s, active, true) })
+        }
+        "openai-completions" | "mistral-conversations" => {
+            let c = completions_info(s)
+            if azure {
+                headers.push("api-key: $key")
+            } else if s.provider == "cloudflare-ai-gateway" {
+                headers.push("cf-aig-authorization: Bearer $key")
+            } else if !has_header(headers.view_of(), "authorization") {
+                headers.push("Authorization: Bearer $key")
+            }
+            session_headers(mut headers, s, c)
+            push_copilot_headers(mut headers, s, active)
+            let url = if azure && legacy {
+                "${trim_slashes(base)}/openai/v1/chat/completions"
+            } else if info.api == "mistral-conversations" {
+                versioned_path(base, "chat/completions")
+            } else if legacy && s.provider != "cloudflare-workers-ai" && s.provider != "cloudflare-ai-gateway" {
+                chat_url(base)
+            } else {
+                "${trim_slashes(base)}/chat/completions"
+            }
+            .Ok(HttpRequest { kind: "openai", url: url, headers, payload: build_openai_payload(s, active, true) })
+        }
+        "openai-responses" | "azure-openai-responses" => {
+            if azure {
+                headers.push("api-key: $key")
+            } else if s.provider == "cloudflare-ai-gateway" {
+                headers.push("cf-aig-authorization: Bearer $key")
+            } else if !has_header(headers.view_of(), "authorization") {
+                headers.push("Authorization: Bearer $key")
+            }
+            if !s.req.no_cache && !s.session_id.is_empty() && compat_bool(info, "sendSessionIdHeader", true) {
+                headers.push("session_id: ${openai_prompt_cache_key(s)}")
+                headers.push("x-client-request-id: ${openai_prompt_cache_key(s)}")
+            }
+            push_copilot_headers(mut headers, s, active)
+            let url = if azure {
+                let root = trim_slashes(base)
+                let api = if root.ends_with("/openai/v1") { root } else { "$root/openai/v1" }
+                if s.req.azure_version == "v1" { "$api/responses" } else { "$api/responses?api-version=${s.req.azure_version}" }
+            } else if legacy {
+                versioned_path(base, "responses")
+            } else {
+                "${trim_slashes(base)}/responses"
+            }
+            .Ok(HttpRequest { kind: "responses", url: url, headers, payload: build_responses_payload(s, active) })
+        }
+        "google-generative-ai" | "google-vertex" => {
+            headers.push("x-goog-api-key: $key")
+            let trimmed = trim_slashes(base)
+            let url = if info.api == "google-vertex" {
+                versioned_path(trimmed, "publishers/google/models/${s.model}:streamGenerateContent?alt=sse")
+            } else if legacy && !trimmed.ends_with("/v1beta") {
+                "$trimmed/v1beta/models/${s.model}:streamGenerateContent?alt=sse"
+            } else {
+                "$trimmed/models/${s.model}:streamGenerateContent?alt=sse"
+            }
+            .Ok(HttpRequest { kind: "google", url: url, headers, payload: build_gemini_payload(s, active) })
+        }
+        _ => .Err("The ${info.api} API used by ${s.provider}/${s.model} is not supported by blood-pi."),
+    }
+}
+
+fn push_copilot_headers(mut headers: Vec<str>, s: AppState, active: [Message]) {
+    if s.provider != "github-copilot" { return }
+    let by_user = !active.is_empty() && active[active.len() - 1].role == .User
+    headers.push("X-Initiator: ${if by_user { "user" } else { "agent" }}")
+    headers.push("Openai-Intent: conversation-edits")
+}

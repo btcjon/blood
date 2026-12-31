@@ -1,0 +1,148 @@
+namespace t3_desktop
+
+// The command palette: a centred panel with actions and matching threads.
+
+fn key_cap(key: str, label: str, mut v: ui.View<Msg>) {
+    let st_box = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1A1A1A, 1.0)), radius: 4.0 })
+    let st_ink = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x9A9A9A, 1.0)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(20.0), pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }, align: .Center, justify: .Center, style: st_box }) { mut v =>
+        v.text("cap", label, st_ink)
+    }
+}
+
+fn palette_row(key: str, symbol: str, label: str, detail: str, keys: str, on: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let st_row = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(if on { 0x202020u32 } else { 0x0B0B0Bu32 }, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x181818, 1.0)), radius: 8.0 })
+    let st_label = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xEDEDED, 1.0)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    let st_detail = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x7A7A7A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed(32.0), pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }, gap: 9.0, align: .Center, style: st_row }) { mut v =>
+        glyph("ic", symbol, 14.0, 0x9A9A9Au32, mut v)
+        v.text("label", label, st_label)
+        if detail.len() > 0 { v.text("detail", detail, st_detail) }
+        v.spacer("gap", .Fill, .Hug)
+        let n = 0u64
+        for cap in keys.split(" ") {
+            if cap.len() == 0 { continue }
+            key_cap("k_$n", cap.clone(), mut v)
+            n = n + 1
+        }
+        v.on_click(msg.clone())
+    }
+}
+
+pub fn draw_palette(s: DesktopState, mut v: ui.View<Msg>) {
+    let st_back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 1.0)) })
+    let st_panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0B0B0B, 1.0)), radius: 16.0, border_w: 1.0, border: .Some(ui.Color.from_rgb(0x1F1F1F, 1.0)), clip_children: true })
+    let st_line = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1A1A1A, 1.0)) })
+    let st_head = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8A8A8A, 1.0)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let st_input = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xF5F5F5, 1.0)), bg: .Some(ui.Color.from_rgb(0x0B0B0B, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x0B0B0B, 1.0)), border: .Some(ui.Color.from_rgb(0x0B0B0B, 1.0)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let actions = palette_actions()
+    let entries = palette_entries(s)
+    let current = if s.pal_at < entries.len() { entries[s.pal_at] } else { 0u64 }
+
+    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.PaletteMove(true))
+    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.PaletteMove(false))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.PaletteEnter)
+    v.col("pal_root", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 40.0, top: 200.0, right: 40.0, bottom: 40.0 }, style: st_back }) { mut v =>
+        v.col("pal_panel", ui.Box { w: .Fill, max_w: 575.0, style: st_panel }) { mut v =>
+            v.row("pal_search", ui.Box { w: .Fill, h: .Fixed(50.0), pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 }, gap: 6.0, align: .Center }) { mut v =>
+                glyph("pal_ic", "magnifyingglass", 14.0, 0x8A8A8Au32, mut v)
+                v.field("pal_in", "Search commands, projects, and threads...", s.palette_query, ui.FieldSpec { style: st_input }, { move change => Msg.PaletteQueryChanged(change) })
+            }
+            v.col("pal_list", ui.Box { w: .Fill, pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 10.0 }, gap: 0.0 }) { mut v =>
+                let shown = 0u64
+                v.row("pal_h_actions", ui.Box { w: .Fill, h: .Fixed(28.0), pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }, align: .Center }) { mut v => v.text("h", "Actions", st_head) }
+                for i in 0..actions.len() {
+                    let parts: Vec<str> = Vec.new()
+                    for piece in actions[i].split("|") { parts.push(piece.clone()) }
+                    let label = parts[1].clone()
+                    if !matches_query(label.clone(), s.palette_query) { continue }
+                    // Unfiltered, the panel lists the common ones; typing reaches the rest.
+                    if s.palette_query.trim().len() == 0 && shown >= 8 { continue }
+                    let keys = if parts.len() > 2 { parts[2].clone() } else { "" }
+                    v.col_ix(i, ui.Box { w: .Fill }) { mut v => palette_row("a", parts[0].clone(), label.clone(), "", keys, current == i, Msg.PaletteRun(i), mut v) }
+                    shown = shown + 1
+                }
+                let threads = 0u64
+                for pi in 0..s.sink.projections.len() {
+                    let p = s.sink.projections[pi]
+                    let title = title_for_cached(s.thread_titles.view_of(), p.thread_id.clone())
+                    if !thread_matches_filter_titled(p.clone(), title.clone(), s.palette_query, true) { continue }
+                    if threads >= 6 { break }
+                    if threads == 0 {
+                        v.row("pal_h_threads", ui.Box { w: .Fill, h: .Fixed(28.0), pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }, align: .Center }) { mut v => v.text("h", "Threads", st_head) }
+                    }
+                    let name = if title.len() > 52 { "${wrap_line(title.clone(), 51u64)[0]}…" } else { title }
+                    v.col_ix(100 + pi, ui.Box { w: .Fill }) { mut v => palette_row("t", "text.bubble", name.clone(), workspace_label(p.workspace_path.clone()), "", current == 1000 + pi, Msg.PaletteSelectThread(pi), mut v) }
+                    threads = threads + 1
+                }
+                if shown == 0 && threads == 0 {
+                    v.row("pal_none", ui.Box { w: .Fill, h: .Fixed(32.0), pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 }, align: .Center }) { mut v => v.text("h", "No matches", st_head) }
+                }
+            }
+            v.col("pal_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: st_line }) { mut v => v.spacer("fill", .Fill, .Hug) }
+            v.row("pal_foot", ui.Box { w: .Fill, h: .Fixed(40.0), pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }, gap: 7.0, align: .Center }) { mut v =>
+                key_cap("enter", "Enter", mut v)
+                v.text("select", "Select", st_head)
+                v.spacer("fgap", .Fixed(8.0), .Hug)
+                key_cap("esc", "Esc", mut v)
+                v.text("close", "Close", st_head)
+            }
+        }
+    }
+}
+
+fn palette_actions() -> Vec<str> {
+    let actions: Vec<str> = ["square.and.pencil|New thread|⌘ N", "doc.text.magnifyingglass|Go to file|", "folder.badge.plus|Add project|", "gearshape|Open settings|", "rectangle.bottomthird.inset.filled|Toggle terminal|", "archivebox|Show settled threads|", "arrow.triangle.branch|Commit and push|", "arrow.triangle.pull|Pull requests|", "exclamationmark.circle|Issues|", "chart.bar|Usage|⌘ U", "sidebar.left|Toggle sidebar|⌘ B", "sidebar.right|Toggle right panel|", "arrow.clockwise|Retry last message|", "pin|Pin or unpin thread|", "gearshape|Settings: Providers|", "gearshape|Settings: Appearance|", "gearshape|Settings: Source control|", "gearshape|Settings: Keybindings|", "doc.on.doc|Copy conversation|"]
+    actions
+}
+
+/// What the panel lists, in order: action indexes, then 1000 + thread index.
+pub fn palette_entries(s: DesktopState) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let actions = palette_actions()
+    for i in 0..actions.len() {
+        let label = ""
+        let part = 0u64
+        for piece in actions[i].split("|") {
+            if part == 1 { label = piece.clone() }
+            part = part + 1
+        }
+        if !matches_query(label, s.palette_query) { continue }
+        if s.palette_query.trim().len() == 0 && out.len() >= 8 { continue }
+        out.push(i)
+    }
+    let threads = 0u64
+    for pi in 0..s.sink.projections.len() {
+        let p = s.sink.projections[pi]
+        let title = title_for_cached(s.thread_titles.view_of(), p.thread_id.clone())
+        if !thread_matches_filter_titled(p.clone(), title, s.palette_query, true) { continue }
+        if threads >= 6 { break }
+        out.push(1000 + pi)
+        threads = threads + 1
+    }
+    out
+}
+
+/// Case-insensitive substring match for ASCII labels.
+pub fn matches_query(label: str, query: str) -> bool {
+    let q = query.trim()
+    if q.len() == 0 { return true }
+    if q.len() > label.len() { return false }
+    for at in 0..(label.len() - q.len() + 1) {
+        let same = true
+        for i in 0..q.len() {
+            let a = label.byte(at + i)
+            let b = q.byte(i)
+            let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if la != lb { same = false; break }
+        }
+        if same { return true }
+    }
+    false
+}
+
+test "palette actions match without caring about case" {
+    assert matches_query("New thread", "THR")
+    assert !matches_query("New thread", "files")
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "t3_tui"
+    version: "0.1.0"
+    entry: "t3_tui.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "providers", caps: [.Env, .Fs, .Process] }
+        Dep { name: "orchestrator", caps: [.Clock, .Db, .Fs, .Process] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

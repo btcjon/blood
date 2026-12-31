@@ -1,0 +1,104 @@
+// Config.toml defaults and workspace instruction helpers for blood-codex.
+// Thread persistence and authentication are owned by the official Codex process.
+
+pub fn default_codex_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("CODEX_HOME") {
+        .Some(dir) => return dir
+        .None => {}
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if std.text.len(home) == 0u64 {
+        return ".codex"
+    }
+    if std.text.ends_with(home, "/") {
+        return "${home}.codex"
+    }
+    "$home/.codex"
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    let dir = default_codex_home()
+    if std.text.ends_with(dir, "/") {
+        return "${dir}config.toml"
+    }
+    "$dir/config.toml"
+}
+
+pub fn read_config_value(toml_text: str, key: str) -> Option<str> {
+    let n = std.text.len(toml_text)
+    let start: u64 = 0u64
+    let b = std.text.Builder.from_str(toml_text)
+    let full = b.to_str()
+    while start < n {
+        let end = start
+        while end < n && std.text.byte(full, end) != 10u8 {
+            end += 1u64
+        }
+        let lb = std.text.Builder.new()
+        lb.push_str_range(full, start, end - start)
+        let line = std.text.trim(lb.finish())
+        start = end + 1u64
+        // Only top-level keys count; anything after the first table header belongs to a table.
+        if std.text.starts_with(line, "[") {
+            break
+        }
+        if std.text.len(line) == 0u64 || std.text.starts_with(line, "#") {
+            continue
+        }
+        if std.text.starts_with(line, key) {
+            let rest = std.text.trim(std.text.strip_prefix(line, key) catch { _ => "" })
+            if std.text.starts_with(rest, "=") {
+                let val_raw = strip_toml_comment(std.text.trim(std.text.strip_prefix(rest, "=") catch { _ => "" }))
+                if std.text.starts_with(val_raw, "\"") && std.text.ends_with(val_raw, "\"") && std.text.len(val_raw) >= 2u64 {
+                    let inner = std.text.strip_prefix(val_raw, "\"") catch { _ => "" }
+                    let cleaned = std.text.strip_suffix(inner, "\"") catch { _ => inner }
+                    return .Some(cleaned)
+                }
+                if std.text.starts_with(val_raw, "'") && std.text.ends_with(val_raw, "'") && std.text.len(val_raw) >= 2u64 {
+                    let inner = std.text.strip_prefix(val_raw, "'") catch { _ => "" }
+                    let cleaned = std.text.strip_suffix(inner, "'") catch { _ => inner }
+                    return .Some(cleaned)
+                }
+                if std.text.len(val_raw) > 0u64 {
+                    return .Some(val_raw)
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Drops a trailing `# comment` that sits outside a quoted string.
+priv fn strip_toml_comment(value: str) -> str {
+    let n = std.text.len(value)
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let c = std.text.byte(value, i)
+        if quote == 0u8 && (c == 34u8 || c == 39u8) {
+            quote = c
+        } else if quote != 0u8 && c == quote {
+            quote = 0u8
+        } else if quote == 0u8 && c == 35u8 {
+            let out = std.text.Builder.new()
+            out.push_str_range(value, 0u64, i)
+            return std.text.trim(out.finish())
+        }
+        i += 1u64
+    }
+    value.clone()
+}
+
+pub fn has_project_instructions(cwd: str) -> bool needs { std.sys.Fs } {
+    let candidates: Vec<str> = ["AGENTS.md", "AGENTS.override.md", "CODEX.md"]
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let path = resolve_path(cwd, candidates[i])
+        let exists = std.sys.Fs.exists(path) catch { _ => false }
+        if exists {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

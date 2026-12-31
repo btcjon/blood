@@ -1,0 +1,73 @@
+namespace t3_desktop
+
+// Messages typed while a reply is still running wait here, one "thread<TAB>text" each.
+
+pub fn queued_for(queued: Vec<str>, tid: str) -> Vec<str> {
+    let head = "$tid\t"
+    let out: Vec<str> = Vec.new()
+    for i in 0..queued.len() {
+        if queued[i].starts_with(head) { out.push(queued[i][head.len()..queued[i].len()].clone()) }
+    }
+    out
+}
+
+/// Without the thread's `nth` waiting message.
+pub fn unqueue(queued: Vec<str>, tid: str, nth: u64) -> Vec<str> {
+    let head = "$tid\t"
+    let out: Vec<str> = Vec.new()
+    let seen = 0u64
+    for i in 0..queued.len() {
+        if queued[i].starts_with(head) {
+            seen = seen + 1
+            if seen == nth + 1 { continue }
+        }
+        out.push(queued[i].clone())
+    }
+    out
+}
+
+/// Give a thread's waiting messages back to the composer, when its run did not finish well.
+fn return_queued(mut s: DesktopState, tid: str) {
+    let waiting = queued_for(s.queued.clone(), tid.clone())
+    if waiting.len() == 0 { return }
+    let text = s.prompt_text.trim().clone()
+    for i in 0..waiting.len() {
+        text = if text.len() == 0 { waiting[i].clone() } else { "$text\n${waiting[i]}" }
+    }
+    s.prompt_text = text
+    let kept: Vec<str> = Vec.new()
+    for i in 0..s.queued.len() {
+        if !s.queued[i].starts_with("$tid\t") { kept.push(s.queued[i].clone()) }
+    }
+    s.queued = kept
+}
+
+pub fn draw_queue(s: DesktopState, tid: str, mut v: ui.View<Msg>) {
+    let waiting = queued_for(s.queued.clone(), tid.clone())
+    if waiting.len() == 0 { return }
+    let muted = ink(12.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let body = ink(13.0, ui.FACE_REGULAR, 0xEDEDED, mut v)
+    v.col("queue", ui.Box { w: .Fill, max_w: chat_width(s.look.width), gap: 4.0 }) { mut v =>
+        for i in 0..waiting.len() {
+            let text = waiting[i].clone()
+            v.row_ix(i, ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("tag", "Queued", muted)
+                v.text("text", wrap_line(text.replace("\n", " "), 70u64)[0].clone(), body)
+                v.spacer("gap", .Fill, .Hug)
+                choice("now", "Send now", false, Msg.SendQueuedNow(i), mut v)
+                choice("drop", "Remove", false, Msg.RemoveQueued(i), mut v)
+            }
+        }
+    }
+}
+
+test "queued messages stay with their thread and leave one at a time" {
+    let q: Vec<str> = Vec.new()
+    q.push("a\tone")
+    q.push("b\tother")
+    q.push("a\ttwo")
+    assert queued_for(q.clone(), "a").len() == 2
+    let left = unqueue(q, "a", 0)
+    assert queued_for(left.clone(), "a")[0] == "two"
+    assert queued_for(left, "b").len() == 1
+}

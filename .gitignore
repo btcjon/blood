@@ -1,0 +1,5 @@
+.DS_Store
+dist/
+*.app
+.blood-t3/
+.env

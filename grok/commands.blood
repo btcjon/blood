@@ -1,0 +1,167 @@
+namespace blood_pi
+
+// Extra slash commands and the keys that drive model, thinking and editor actions.
+
+pub fn hotkeys_text() -> str {
+    "Keys:\n  Enter            send          Ctrl+J           new line\n  Ctrl+P           next model    Shift+Tab        next thinking level\n  Ctrl+T           show/hide thinking\n  Ctrl+G           edit the prompt in $$VISUAL / $$EDITOR\n  Up/Down          history       PageUp/PageDown  scroll\n  Ctrl+A/E         line start/end   Ctrl+U/K/W      delete\n  Ctrl+L           redraw        Ctrl+C / Esc     cancel\n  While running: Enter steers, Alt+Enter queues a follow-up"
+}
+
+pub fn changelog_text() -> str {
+    "blood-grok 0.2.0-blood (parity target: pi 1.11.0)\n2026-12-30: Azure, Cloudflare and Bedrock providers; model and automatic compaction;\n  auto retry; image input; /copy /hotkeys /trust /bug /logout; model and thinking keys."
+}
+
+pub fn last_assistant_text(s: AppState) -> str {
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path[i].role == .Assistant && !path[i].content.is_empty() {
+            return path[i].content.clone()
+        }
+    }
+    ""
+}
+
+pub fn copy_to_clipboard(text: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("pbcopy")
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => return "Could not copy: ${kind.message()}"
+    }
+    let _ = child.write_all(std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let exit = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    if exit is .Code(0) { "Copied the last reply." } else { "Could not copy to the clipboard." }
+}
+
+fn trust_path(agent_dir: str) -> str {
+    std.path.join(agent_dir, "blood-pi-trust")
+}
+
+// One "yes|no<TAB>directory" line per project; the last line for a directory wins.
+pub fn trust_denied(agent_dir: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(trust_path(agent_dir)) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    let denied = false
+    for line in raw.split("\n") {
+        if line == "no\t$cwd" { denied = true }
+        if line == "yes\t$cwd" { denied = false }
+    }
+    denied
+}
+
+pub fn save_trust(s: AppState, mode: str) -> str needs { std.sys.Fs } {
+    let answer = if mode.is_empty() { "yes" } else { ascii_lower(mode) }
+    if answer != "yes" && answer != "no" {
+        return "Usage: /trust [yes|no]"
+    }
+    let path = trust_path(s.agent_dir)
+    let old = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    old.push("$answer\t${s.cwd}\n")
+    std.sys.write_text(path, old) catch {
+        std.sys.IoError { kind, .. } => return "Could not save trust: ${kind.message()}"
+    }
+    "Saved: project files in ${s.cwd} are ${if answer == "yes" { "trusted" } else { "ignored" }} from the next start."
+}
+
+pub fn write_bug_report(s: AppState, description: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(s.cwd, "blood-pi-bug-${s.session_id}.md")
+    let body = "# blood-pi bug report\n\nVersion: 0.2.0-blood\nProvider: ${s.provider}/${s.model}\n\n## Description\n\n$description\n"
+    std.sys.write_text(path, body) catch {
+        std.sys.IoError { kind, .. } => return "Could not write the report: ${kind.message()}"
+    }
+    "Wrote $path (no conversation content or keys are included)."
+}
+
+pub fn logout_help(provider: str) -> str {
+    let name = if provider.is_empty() { "<provider>" } else { provider.clone() }
+    "To remove saved credentials, run: blood-grok auth logout $name (handled by official pi). Keys set in environment variables stay until you unset them."
+}
+
+// Next model in the scoped list, or among the current provider's models.
+pub fn next_model_spec(s: AppState) -> str {
+    let all = filter_models(builtin_model_catalog().view_of(), s.scoped_models.view_of())
+    let list: Vec<str> = []
+    for spec in all {
+        if !s.scoped_models.is_empty() || spec.starts_with("${s.provider}/") { list.push(spec.clone()) }
+    }
+    if list.is_empty() { return "" }
+    let current = "${s.provider}/${s.model}"
+    for i in 0..list.len() {
+        if list[i] == current { return list[(i + 1) % list.len()].clone() }
+    }
+    list[0].clone()
+}
+
+pub fn next_thinking_level(s: AppState) -> str {
+    let levels = thinking_levels_for_provider(s.provider, s.model)
+    if levels.is_empty() { return "" }
+    for i in 0..levels.len() {
+        if levels[i] == s.reasoning_effort { return levels[(i + 1) % levels.len()].clone() }
+    }
+    levels[0].clone()
+}
+
+// keybindings.json may move these actions to another Ctrl+letter.
+pub fn load_key_remaps(agent_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let raw = std.sys.Fs.read_text(std.path.join(agent_dir, "keybindings.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return out
+    }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return out }
+    for pair in ["app.model.cycleForward=16", "app.editor.external=7", "app.thinking.toggle=20"] {
+        let eq = pair.find("=") catch { NotFound { .. } => continue }
+        let bound = json_str_field(doc, pair[0..eq])
+        if bound.len() != 6 || !bound.starts_with("ctrl+") { continue }
+        let letter = bound.byte(5)
+        if letter >= 97 && letter <= 122 {
+            out.push("${letter - 96}=${pair[(eq + 1)..pair.len()]}")
+        }
+    }
+    out
+}
+
+pub fn remap_key_bytes(remaps: [str], bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if bytes.len() == 1 {
+        let code = bytes[0].to_u64()
+        for pair in remaps {
+            if pair.starts_with("$code=") {
+                let to = std.num.parse_u64(pair[(pair.len() - (if pair.ends_with("=7") { 1 } else { 2 }))..pair.len()]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => code
+                }
+                out.push(to.to_u8())
+                return out
+            }
+        }
+    }
+    for b in bytes { out.push(b) }
+    out
+}
+
+// Run the user's editor on the prompt text, attached to the terminal.
+pub fn edit_externally(text: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let editor = std.sys.Env.var_non_empty("VISUAL") ?? (std.sys.Env.var_non_empty("EDITOR") ?? "nano")
+    let path = "/tmp/blood_pi_edit_${std.sys.Process.pid()}.md"
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { kind, .. } => return .Err("could not write draft: ${kind.message()}")
+    }
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "$editor \"$$1\" </dev/tty >/dev/tty 2>&1")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, path)
+    let res = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return .Err("could not start the editor: ${kind.message()}")
+    }
+    let edited = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => text.clone()
+    }
+    let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    if !(res.status is .Code(0)) { return .Err("the editor exited with an error") }
+    let end = edited.len()
+    while end > 0 && edited[0..end].ends_with("\n") { end = end - 1 }
+    .Ok(edited[0..end].clone())
+}

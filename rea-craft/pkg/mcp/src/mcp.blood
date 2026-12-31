@@ -1,0 +1,718 @@
+namespace mcp
+
+pub fn json_escape(s: str) -> str {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 0x22 {
+            out.push(0x5C); out.push(0x22)
+        } else if ch == 0x5C {
+            out.push(0x5C); out.push(0x5C)
+        } else if ch == 0x0A {
+            out.push(0x5C); out.push(0x6E)
+        } else if ch == 0x0D {
+            out.push(0x5C); out.push(0x72)
+        } else if ch == 0x09 {
+            out.push(0x5C); out.push(0x74)
+        } else {
+            out.push(ch)
+        }
+    }
+    try { std.text.from_utf8(out)? } catch { _ => s.clone() }
+}
+
+pub fn format_tools_json(mode: core.AnalysisMode, filter_toolset: str, query: str) -> str {
+    let tools = core.filter_tools(filter_toolset, query)
+    let out = "["
+    for i in 0..tools.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let t = tools[i]
+        let allowed = if core.check_tool_allowed(mode, t) { "true" } else { "false" }
+        let deep_req = if t.requires_deep { "true" } else { "false" }
+        out.push("{\"name\":\"${json_escape(t.name)}\",\"description\":\"${json_escape(t.summary)}\",\"toolset\":\"${json_escape(t.toolset)}\",\"origin\":\"${json_escape(core.origin_name(t.origin))}\",\"requires_deep\":${deep_req},\"allowed_in_current_mode\":${allowed},\"inputSchema\":${input_schema(t.name)}}")
+    }
+    out.push("]")
+    out
+}
+
+// A string argument, or a number written as one.
+priv fn arg_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => match v.as_str() {
+            .Some(t) => t.clone(),
+            .None => match v.as_u64() {
+                .Some(n) => "$n",
+                .None => "",
+            },
+        },
+        .None => "",
+    }
+}
+
+priv fn object_field(obj: std.json.Value, key: str) -> std.json.Value {
+    match obj.get_view(key) {
+        .Some(v) => { return v.to_owned() },
+        .None => {},
+    }
+    obj.clone()
+}
+
+priv fn prop(name: str, about: str) -> str {
+    "\"$name\":{\"type\":\"string\",\"description\":\"$about\"}"
+}
+
+priv fn schema(props: str, required: str) -> str {
+    "{\"type\":\"object\",\"properties\":{$props},\"required\":[$required]}"
+}
+
+priv fn walk_assets(dir: str, mut names: Vec<str>, mut sizes: Vec<u64>, depth: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if names.len() >= 20000 { return }
+        let child = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            if depth < 8 { walk_assets(child, mut names, mut sizes, depth + 1) }
+        } else if e.kind == .File {
+            let size = std.sys.Fs.stat(child) catch { std.sys.IoError { .. } => continue }
+            names.push(e.name.clone())
+            sizes.push(size.len)
+        }
+    }
+}
+
+// The app bundle beside this program carries the WKWebView capture helper.
+priv fn capture_helper() -> str needs { std.sys.Fs, std.sys.Process } {
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return "" }
+    let dir = std.path.parent(exe) catch { NotFound { .. } => return "" }
+    for tail in ["blood-rea-craft.app/Contents/Resources/blood-rea-craft-upstream-helper", "../Resources/blood-rea-craft-upstream-helper", "blood-rea-craft-upstream-helper"] {
+        let p = std.path.join(dir, tail)
+        if std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false } { return p }
+    }
+    ""
+}
+
+// The system file picker; an .app counts as a file there.
+pub fn choose_file() -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    let args: Vec<str> = ["-e", "activate", "-e", "POSIX path of (choose file with prompt \"Choose a file or app to inspect\")"]
+    cmd.args = args
+    // A person is browsing: allow ten minutes.
+    cmd.timeout_ns = 600000000000u64
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("could not open the file picker") }
+    let path = std.text.trim(out.stdout)
+    if path.starts_with("/") { .Ok(path.clone()) } else { .Err("no file chosen") }
+}
+
+// The tools that need more than one file read, shared by the CLI and MCP.
+pub fn run_extra_tool(name: str, path: str, out: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if name == "apple.plist_xml" {
+        return run_readonly_cmd("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", path.clone()])
+    }
+    if name == "games.asset_catalog" {
+        let meta = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Err("cannot read $path") }
+        if meta.kind != .Dir { return .Err("games.asset_catalog takes a directory") }
+        let names: Vec<str> = []
+        let sizes: Vec<u64> = []
+        walk_assets(path, mut names, mut sizes, 0u64)
+        return .Ok("${formats.asset_summary(names.slice(0u64, names.len()), sizes.slice(0u64, sizes.len()))}\nlimitation: grouped by file extension; capped at 20000 files and 8 folder levels.")
+    }
+    if name == "web.visual_snapshot" {
+        if out.is_empty() { return .Err("web.visual_snapshot needs an output PNG path") }
+        let helper = capture_helper()
+        if helper.is_empty() { return .Err("capture helper not found next to this program") }
+        return match run_readonly_cmd(helper, ["--capture-html", path.clone(), out.clone()]) {
+            .Ok(_) => .Ok("saved screenshot of $path to $out\nlimitation: local HTML files only; pixels, not layout or typography metadata."),
+            .Err(e) => .Err("capture failed: $e"),
+        }
+    }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("cannot read $path") }
+    let r = if name == "net.capture_summary" { formats.summarize_capture(raw) } else { formats.firmware_regions(raw) }
+    .Ok("format=${r.format_name} detail=${r.detail} size=${r.size_bytes} limitation=${r.limitation}")
+}
+
+priv fn is_extra_tool(name: str) -> bool {
+    name == "net.capture_summary" || name == "firmware.regions" || name == "games.asset_catalog" || name == "web.visual_snapshot"
+}
+
+// The pixel decoder reads PNG and BMP; Apple's converter turns JPEG into PNG.
+pub fn image_bytes(path: str, raw: Vec<u8>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    if !formats.has_prefix(raw, [0xFF, 0xD8, 0xFF]) { return raw.clone() }
+    let temp = match run_readonly_cmd("/usr/bin/mktemp", ["-t", "brc"]) {
+        .Ok(t) => t,
+        .Err(_) => return raw.clone(),
+    }
+    if run_readonly_cmd("/usr/bin/sips", ["-s", "format", "png", path.clone(), "--out", temp.clone()]) is .Err(_) { return raw.clone() }
+    let png = std.sys.Fs.read(temp) catch { std.sys.IoError { .. } => return raw.clone() }
+    let _ = std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => () }
+    png
+}
+
+priv fn takes_path(name: str) -> bool {
+    name == "format.inspect_headers" || name == "media.header_info" || name == "archive.list_entries" || name == "wasm.inspect_module" || name == "native.sections" || name == "native.symbols" || name == "provider.bridge_query" || name == "java.class_info" || name == "dotnet.metadata" || name == "electron.asar_inspect" || name == "android.manifest" || name == "apple.bundle_info" || name == "web.js_bundle_inspect" || name == "db.sqlite_schema" || name == "net.capture_summary" || name == "firmware.regions" || name == "games.asset_catalog" || name == "web.visual_snapshot"
+}
+
+pub fn input_schema(name: str) -> str {
+    if name == "web.visual_snapshot" {
+        return schema("${prop("path", "Local HTML file")},${prop("out", "PNG to write")}", "\"path\",\"out\"")
+    }
+    if takes_path(name) {
+        return schema(prop("path", "File to inspect"), "\"path\"")
+    }
+    if name == "evidence.record" {
+        return schema("${prop("observation", "What was observed")},${prop("limitation", "What this does not show")},${prop("source_tool", "Tool that produced it")},${prop("confidence", "observed, inferred or unknown")}", "\"observation\"")
+    }
+    if name == "evidence.import" { return schema(prop("path", "Snapshot JSON to load"), "\"path\"") }
+    if name == "evidence.report_markdown" { return schema(prop("path", "Optional file to write the report to"), "") }
+    if name == "unknowns.add" { return schema(prop("question", "Open question"), "\"question\"") }
+    if name == "unknowns.resolve" { return schema(prop("id", "Unknown id number"), "\"id\"") }
+    if name == "settings.set_mode" { return schema(prop("mode", "Requested mode"), "") }
+    if name == "tools.search" { return schema(prop("query", "Words to match"), "") }
+    if name == "agent.setup" { return schema(prop("client", "claude-code, codex, cursor or gemini-cli"), "") }
+    if name == "visual.compare" {
+        return schema("${prop("a", "First visual token JSON")},${prop("b", "Second visual token JSON")}", "\"a\",\"b\"")
+    }
+    if name == "visual.compare_images" {
+        return schema("${prop("a", "First PNG or BMP")},${prop("b", "Second PNG or BMP")},${prop("overlay_out", "Optional diff PNG to write")}", "\"a\",\"b\"")
+    }
+    schema("", "")
+}
+
+priv fn mcp_text(text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_escape(text)}\"}]}}"
+}
+
+priv fn mcp_error(code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":${code},\"message\":\"${json_escape(msg)}\"}}"
+}
+
+priv fn format_report_text(r: formats.FormatReport) -> str {
+    "format=${r.format_name} category=${r.category} detail=${r.detail} size=${r.size_bytes} limitation=${r.limitation}"
+}
+
+pub fn render_agent_setup(client: str) -> str {
+    let c = client.trim()
+    if c == "claude-code" || c == "claude" {
+        return "Claude Code (.mcp.json):\n{\"mcpServers\":{\"blood-rea-craft\":{\"command\":\"blood-rea-craft\",\"args\":[\"mcp\",\"--state\",\".blood-rea-craft.json\"]}}}"
+    }
+    if c == "codex" {
+        return "Codex (~/.codex/config.toml):\n[mcp_servers.blood-rea-craft]\ncommand = \"blood-rea-craft\"\nargs = [\"mcp\", \"--state\", \".blood-rea-craft.json\"]"
+    }
+    if c == "cursor" {
+        return "Cursor (.cursor/mcp.json):\n{\"mcpServers\":{\"blood-rea-craft\":{\"command\":\"blood-rea-craft\",\"args\":[\"mcp\",\"--state\",\".blood-rea-craft.json\"]}}}"
+    }
+    if c == "gemini-cli" || c == "gemini" {
+        return "Gemini CLI (~/.gemini/settings.json):\n{\"mcpServers\":{\"blood-rea-craft\":{\"command\":\"blood-rea-craft\",\"args\":[\"mcp\",\"--state\",\".blood-rea-craft.json\"]}}}"
+    }
+    "{\"claude-code\":{\"mcpServers\":{\"blood-rea-craft\":{\"command\":\"blood-rea-craft\",\"args\":[\"mcp\",\"--state\",\".blood-rea-craft.json\"]}}},\"codex\":{\"toml\":\"[mcp_servers.blood-rea-craft]\\ncommand = \\\"blood-rea-craft\\\"\\nargs = [\\\"mcp\\\", \\\"--state\\\", \\\".blood-rea-craft.json\\\"]\"},\"cursor\":{\"mcpServers\":{\"blood-rea-craft\":{\"command\":\"blood-rea-craft\",\"args\":[\"mcp\",\"--state\",\".blood-rea-craft.json\"]}}},\"gemini-cli\":{\"mcpServers\":{\"blood-rea-craft\":{\"command\":\"blood-rea-craft\",\"args\":[\"mcp\",\"--state\",\".blood-rea-craft.json\"]}}}}"
+}
+
+priv fn persist_if_configured(state_path: str, proj: core.ProjectSnapshot) needs { std.sys.Fs } {
+    if !state_path.is_empty() {
+        try { store.save_snapshot(state_path, proj)? } catch { _ => () }
+    }
+}
+
+priv fn parse_confidence(raw: str) -> core.Confidence {
+    if raw == "inferred" || raw == "Inferred" { core.Confidence.Inferred }
+    else if raw == "unknown" || raw == "Unknown" { core.Confidence.Unknown }
+    else { core.Confidence.Observed }
+}
+
+priv fn run_readonly_cmd(bin: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000u64
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out {
+            return .Err("${bin} timed out.")
+        }
+        match out.status {
+            std.sys.Exit.Code(code) => {
+                if code == 0 {
+                    .Ok(out.stdout.trim().clone())
+                } else {
+                    let msg = if !out.stderr.trim().is_empty() { out.stderr.trim().clone() } else { out.stdout.trim().clone() }
+                    .Err(if msg.is_empty() { "${bin} exited with code ${code}" } else { msg })
+                }
+            }
+            _ => .Err("${bin} terminated abnormally.")
+        }
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to run ${bin}.")
+    }
+}
+
+pub fn handle_line(
+    line: str,
+    mode: core.AnalysisMode,
+    state_path: str,
+    mut proj: core.ProjectSnapshot,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let msg = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    }
+    // A message without an id is a notification and gets no reply.
+    let id = match msg.get_view("id") {
+        .Some(v) => v.clone().encode(),
+        .None => return "",
+    }
+    let reply = handle_request(msg, mode, state_path, mut proj)
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":1,"
+    if reply.starts_with(head) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,${reply[head.len()..reply.len()]}"
+    }
+    reply
+}
+
+priv fn handle_request(
+    msg: std.json.Value,
+    mode: core.AnalysisMode,
+    state_path: str,
+    mut proj: core.ProjectSnapshot,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let method = arg_str(msg, "method")
+    let params = object_field(msg, "params")
+    let args = object_field(params, "arguments")
+    if method == "initialize" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blood-rea-craft\",\"version\":\"0.4.0\"}}}"
+    }
+    if method == "ping" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    }
+    if method == "tools/list" {
+        let tools_json = format_tools_json(mode, "", "")
+        return "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":${tools_json}}}"
+    }
+    if method == "tools/call" {
+        let tool_name = arg_str(params, "name")
+        let spec = match core.find_tool(tool_name) {
+            .Some(s) => s,
+            .None => return mcp_error(-32602, "Unknown tool: ${tool_name}"),
+        }
+        if !core.check_tool_allowed(mode, spec) {
+            return mcp_error(-32001, "Tool '${spec.name}' is refused in CleanRoom mode. Restart MCP with --deep to inspect authorized target internals.")
+        }
+        if takes_path(spec.name) && arg_str(args, "path").is_empty() {
+            return mcp_error(-32602, "${spec.name} requires arguments.path")
+        }
+        if is_extra_tool(spec.name) {
+            return match run_extra_tool(spec.name, arg_str(args, "path"), arg_str(args, "out")) {
+                .Ok(text) => mcp_text(text),
+                .Err(why) => mcp_error(-32002, why),
+            }
+        }
+        if spec.name == "settings.set_mode" {
+            let req = arg_str(args, "mode")
+            if req == "deep" || req == "Deep" {
+                return mcp_error(-32001, "Refused silent CleanRoom -> Deep elevation via MCP. Restart the MCP server with --deep for authorized target inspection.")
+            }
+            return mcp_text("mode=${core.mode_name(mode)} (MCP session mode is immutable; restart with --deep to change).")
+        }
+        if spec.name == "workflow.status" {
+            return mcp_text("target=${proj.target} mode=${core.mode_name(proj.mode)} phase=${core.phase_name(proj.phase)} evidence=${proj.evidence.len()} open_unknowns=${core.open_unknown_count(proj)} parity=${core.compute_parity_pct(proj)}%")
+        }
+        if spec.name == "workbench.summary" {
+            return mcp_text(core.render_workbench(proj))
+        }
+        if spec.name == "workflow.advance" {
+            proj.phase = core.advance_phase(proj.phase)
+            persist_if_configured(state_path, proj)
+            return mcp_text("Advanced phase to ${core.phase_name(proj.phase)}")
+        }
+        if spec.name == "evidence.record" {
+            let obs = arg_str(args, "observation")
+            if obs.trim().is_empty() {
+                return mcp_error(-32602, "evidence.record requires arguments.observation")
+            }
+            let obs_final = obs
+            let lim = arg_str(args, "limitation")
+            let src = arg_str(args, "source_tool")
+            let src_final = if src.is_empty() { "mcp" } else { src }
+            let conf = parse_confidence(arg_str(args, "confidence"))
+            let id = core.record_evidence(mut proj, src_final, conf, obs_final, lim)
+            persist_if_configured(state_path, proj)
+            return mcp_text("Recorded evidence #${id} [${core.confidence_name(conf)}]")
+        }
+        if spec.name == "evidence.export" {
+            let snap = try { store.encode_snapshot(proj)? } catch {
+                core.SnapshotError { message } => return mcp_error(-32002, message)
+            }
+            return mcp_text(snap)
+        }
+        if spec.name == "evidence.report_markdown" {
+            let md = core.render_markdown_report(proj)
+            let out_path = arg_str(args, "path")
+            if !out_path.is_empty() {
+                try { std.sys.write_text(out_path, md)? } catch {
+                    std.sys.IoError { .. } => return mcp_error(-32002, "I/O error writing Markdown report: ${out_path}")
+                }
+            }
+            return mcp_text(md)
+        }
+        if spec.name == "evidence.import" {
+            let in_path = arg_str(args, "path")
+            if in_path.is_empty() {
+                return mcp_error(-32602, "evidence.import requires params.path")
+            }
+            let imported = try {
+                store.load_snapshot(in_path)?
+            } catch {
+                core.SnapshotError { message } => return mcp_error(-32002, message)
+                std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading snapshot: ${in_path}")
+            }
+            proj = imported
+            persist_if_configured(state_path, proj)
+            return mcp_text("Imported '${proj.target}' (evidence=${proj.evidence.len()}, open_unknowns=${core.open_unknown_count(proj)}, parity=${core.compute_parity_pct(proj)}%)")
+        }
+        if spec.name == "unknowns.add" {
+            let q = arg_str(args, "question")
+            if q.trim().is_empty() {
+                return mcp_error(-32602, "unknowns.add requires non-empty params.question")
+            }
+            let id = core.add_unknown(mut proj, q)
+            persist_if_configured(state_path, proj)
+            return mcp_text("Added unknown #${id}")
+        }
+        if spec.name == "unknowns.resolve" {
+            let id_str = arg_str(args, "id")
+            let id = try { std.num.parse_u64(id_str)? } catch {
+                _ => return mcp_error(-32602, "unknowns.resolve requires numeric string params.id")
+            }
+            if !core.resolve_unknown(mut proj, id) {
+                return mcp_error(-32002, "Unknown #${id} not found")
+            }
+            persist_if_configured(state_path, proj)
+            return mcp_text("Resolved unknown #${id}")
+        }
+        if spec.name == "unknowns.list" {
+            let out = "open_unknowns=${core.open_unknown_count(proj)} total=${proj.unknowns.len()}"
+            for i in 0..proj.unknowns.len() {
+                let u = proj.unknowns[i]
+                let tag = if u.resolved { "DONE" } else { "OPEN" }
+                out.push("\n#${u.id} [${tag}] ${u.question}")
+            }
+            return mcp_text(out)
+        }
+        if spec.name == "visual.compare" {
+            let path_a = arg_str(args, "a")
+            let path_b = arg_str(args, "b")
+            if path_a.is_empty() || path_b.is_empty() {
+                return mcp_error(-32602, "visual.compare requires params.a and params.b")
+            }
+            let ta = try { store.load_visual_tokens(path_a)? } catch {
+                core.SnapshotError { message } => return mcp_error(-32002, message)
+                std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${path_a}")
+            }
+            let tb = try { store.load_visual_tokens(path_b)? } catch {
+                core.SnapshotError { message } => return mcp_error(-32002, message)
+                std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${path_b}")
+            }
+            let checks = core.compare_visual_tokens(ta, tb)
+            let out = "Visual comparison: ${ta.name} vs ${tb.name}"
+            for i in 0..checks.len() {
+                core.record_parity_check(mut proj, checks[i].dimension, checks[i].score_pct, checks[i].detail)
+                out.push("\n${checks[i].dimension}: ${checks[i].score_pct}% (${checks[i].detail})")
+            }
+            persist_if_configured(state_path, proj)
+            return mcp_text("${out}\nOverall parity: ${core.compute_parity_pct(proj)}%")
+        }
+        if spec.name == "visual.compare_images" {
+            let path_a = arg_str(args, "a")
+            let path_b = arg_str(args, "b")
+            let overlay_out = arg_str(args, "overlay_out")
+            if path_a.is_empty() || path_b.is_empty() {
+                return mcp_error(-32602, "visual.compare_images requires params.a and params.b")
+            }
+            let raw_a = try { std.sys.Fs.read(path_a)? } catch {
+                std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${path_a}")
+            }
+            let raw_b = try { std.sys.Fs.read(path_b)? } catch {
+                std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${path_b}")
+            }
+            let ov = formats.compare_image_with_overlay(image_bytes(path_a, raw_a), image_bytes(path_b, raw_b))
+            let rep = ov.report
+            let ov_note = ""
+            if !overlay_out.is_empty() && ov.has_overlay {
+                try {
+                    std.sys.Fs.write(overlay_out, ov.diff_png)?
+                    ov_note = " overlay_saved=${overlay_out}"
+                } catch {
+                    std.sys.IoError { .. } => return mcp_error(-32002, "I/O error writing overlay PNG: ${overlay_out}")
+                }
+            }
+            if rep.decoded_ok {
+                core.record_parity_check(mut proj, "image_pixels", rep.pixel_parity_pct, rep.detail)
+                persist_if_configured(state_path, proj)
+            }
+            return mcp_text("parity=${rep.pixel_parity_pct}% decoded_ok=${rep.decoded_ok} dimension_match=${rep.dimension_match} mismatched=${rep.mismatched_pixels}/${rep.total_pixels} detail=${rep.detail}${ov_note} limitation=${rep.limitation}")
+        }
+        if spec.name == "format.inspect_headers" || spec.name == "media.header_info" || spec.name == "archive.list_entries" || spec.name == "wasm.inspect_module" || spec.name == "native.sections" || spec.name == "java.class_info" || spec.name == "dotnet.metadata" || spec.name == "electron.asar_inspect" || spec.name == "android.manifest" || spec.name == "db.sqlite_schema" || spec.name == "web.js_bundle_inspect" || spec.name == "apple.bundle_info" {
+            let p = arg_str(args, "path")
+            if p.is_empty() {
+                return mcp_text("Tool '${spec.name}' is allowed in ${core.mode_name(mode)} mode; pass params.path to inspect a file.")
+            }
+            if spec.name == "web.js_bundle_inspect" {
+                let raw_js = try { std.sys.Fs.read(p)? } catch {
+                    std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${p}")
+                }
+                let text = try { std.text.from_utf8(raw_js)? } catch { _ => "" }
+                return mcp_text(format_report_text(formats.inspect_js_bundle_text(text)))
+            }
+            if spec.name == "apple.bundle_info" {
+                let plist_path = if p.ends_with(".app") { "${p}/Contents/Info.plist" } else { p.clone() }
+                let raw_pl = try { std.sys.Fs.read(plist_path)? } catch {
+                    std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${plist_path}")
+                }
+                let text = try { std.text.from_utf8(raw_pl)? } catch { _ => "" }
+                if formats.has_prefix(raw_pl, [0x62, 0x70, 0x6C, 0x69, 0x73, 0x74]) {
+                    match run_readonly_cmd("/usr/bin/plutil", ["-convert", "xml1", "-o", "-", plist_path.clone()]) {
+                        .Ok(xml) => text = xml,
+                        .Err(e) => return mcp_error(-32002, "cannot convert binary plist: ${e}"),
+                    }
+                }
+                return mcp_text(format_report_text(formats.inspect_apple_plist_xml(text)))
+            }
+            let raw = try { std.sys.Fs.read(p)? } catch {
+                std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${p}")
+            }
+            let r = if spec.name == "media.header_info" { formats.inspect_media_header(raw) }
+                else if spec.name == "archive.list_entries" { formats.list_zip_entries(raw, 128u64) }
+                else if spec.name == "wasm.inspect_module" { formats.inspect_wasm_sections(raw) }
+                else if spec.name == "native.sections" { formats.inspect_native_sections(raw) }
+                else if spec.name == "java.class_info" { formats.inspect_java_class(raw) }
+                else if spec.name == "dotnet.metadata" { formats.inspect_pe_clr(raw) }
+                else if spec.name == "electron.asar_inspect" { formats.inspect_asar_header(raw) }
+                else if spec.name == "android.manifest" { formats.inspect_android_apk(raw) }
+                else if spec.name == "db.sqlite_schema" { formats.inspect_sqlite_header(raw) }
+                else { formats.inspect_format_bytes(raw) }
+            return mcp_text(format_report_text(r))
+        }
+        if spec.name == "native.symbols" {
+            let p = arg_str(args, "path")
+            if p.is_empty() {
+                return mcp_text("Tool 'native.symbols' is allowed in ${core.mode_name(mode)} mode; pass params.path to inspect exported symbols.")
+            }
+            let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+            if !exists {
+                return mcp_error(-32002, "File not found: ${p}")
+            }
+            match run_readonly_cmd("/usr/bin/nm", ["-gU", p.clone()]) {
+                .Ok(out) => {
+                    let lines = out.lines()
+                    let cap = if lines.len() > 64 { 64u64 } else { lines.len() }
+                    let body = "file=${p} source=/usr/bin/nm -gU count=${lines.len()} showing=${cap}"
+                    for i in 0..cap {
+                        body.push("\n  ${lines[i]}")
+                    }
+                    body.push("\nlimitation=Read-only exported symbol table names only; stripped binaries yield none.")
+                    return mcp_text(body)
+                }
+                .Err(e) => {
+                    return mcp_error(-32002, "nm error: ${e}")
+                }
+            }
+        }
+        if spec.name == "provider.bridge_query" {
+            let p = arg_str(args, "path")
+            if p.is_empty() {
+                return mcp_text("Tool 'provider.bridge_query' is allowed in ${core.mode_name(mode)} mode; pass params.path to query /usr/bin/file -b (and otool -hv for Mach-O).")
+            }
+            let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+            if !exists {
+                return mcp_error(-32002, "File not found: ${p}")
+            }
+            match run_readonly_cmd("/usr/bin/file", ["-b", p.clone()]) {
+                .Ok(file_out) => {
+                    let detail = file_out.clone()
+                    if file_out.contains("Mach-O") {
+                        match run_readonly_cmd("/usr/bin/otool", ["-hv", p.clone()]) {
+                            .Ok(otool_out) => { detail = "${file_out} | ${otool_out}" }
+                            .Err(_) => {}
+                        }
+                    }
+                    return mcp_text("file=${p} provider=/usr/bin/file -b (and otool -hv for Mach-O) detail=${detail} limitation=Read-only system metadata only; no execution or modification.")
+                }
+                .Err(e) => {
+                    return mcp_error(-32002, "provider bridge error: ${e}")
+                }
+            }
+        }
+        if spec.name == "tools.search" {
+            let q = arg_str(args, "query")
+            return mcp_text(format_tools_json(mode, "", q))
+        }
+        if spec.name == "agent.setup" {
+            let client = arg_str(args, "client")
+            return mcp_text(render_agent_setup(client))
+        }
+        return mcp_error(-32601, "${spec.name} is listed in the catalog but not implemented yet")
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found: ${json_escape(method)}\"}}"
+}
+
+pub fn run_stdio(mode: core.AnalysisMode, state_path: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let exists = if !state_path.is_empty() { std.sys.Fs.exists(state_path)? } else { false }
+    let proj = if exists {
+        // Starting fresh over an unreadable file would overwrite the user's evidence.
+        store.load_snapshot(state_path) catch {
+            core.SnapshotError { message } => {
+                std.sys.Stdio.eprintln("error: cannot read $state_path: $message")
+                return
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot read $state_path")
+                return
+            }
+        }
+    } else {
+        core.init_project("workspace", mode)
+    }
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let done = false
+    while !done {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            done = true
+            pending.push_byte(10u8)
+        } else {
+            pending.push_bytes(chunk.view_of())
+        }
+        loop {
+            let at: Option<u64> = .None
+            for i in 0..pending.len() {
+                if pending.byte(i) == 10u8 {
+                    at = .Some(i)
+                    break
+                }
+            }
+            match at {
+                .None => break,
+                .Some(pos) => {
+                    let line = pending.to_str_range(0u64, pos) catch { std.Malformed { .. } => "?" }
+                    pending.consume(pos + 1u64)
+                    let resp = handle_line(line, mode, state_path, mut proj)
+                    if !resp.is_empty() {
+                        std.sys.Stdio.write_out("${resp}\n")?
+                    }
+                },
+            }
+        }
+    }
+}
+
+test "mcp full evidence, unknowns, import validation, and persistence workflow" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let p = core.init_project("demo", core.AnalysisMode.CleanRoom)
+        let r1 = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknowns.add\",\"question\":\"Header height?\"}}", core.AnalysisMode.CleanRoom, "state.json", mut p)
+        assert r1.contains("Added unknown #1")
+
+        let bad_res = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknowns.resolve\",\"id\":\"99\"}}", core.AnalysisMode.CleanRoom, "state.json", mut p)
+        assert bad_res.contains("-32002")
+
+        let r2 = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknowns.resolve\",\"id\":\"1\"}}", core.AnalysisMode.CleanRoom, "state.json", mut p)
+        assert r2.contains("Resolved unknown #1")
+
+        let list_r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknowns.list\"}}", core.AnalysisMode.CleanRoom, "state.json", mut p)
+        assert list_r.contains("[DONE]")
+
+        // Invalid import must fail cleanly
+        std.sys.write_text("bad.json", "{invalid")?
+        let bad_imp = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evidence.import\",\"path\":\"bad.json\"}}", core.AnalysisMode.CleanRoom, "state.json", mut p)
+        assert bad_imp.contains("-32002")
+
+        // Valid import round-trip
+        let exp = core.init_project("imported-target", core.AnalysisMode.CleanRoom)
+        let _ = core.record_evidence(mut exp, "web.visual_snapshot", core.Confidence.Observed, "Verified layout", "Desktop")
+        store.save_snapshot("good.json", exp)?
+        let good_imp = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evidence.import\",\"path\":\"good.json\"}}", core.AnalysisMode.CleanRoom, "state.json", mut p)
+        assert good_imp.contains("imported-target")
+
+        let reloaded = store.load_snapshot("state.json")?
+        assert reloaded.target == "imported-target"
+        assert reloaded.evidence.len() == 1
+    }
+}
+
+test "mcp p2: real parsers, clean-room refusal, markdown report, visual compare_images, agent setup" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let p = core.init_project("mcp-p2", core.AnalysisMode.CleanRoom)
+
+        // CleanRoom blocks deep parsers and silent mode elevation
+        let blocked_wasm = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wasm.inspect_module\",\"path\":\"a.wasm\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert blocked_wasm.contains("-32001")
+        let blocked_elev = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"settings.set_mode\",\"mode\":\"deep\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert blocked_elev.contains("-32001")
+        let blocked_sym = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"native.symbols\",\"path\":\"a.bin\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert blocked_sym.contains("-32001")
+        let blocked_pb = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"provider.bridge_query\",\"path\":\"a.bin\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert blocked_pb.contains("-32001")
+
+        // CleanRoom allows media.header_info
+        let px_a: Vec<u8> = [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]
+        let px_b: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]
+        let png_a = image.png_encode(image.Image { w: 2, h: 2, pixels: px_a })?
+        let png_b = image.png_encode(image.Image { w: 2, h: 2, pixels: px_b })?
+        std.sys.Fs.write("a.png", png_a)?
+        std.sys.Fs.write("b.png", png_b)?
+        let med_r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"media.header_info\",\"path\":\"a.png\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert med_r.contains("2x2 px")
+
+        // visual.compare_images returns parity + bbox + writes overlay PNG
+        let cmp_r = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"visual.compare_images\",\"a\":\"a.png\",\"b\":\"b.png\",\"overlay_out\":\"ov.png\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert cmp_r.contains("parity=75%")
+        assert cmp_r.contains("bbox=(0,0)-(0,0)")
+        assert cmp_r.contains("overlay_saved=ov.png")
+        let ov_bytes = std.sys.Fs.read("ov.png")?
+        assert !ov_bytes.is_empty()
+
+        // Deep mode invokes real wasm & js parsers
+        let wasm: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00]
+        std.sys.Fs.write("a.wasm", wasm)?
+        let wr = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wasm.inspect_module\",\"path\":\"a.wasm\"}}", core.AnalysisMode.Deep, "s.json", mut p)
+        assert wr.contains("Type(1B)")
+
+        std.sys.write_text("app.js", "import a from 'b';\n//# sourceMappingURL=app.js.map\n")?
+        let jr = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web.js_bundle_inspect\",\"path\":\"app.js\"}}", core.AnalysisMode.Deep, "s.json", mut p)
+        assert jr.contains("import=1")
+        assert jr.contains("sourcemap=true")
+
+        // Markdown report export + client-specific setup
+        let mdr = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"evidence.report_markdown\",\"path\":\"report.md\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert mdr.contains("# Evidence Report — mcp-p2")
+        let saved_raw = std.sys.Fs.read("report.md")?
+        let saved_md = try { std.text.from_utf8(saved_raw)? } catch { _ => "" }
+        assert saved_md.contains("image_pixels")
+
+        let setup_codex = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent.setup\",\"client\":\"codex\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert setup_codex.contains("mcp_servers.blood-rea-craft")
+        let setup_all = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent.setup\"}}", core.AnalysisMode.CleanRoom, "s.json", mut p)
+        assert setup_all.contains("gemini-cli")
+
+        std.sys.write_text("Info.plist", "<plist><dict><key>CFBundleName</key><string>MyApp</string></dict></plist>")?
+        let ab = handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"apple.bundle_info\",\"path\":\"Info.plist\"}}", core.AnalysisMode.Deep, "s.json", mut p)
+        assert ab.contains("CFBundleName=MyApp")
+    }
+}
+
+test "mcp echoes request ids, reads spaced JSON, ignores notifications and describes arguments" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let p = core.init_project("ids", core.AnalysisMode.CleanRoom)
+        let first = handle_line("{\"jsonrpc\": \"2.0\", \"id\": 0, \"method\": \"initialize\"}", core.AnalysisMode.CleanRoom, "", mut p)
+        assert first.contains("\"id\":0,")
+        let named = handle_line("{\"jsonrpc\": \"2.0\", \"id\": \"a-7\", \"method\": \"tools/call\", \"params\": {\"name\": \"unknowns.add\", \"arguments\": {\"question\": \"say \\\"hi\\\"\"}}}", core.AnalysisMode.CleanRoom, "", mut p)
+        assert named.contains("\"id\":\"a-7\",")
+        assert p.unknowns[0].question == "say \"hi\""
+        assert handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}", core.AnalysisMode.CleanRoom, "", mut p).is_empty()
+        assert input_schema("native.sections").contains("\"required\":[\"path\"]")
+    }
+}

@@ -1,0 +1,167 @@
+// Official `codex exec --json` headless JSONL event client.
+// Used for non-interactive one-shot and resumed headless runs so official Codex owns
+// authentication, tools, sandboxing, and approvals.
+
+pub enum ExecEvent {
+    ThreadStarted { thread_id: str }
+    TurnStarted
+    AgentMessage { text: str }
+    Reasoning { text: str }
+    CommandStarted { command: str }
+    CommandCompleted { command: str, status: str }
+    FileChange { summary: str, status: str }
+    McpToolCall { summary: str, status: str }
+    TurnCompleted { input_tokens: u64, output_tokens: u64 }
+    TurnFailed { message: str }
+    ErrorEvent { message: str }
+    WarningEvent { message: str }
+    Ignored
+}
+
+pub fn build_exec_argv(
+    codex_bin: str,
+    model: str,
+    sandbox: str,
+    cwd: str,
+    resume_id: str,
+    prompt: str
+) -> Vec<str> {
+    build_exec_argv_full(codex_bin, model, "", sandbox, "", cwd, resume_id, false, prompt)
+}
+
+// Empty values are not passed, so official Codex applies its own config and defaults.
+pub fn build_exec_argv_full(
+    codex_bin: str,
+    model: str,
+    effort: str,
+    sandbox: str,
+    approval_policy: str,
+    cwd: str,
+    resume_id: str,
+    resume_last: bool,
+    prompt: str
+) -> Vec<str> {
+    let bin = if std.text.len(codex_bin) > 0u64 { codex_bin.clone() } else { DEFAULT_CODEX_BIN.clone() }
+    let is_resume = std.text.len(resume_id) > 0u64 || resume_last
+    let argv: Vec<str> = [bin, "exec"]
+    if is_resume {
+        argv.push("resume")
+    }
+    argv.push("--json")
+    if std.text.len(model) > 0u64 {
+        argv.push("--model")
+        argv.push(model.clone())
+    }
+    if std.text.len(effort) > 0u64 {
+        argv.push("--effort")
+        argv.push(effort.clone())
+    }
+    // `codex exec` has no approval flag; the config override is the supported route.
+    if std.text.len(approval_policy) > 0u64 {
+        argv.push("-c")
+        argv.push("approval_policy=\"$approval_policy\"")
+    }
+    // `codex exec resume` does not accept --sandbox or -C; spawn_child already chdirs to cwd.
+    if std.text.len(sandbox) > 0u64 {
+        if is_resume {
+            argv.push("-c")
+            argv.push("sandbox_mode=\"$sandbox\"")
+        } else {
+            argv.push("--sandbox")
+            argv.push(sandbox.clone())
+        }
+    }
+    if !is_resume && std.text.len(cwd) > 0u64 {
+        argv.push("-C")
+        argv.push(cwd.clone())
+    }
+    if is_resume && std.text.len(resume_id) == 0u64 {
+        argv.push("--last")
+    }
+    if std.text.starts_with(prompt, "-") && prompt != "-" {
+        argv.push("--")
+    }
+    if std.text.len(resume_id) > 0u64 {
+        argv.push(resume_id.clone())
+    }
+    argv.push(prompt.clone())
+    argv
+}
+
+pub fn parse_exec_line(line: str) -> ExecEvent {
+    let trimmed = std.text.trim(line)
+    if std.text.len(trimmed) == 0u64 {
+        return ExecEvent.Ignored
+    }
+    let b = std.text.Builder.from_str(trimmed)
+    let root = std.json.Cursor.new(b.view_of())
+    let ev_type = root.str_or("type", "") catch { _ => "" }
+
+    if ev_type == "thread.started" {
+        let tid = root.str_or("thread_id", "") catch { _ => "" }
+        return ExecEvent.ThreadStarted { thread_id: tid }
+    }
+    if ev_type == "turn.started" {
+        return ExecEvent.TurnStarted
+    }
+    if ev_type == "turn.completed" {
+        let in_tok: u64 = 0u64
+        let out_tok: u64 = 0u64
+        match root.opt_field("usage") catch { _ => .None } {
+            .Some(u) => {
+                in_tok = u.u64_or("input_tokens", 0u64) catch { _ => 0u64 }
+                out_tok = u.u64_or("output_tokens", 0u64) catch { _ => 0u64 }
+            }
+            .None => {}
+        }
+        return ExecEvent.TurnCompleted { input_tokens: in_tok, output_tokens: out_tok }
+    }
+    if ev_type == "turn.failed" {
+        let msg = match root.opt_field("error") catch { _ => .None } {
+            .Some(e) => e.str_or("message", "turn failed") catch { _ => "turn failed" }
+            .None => root.str_or("message", "turn failed") catch { _ => "turn failed" }
+        }
+        return ExecEvent.TurnFailed { message: msg }
+    }
+    if ev_type == "error" {
+        let msg = root.str_or("message", "exec error") catch { _ => "exec error" }
+        return ExecEvent.ErrorEvent { message: msg }
+    }
+    if ev_type == "item.started" || ev_type == "item.completed" || ev_type == "item.updated" {
+        let item = match root.opt_field("item") catch { _ => .None } {
+            .Some(it) => it
+            .None => return ExecEvent.Ignored
+        }
+        let itype = item.str_or("type", "") catch { _ => "" }
+        let status = item.str_or("status", "completed") catch { _ => "completed" }
+        if itype == "agent_message" && ev_type == "item.completed" {
+            let text = item.str_or("text", "") catch { _ => "" }
+            return ExecEvent.AgentMessage { text: text }
+        }
+        if itype == "reasoning" && ev_type == "item.completed" {
+            let text = item.str_or("text", "") catch { _ => "" }
+            return ExecEvent.Reasoning { text: text }
+        }
+        if itype == "command_execution" {
+            let cmd = item.str_or("command", "") catch { _ => "" }
+            if ev_type == "item.started" {
+                return ExecEvent.CommandStarted { command: cmd }
+            }
+            return ExecEvent.CommandCompleted { command: cmd, status: status }
+        }
+        if itype == "file_change" && ev_type == "item.completed" {
+            let summary = item.str_or("path", "file changes") catch { _ => "file changes" }
+            return ExecEvent.FileChange { summary: summary, status: status }
+        }
+        if itype == "mcp_tool_call" && ev_type == "item.completed" {
+            let tool = item.str_or("tool", "mcp tool") catch { _ => "mcp tool" }
+            return ExecEvent.McpToolCall { summary: tool, status: status }
+        }
+        if itype == "error" && ev_type == "item.completed" {
+            // Item-level errors are non-fatal notices (model metadata, deprecations).
+            let msg = item.str_or("message", "item error") catch { _ => "item error" }
+            return ExecEvent.WarningEvent { message: msg }
+        }
+    }
+    ExecEvent.Ignored
+}

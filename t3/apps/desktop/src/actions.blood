@@ -1,0 +1,99 @@
+namespace t3_desktop
+
+// Saved project commands: setup and dev from t3.json, plus ones added here.
+// Each runs detached in the project folder with its output in a log the window follows.
+
+pub struct Action {
+    pub name: str,
+    pub command: str,
+}
+
+/// Saved lines are "folder<TAB>command".
+pub fn saved_actions(saved: str, ws: str) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new()
+    let head = "$ws\t"
+    for line in saved.lines() {
+        if !line.starts_with(head) || line.len() == head.len() { continue }
+        let command = line[head.len()..line.len()].clone()
+        out.push(Action { name: command.clone(), command })
+    }
+    out
+}
+
+pub fn without_action(saved: str, ws: str, command: str) -> str {
+    let gone = "$ws\t$command"
+    let out = ""
+    for line in saved.lines() {
+        if line != gone && line.len() > 0 { out = "$out$line\n" }
+    }
+    out
+}
+
+pub fn project_actions(state_dir: str, ws: str) -> Vec<Action> needs { std.sys.Fs } {
+    let out: Vec<Action> = Vec.new()
+    if ws.len() == 0 { return out }
+    if orchestrator.load_project_config(ws.clone()) is .Some(cfg) {
+        if cfg.setup_script.len() > 0 { out.push(Action { name: "Setup", command: cfg.setup_script.clone() }) }
+        if cfg.dev_script.len() > 0 { out.push(Action { name: "Dev", command: cfg.dev_script.clone() }) }
+    }
+    let mine = saved_actions(read_text_quiet(std.path.join(state_dir, "actions")), ws.clone())
+    for i in 0..mine.len() { out.push(mine[i].clone()) }
+    out
+}
+
+fn start_action(state_dir: str, ws: str, command: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let log = std.path.join(state_dir, "action.log")
+    let pid = std.path.join(state_dir, "action.pid")
+    write_text_quiet(log.clone(), "$$ $command\n")
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args.push("-c")
+    // Job control gives the command its own process group, so stopping it stops its children.
+    cmd.args.push("set -m; ( cd \"$$1\" && /bin/sh -c \"$$2\"; echo \"[exit $$?]\" ) >> \"$$3\" 2>&1 < /dev/null & echo $$! > \"$$4\"")
+    cmd.args.push("action")
+    cmd.args.push(ws.clone())
+    cmd.args.push(command.clone())
+    cmd.args.push(log)
+    cmd.args.push(pid)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+fn stop_action(state_dir: str) needs { std.sys.Fs, std.sys.Process } {
+    let id = read_text_quiet(std.path.join(state_dir, "action.pid")).trim().clone()
+    if id.len() == 0 { return }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push("kill -TERM -- \"-$$1\" 2>/dev/null")
+    cmd.args.push("stop")
+    cmd.args.push(id)
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+    }
+}
+
+/// Show the running command's latest output; it is finished once its exit line is there.
+fn poll_action(mut s: DesktopState) needs { std.sys.Fs } {
+    if !s.action_running { return }
+    let text = read_text_quiet(std.path.join(s.state_dir, "action.log"))
+    let lines: Vec<str> = Vec.new()
+    for line in text.lines() { lines.push(line.clone()) }
+    let from = if lines.len() > 200 { lines.len() - 200 } else { 0u64 }
+    let tail = ""
+    for i in from..lines.len() { tail = "$tail${lines[i]}\n" }
+    s.term_cells = ""
+    s.term_output = tail
+    if lines.len() > 0 && lines[lines.len() - 1].starts_with("[exit ") { s.action_running = false }
+}
+
+test "saved commands belong to their folder" {
+    let saved = "/a\tnpm test\n/b\tmake\n/a\tls\n"
+    assert saved_actions(saved, "/a").len() == 2
+    assert without_action(saved, "/a", "ls") == "/a\tnpm test\n/b\tmake\n"
+}

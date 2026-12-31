@@ -1,0 +1,99 @@
+// HTTPS through Blood's own client. Plain HTTP is allowed to loopback only (tests).
+
+pub enum AuthError {
+    Bad { message: str }
+}
+
+pub struct Endpoints {
+    issuer: str
+    api: str
+}
+
+priv fn is_loopback_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:")
+}
+
+/// The real OpenAI hosts. Tests may point elsewhere, but only at this machine, so
+/// a stray environment variable cannot send tokens to another server.
+pub fn endpoints() -> Endpoints needs { std.sys.Env } {
+    let issuer = std.sys.Env.var_non_empty("BLOOD_ENGINE_TEST_ISSUER") ?? ""
+    let api = std.sys.Env.var_non_empty("BLOOD_ENGINE_TEST_API") ?? ""
+    Endpoints {
+        issuer: if is_loopback_url(issuer) { issuer } else { "https://auth.openai.com" }
+        api: if is_loopback_url(api) { api } else { "https://api.openai.com/v1" }
+    }
+}
+
+priv fn stream_config(url: str) -> http.StreamConfig {
+    let loopback = is_loopback_url(url)
+    http.StreamConfig {
+        allow_http: loopback,
+        allow_private_ips: loopback,
+        read_chunk_bytes: 4096u64,
+        max_head_bytes: http.MAX_REPLY_HEAD,
+        max_body_bytes: Option.None,
+    }
+}
+
+priv fn add_header(mut headers: http.ClientHeaders, name: str, value: str) fails { AuthError } {
+    headers.set(name, value) catch {
+        _ => fail AuthError.Bad { message: "invalid value for header $name" }
+    }
+}
+
+/// Opens a request. `body` empty means GET; `bearer` empty means no authorization.
+pub fn open_request(url: str, bearer: str, content_type: str, body: str) -> http.HttpStream needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { AuthError } {
+    let headers = http.ClientHeaders.new()
+    add_header(mut headers, "user-agent", "blood-engine/0.1.0")?
+    if !bearer.is_empty() {
+        add_header(mut headers, "authorization", "Bearer $bearer")?
+    }
+    if !content_type.is_empty() {
+        add_header(mut headers, "content-type", content_type)?
+    }
+    let request = http.ClientRequest {
+        method: if body.is_empty() { http.Method.Get } else { http.Method.Post },
+        url: url.clone(),
+        headers: headers,
+        body: if body.is_empty() { http.ClientBody.Empty } else { http.ClientBody.Json { data: body.clone() } },
+        timeout: http.ClientTimeout.streaming(),
+    }
+    let stream = http.HttpStream.open(request, stream_config(url)) catch {
+        e => fail AuthError.Bad { message: "request failed: ${std.text.show(e)}" }
+    }
+    stream
+}
+
+pub struct Reply {
+    status: u16
+    body: str
+}
+
+pub fn fetch(url: str, bearer: str, content_type: str, body: str) -> Reply needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
+} fails { AuthError } {
+    let stream = open_request(url, bearer, content_type, body)?
+    let status = http.HttpStream.status(stream)
+    let bytes: Vec<u8> = []
+    let failure = ""
+    while failure.is_empty() {
+        let chunk = http.HttpStream.next_chunk(mut stream) catch {
+            e => {
+                failure = "read failed: ${std.text.show(e)}"
+                Option<Vec<u8>>.None
+            }
+        }
+        match chunk {
+            .Some(data) => {
+                for b in data { bytes.push(b) }
+                if bytes.len() > 4_000_000u64 { failure = "reply is too large" }
+            }
+            .None => break,
+        }
+    }
+    http.HttpStream.close(move stream)
+    if !failure.is_empty() { fail AuthError.Bad { message: failure } }
+    Reply { status: status, body: std.text.from_utf8_lossy(bytes.view_of()) }
+}

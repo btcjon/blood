@@ -1,0 +1,52 @@
+namespace blood_pi
+
+// Allow, ask and deny rules from Grok's config files and Claude's settings.
+
+@derive(Eq, Show)
+pub struct PermissionRules {
+    pub allow: Vec<str> = [],
+    pub ask: Vec<str> = [],
+    pub deny: Vec<str> = [],
+}
+
+// Claude writes a command prefix as `Bash(npm run:*)`.
+fn plain_rule(rule: str) -> str {
+    rule.trim().replace(":*)", "*)")
+}
+
+fn add_rules(items: [str], mut out: Vec<str>) {
+    for item in items {
+        let rule = plain_rule(item)
+        if !rule.is_empty() && !out.contains(rule) { out.push(rule.clone()) }
+    }
+}
+
+fn add_toml_rules(path: str, allow_too: bool, mut out: PermissionRules) needs { std.sys.Fs } {
+    let entries = parse_toml(read_or_empty(path))
+    if allow_too { add_rules(toml_string_list(entries.view_of(), "permission", "allow").view_of(), mut out.allow) }
+    add_rules(toml_string_list(entries.view_of(), "permission", "ask").view_of(), mut out.ask)
+    add_rules(toml_string_list(entries.view_of(), "permission", "deny").view_of(), mut out.deny)
+}
+
+fn add_claude_rules(path: str, allow_too: bool, mut out: PermissionRules) needs { std.sys.Fs } {
+    let .Some(doc) = try_json(read_or_empty(path)) else { return }
+    let .Some(found) = doc.get_view("permissions") else { return }
+    let permissions = found.to_owned()
+    if allow_too { add_rules(json_str_array_field(permissions, "allow").view_of(), mut out.allow) }
+    add_rules(json_str_array_field(permissions, "ask").view_of(), mut out.ask)
+    add_rules(json_str_array_field(permissions, "deny").view_of(), mut out.deny)
+}
+
+// A folder that is not trusted may tighten the rules but never loosen them.
+pub fn load_permission_rules(home: str, cwd: str, trusted: bool) -> PermissionRules needs { std.sys.Fs, std.sys.Env } {
+    let out = PermissionRules {}
+    add_toml_rules("${grok_home(home)}/config.toml", true, mut out)
+    add_toml_rules("${state_dir(home)}/config.toml", true, mut out)
+    for name in ["settings.json", "settings.local.json"] { add_claude_rules("$home/.claude/$name", true, mut out) }
+    for dir in project_chain(cwd) {
+        if dir == home { continue }
+        add_toml_rules("$dir/.grok/config.toml", trusted, mut out)
+        for name in ["settings.json", "settings.local.json"] { add_claude_rules("$dir/.claude/$name", trusted, mut out) }
+    }
+    out
+}

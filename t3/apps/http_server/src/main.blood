@@ -1,0 +1,501 @@
+namespace t3_http
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str
+    pub environment_id: str
+    pub threads: u64
+    pub events: u64
+    pub outbox: u64
+    pub auth_required: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DrainResponse {
+    pub lane: str
+    pub drained: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompactResponse {
+    pub compacted_events: u64
+    pub remaining_events: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PruneResponse {
+    pub pruned_steps: u64
+    pub remaining_steps: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderSummary {
+    pub instance_id: str
+    pub executable: str
+    pub label: str
+    pub available: bool
+}
+
+pub struct ServerContext {
+    pub environment_id: str = "local"
+    pub state_dir: str = ".blood-t3"
+    pub persist: bool = true
+    pub auth_policy: auth.AuthPolicy
+    pub sink: orchestrator.EventSink
+    pub providers: Vec<ProviderSummary> = Vec.new()
+}
+
+pub fn make_auth_policy_from_env() -> auth.AuthPolicy needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_T3_AUTH_TOKEN") is .Some(secret) {
+        if secret.len() > 0 {
+            let p = auth.AuthPolicy.new(true)
+            p.register(move auth.AuthToken {
+                token_id: "env-admin"
+                secret
+                environment_id: "local"
+                scopes: [.Admin]
+            })
+            return p
+        }
+    }
+    // Localhost-safe default: loopback-only listener allows local dev requests when no token is set.
+    auth.AuthPolicy.new(false)
+}
+
+fn http_state_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_T3_STATE_DIR") is .Some(d) {
+        let t = d.trim()
+        if t.len() > 0 {
+            return t
+        }
+    }
+    ".blood-t3"
+}
+
+fn http_port() -> u16 needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_T3_HTTP_PORT") is .Some(raw) {
+        let n = try {
+            std.num.parse_u64(raw.trim())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0
+        }
+        if n > 0 && n <= 65535 {
+            return n.to_u16()
+        }
+    }
+    8787
+}
+
+fn is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "localhost" || h.starts_with("localhost:") || h == "127.0.0.1" || h.starts_with("127.0.0.1:") || h == "[::1]" || h.starts_with("[::1]:")
+}
+
+/// Without a token the only guard is loopback, so refuse what a web page could send:
+/// cross-origin requests (`Origin`) and DNS-rebound `Host` names.
+fn is_untrusted_browser_request(origin: Option<str>, host: Option<str>) -> bool {
+    if origin is .Some(_) {
+        return true
+    }
+    match host {
+        .Some(h) => !is_loopback_host(h)
+        .None => false
+    }
+}
+
+fn new_shared_disk_context() -> std.sync.Shared<std.sync.Mutex<ServerContext>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ctx = ServerContext {
+        environment_id: "local"
+        state_dir: http_state_dir()
+        persist: true
+        auth_policy: make_auth_policy_from_env()
+        sink: orchestrator.EventSink.new("local")
+        providers: provider_summaries()
+    }
+    std.sync.Shared.new_mutex<ServerContext>(move ctx)
+}
+
+fn new_shared_strict_test_context() -> std.sync.Shared<std.sync.Mutex<ServerContext>> {
+    let ctx = ServerContext {
+        environment_id: "local"
+        state_dir: ".blood-t3-test"
+        persist: false
+        auth_policy: build_test_policy()
+        sink: orchestrator.EventSink.new("local")
+    }
+    std.sync.Shared.new_mutex<ServerContext>(move ctx)
+}
+
+fn new_shared_localhost_test_context() -> std.sync.Shared<std.sync.Mutex<ServerContext>> {
+    let ctx = ServerContext {
+        environment_id: "local"
+        state_dir: ".blood-t3-test"
+        persist: false
+        auth_policy: auth.AuthPolicy.new(false)
+        sink: orchestrator.EventSink.new("local")
+    }
+    std.sync.Shared.new_mutex<ServerContext>(move ctx)
+}
+
+fn provider_summaries() -> Vec<ProviderSummary> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let reg = providers.ProviderRegistry.with_defaults()
+    reg.probe_local()
+    let out: Vec<ProviderSummary> = Vec.new()
+    for inst in reg.instances {
+        out.push(move ProviderSummary {
+            instance_id: inst.instance_id.clone()
+            executable: inst.executable.clone()
+            label: inst.label.clone()
+            available: inst.available
+        })
+    }
+    out
+}
+
+fn check_auth(
+    ctx: ServerContext,
+    req: http.Request,
+    required: auth.AuthScope,
+) -> Option<http.Response> {
+    let secret = req.bearer() ?? ""
+    try {
+        ctx.auth_policy.authorize(ctx.environment_id, secret, required)?
+        .None
+    } catch {
+        auth.AuthError.Unauthenticated => {
+            .Some(http.Response.error_json(401, "unauthenticated", "Missing or invalid bearer token"))
+        }
+        auth.AuthError.Forbidden => {
+            .Some(http.Response.error_json(403, "forbidden", "Token lacks required method scope"))
+        }
+    }
+}
+
+fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/health", 1)?
+    b.add(.Get, "/providers", 2)?
+    b.add(.Get, "/threads", 3)?
+    b.add(.Get, "/events", 4)?
+    b.add(.Get, "/messages/{thread_id}", 5)?
+    b.add(.Post, "/commands", 6)?
+    b.add(.Post, "/drain/control", 7)?
+    b.add(.Post, "/drain/provider", 8)?
+    b.add(.Post, "/drain/checkpoint", 9)?
+    b.add(.Post, "/compact", 10)?
+    b.add(.Post, "/prune", 11)?
+}
+
+fn dispatch_request(
+    mut ctx: ServerContext,
+    mut req: http.Request,
+) -> http.Response {
+    if http.unmatched_response(req) is .Some(answer) {
+        return answer
+    }
+    match req.route_id {
+        // /health is a public liveness probe.
+        1 => http.Response.json(200, HealthResponse {
+            status: "ok"
+            environment_id: ctx.environment_id.clone()
+            threads: ctx.sink.projections.len()
+            events: ctx.sink.events.len()
+            outbox: ctx.sink.outbox.len()
+            auth_required: ctx.auth_policy.require_auth
+        })
+        2 => {
+            if check_auth(ctx, req, .ReadState) is .Some(deny) { return deny }
+            http.Response.json(200, ctx.providers.clone())
+        }
+        3 => {
+            if check_auth(ctx, req, .ReadState) is .Some(deny) { return deny }
+            http.Response.json(200, ctx.sink.projections.clone())
+        }
+        4 => {
+            if check_auth(ctx, req, .ReadState) is .Some(deny) { return deny }
+            http.Response.json(200, ctx.sink.events.clone())
+        }
+        5 => {
+            if check_auth(ctx, req, .ReadState) is .Some(deny) { return deny }
+            let tid = req.param(0) ?? ""
+            http.Response.json(200, ctx.sink.messages_for(tid))
+        }
+        6 => {
+            let body_str = try {
+                std.text.from_utf8_slice(req.body_bytes())?
+            } catch {
+                std.Malformed { .. } => return http.Response.error_json(400, "invalid_utf8", "Request body must be valid UTF-8")
+            }
+            let cmd = try {
+                contracts.decode_command(body_str)?
+            } catch {
+                std.json.Bad { .. } => return http.Response.error_json(422, "invalid_command", "Invalid ThreadCommand JSON")
+            }
+            let needed = auth.required_scope_for_command(cmd)
+            if check_auth(ctx, req, needed) is .Some(deny) { return deny }
+            let receipt = try {
+                ctx.sink.handle(move cmd)?
+            } catch {
+                orchestrator.OrchestratorError.ThreadAlreadyExists => {
+                    return http.Response.error_json(409, "thread_already_exists", "Thread already exists")
+                }
+                orchestrator.OrchestratorError.ThreadNotFound => {
+                    return http.Response.error_json(404, "thread_not_found", "Thread not found")
+                }
+                orchestrator.OrchestratorError.EmptyMessage => {
+                    return http.Response.error_json(400, "empty_message", "Message body cannot be empty")
+                }
+                orchestrator.OrchestratorError.WorktreeShared => {
+                    return http.Response.error_json(409, "worktree_shared", "Worktree is shared by another active thread")
+                }
+                orchestrator.OrchestratorError.InvalidThreadId => {
+                    return http.Response.error_json(400, "invalid_thread_id", "Thread id must use letters, digits, '-', '_' or '.'")
+                }
+                orchestrator.OrchestratorError.PersistenceFailed => {
+                    return http.Response.error_json(500, "persistence_failed", "Failed to persist state")
+                }
+            }
+            http.Response.json(200, receipt)
+        }
+        7 => {
+            if check_auth(ctx, req, .ManageOutbox) is .Some(deny) { return deny }
+            http.Response.json(200, DrainResponse { lane: "Control", drained: ctx.sink.drain_lane(.Control) })
+        }
+        8 => {
+            if check_auth(ctx, req, .ManageOutbox) is .Some(deny) { return deny }
+            http.Response.json(200, DrainResponse { lane: "ProviderCall", drained: ctx.sink.drain_lane(.ProviderCall) })
+        }
+        9 => {
+            if check_auth(ctx, req, .ManageOutbox) is .Some(deny) { return deny }
+            http.Response.json(200, DrainResponse { lane: "Checkpoint", drained: ctx.sink.drain_lane(.Checkpoint) })
+        }
+        10 => {
+            if check_auth(ctx, req, .ManageOutbox) is .Some(deny) { return deny }
+            let dropped = ctx.sink.compact_event_log()
+            http.Response.json(200, CompactResponse { compacted_events: dropped, remaining_events: ctx.sink.events.len() })
+        }
+        11 => {
+            if check_auth(ctx, req, .ManageOutbox) is .Some(deny) { return deny }
+            let pruned = ctx.sink.prune_old_steps(ctx.sink.env_settings.max_retained_steps_per_thread)
+            http.Response.json(200, PruneResponse { pruned_steps: pruned, remaining_steps: ctx.sink.steps.len() })
+        }
+        _ => http.Response.error_json(404, "not_found", "Unknown route")
+    }
+}
+
+pub layer T3App.Disk: http.App needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let state_dir: str = http_state_dir()
+    let shared: std.sync.Shared<std.sync.Mutex<ServerContext>> = new_shared_disk_context()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !std.sync.Shared.with_mutex(shared, { ctx => ctx.auth_policy.require_auth })
+            && is_untrusted_browser_request(req.header("origin"), req.header("host"))
+        {
+            return http.Response.error_json(403, "forbidden_origin", "Browser requests need BLOOD_T3_AUTH_TOKEN")
+        }
+        std.sync.Shared.with_mutex(shared, { mut ctx =>
+            let lock_path = std.path.join(state_dir, "state.lock")
+            let locked_resp = try {
+                std.sys.Fs.make_dir_all(state_dir)?
+                std.sys.Fs.with_lock(lock_path, .Exclusive, { =>
+                    // Never serve (or save over) state that cannot be loaded.
+                    let load_ok = true
+                    let loaded = try {
+                        orchestrator.EventSink.load_from_dir(state_dir)?
+                    } catch {
+                        orchestrator.OrchestratorError.ThreadAlreadyExists
+                        | orchestrator.OrchestratorError.ThreadNotFound
+                        | orchestrator.OrchestratorError.EmptyMessage
+                        | orchestrator.OrchestratorError.WorktreeShared
+                        | orchestrator.OrchestratorError.PersistenceFailed
+                        | orchestrator.OrchestratorError.InvalidThreadId => {
+                            load_ok = false
+                            ctx.sink.clone()
+                        }
+                    }
+                    if !load_ok {
+                        return http.Response.error_json(500, "state_unreadable", "state.json could not be loaded")
+                    }
+                    ctx.sink = loaded
+                    let resp = dispatch_request(mut ctx, mut req)
+                    if req.method() == .Post && resp.status < 300 {
+                        let saved = try {
+                            ctx.sink.save_to_dir(state_dir)?
+                            true
+                        } catch {
+                            orchestrator.OrchestratorError.ThreadAlreadyExists
+                            | orchestrator.OrchestratorError.ThreadNotFound
+                            | orchestrator.OrchestratorError.EmptyMessage
+                            | orchestrator.OrchestratorError.WorktreeShared
+                            | orchestrator.OrchestratorError.PersistenceFailed
+                            | orchestrator.OrchestratorError.InvalidThreadId => false
+                        }
+                        if !saved {
+                            return http.Response.error_json(500, "persistence_failed", "Failed to persist state")
+                        }
+                    }
+                    resp
+                })?
+            } catch {
+                std.sys.IoError { .. } => http.Response.error_json(500, "lock_failed", "Failed to acquire state lock")
+            }
+            locked_resp
+        })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, T3App.Disk } {
+        let port = http_port()
+        let mode = if std.sys.Env.var("BLOOD_T3_AUTH_TOKEN") is .Some(_) { "bearer token required" } else { "no token, loopback clients only" }
+        std.sys.Stdio.eprintln("blood-t3 HTTP/1.1 RPC ($mode, state ${http_state_dir()}) listening on 127.0.0.1:$port")
+        try {
+            http.serve(port)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blood-t3 http io error")
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("blood-t3 http route conflict")
+                1
+            }
+        }
+    }
+}
+
+fn build_test_policy() -> auth.AuthPolicy {
+    let p = auth.AuthPolicy.new(true)
+    p.register(move auth.AuthToken {
+        token_id: "reader"
+        secret: "tok-read"
+        environment_id: "local"
+        scopes: [.ReadState]
+    })
+    p.register(move auth.AuthToken {
+        token_id: "writer"
+        secret: "tok-write"
+        environment_id: "local"
+        scopes: [.ReadState, .SubmitCommand]
+    })
+    p.register(move auth.AuthToken {
+        token_id: "admin"
+        secret: "tok-admin"
+        environment_id: "local"
+        scopes: [.Admin]
+    })
+    p
+}
+
+layer T3App.StrictTest: http.App {
+    let shared: std.sync.Shared<std.sync.Mutex<ServerContext>> = new_shared_strict_test_context()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        std.sync.Shared.with_mutex(shared, { mut ctx =>
+            dispatch_request(mut ctx, mut req)
+        })
+    }
+}
+
+layer T3App.LocalhostDefaultTest: http.App {
+    let shared: std.sync.Shared<std.sync.Mutex<ServerContext>> = new_shared_localhost_test_context()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        std.sync.Shared.with_mutex(shared, { mut ctx =>
+            dispatch_request(mut ctx, mut req)
+        })
+    }
+}
+
+test "http request path enforces per-method auth scopes (positive and denial)" {
+    provide { T3App.StrictTest, http.Call.Loopback } {
+        // Public health probe requires no token.
+        assert http.Call.execute(http.ClientRequest.get("http://local/health"))?.status == 200
+
+        // Missing token -> 401.
+        assert http.Call.execute(http.ClientRequest.get("http://local/threads"))?.status == 401
+
+        // Invalid token -> 401.
+        assert http.Call.execute(
+            http.ClientRequest.get("http://local/threads").with_bearer("wrong-secret")?,
+        )?.status == 401
+
+        // ReadState token: allowed GET /threads (200), denied POST /commands (403) and POST /drain/control (403).
+        assert http.Call.execute(
+            http.ClientRequest.get("http://local/threads").with_bearer("tok-read")?,
+        )?.status == 200
+
+        let create_body = contracts.encode_command(contracts.ThreadCommand.CreateThread {
+            command_id: "auth-1"
+            thread_id: "thr-auth"
+            workspace_path: "."
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+        })
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/commands").with_bearer("tok-read")?.with_json_body(create_body.clone()),
+        )?.status == 403
+
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/drain/control").with_bearer("tok-read")?,
+        )?.status == 403
+
+        // SubmitCommand token: allowed CreateThread (200), denied UpdateEnvironmentSettings (403).
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/commands").with_bearer("tok-write")?.with_json_body(create_body),
+        )?.status == 200
+
+        let settings_body = contracts.encode_command(contracts.ThreadCommand.UpdateEnvironmentSettings {
+            command_id: "auth-2"
+            settings: contracts.EnvironmentSettings { environment_id: "local" }
+        })
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/commands").with_bearer("tok-write")?.with_json_body(settings_body.clone()),
+        )?.status == 403
+
+        // Admin token: allowed settings update (200) and drain control (200).
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/commands").with_bearer("tok-admin")?.with_json_body(settings_body),
+        )?.status == 200
+
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/drain/control").with_bearer("tok-admin")?,
+        )?.status == 200
+    }
+}
+
+test "localhost-safe default permits loopback requests when no token is configured" {
+    provide { T3App.LocalhostDefaultTest, http.Call.Loopback } {
+        assert http.Call.execute(http.ClientRequest.get("http://local/threads"))?.status == 200
+        let body = contracts.encode_command(contracts.ThreadCommand.CreateThread {
+            command_id: "local-1"
+            thread_id: "thr-local"
+            workspace_path: "."
+            provider_instance_id: "inst-claude-default"
+            permission_mode: .Ask
+        })
+        assert http.Call.execute(
+            http.ClientRequest.post("http://local/commands").with_json_body(body),
+        )?.status == 200
+    }
+}
+
+test "tokenless server refuses cross-origin and rebound-host requests" {
+    assert is_untrusted_browser_request(.Some("http://evil.example"), .Some("127.0.0.1:8787"))
+    assert is_untrusted_browser_request(.None, .Some("evil.example:8787"))
+    assert !is_untrusted_browser_request(.None, .Some("127.0.0.1:8787"))
+    assert !is_untrusted_browser_request(.None, .Some("localhost:8787"))
+    assert !is_untrusted_browser_request(.None, .None)
+}

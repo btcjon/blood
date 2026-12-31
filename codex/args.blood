@@ -1,0 +1,314 @@
+// Command line matching official `codex`: its subcommands go straight to it, and its
+// flags either map to our own settings or are handed to the codex process we start.
+
+pub struct CliArgs {
+    codex_bin: str = ""
+    mode: str = ""
+    model: str = ""
+    reasoning_effort: str = ""
+    sandbox: str = ""
+    approval_policy: str = ""
+    cwd: str = ""
+    resume_id: str = ""
+    resume_last: bool = false
+    auto_approve: bool = false
+    deny_approvals: bool = false
+    cancel_after_delta: bool = false
+    no_alt_screen: bool = false
+    skip_git_repo_check: bool = false
+    prompt: str = ""
+    initial_prompt: str = ""
+    help: bool = false
+    version: bool = false
+}
+
+pub enum Parsed {
+    /// Run official codex with exactly these arguments.
+    Official { args: Vec<str>, codex_bin: str }
+    Ours { args: CliArgs, codex_opts: Vec<str>, images: Vec<str> }
+    Bad { message: str }
+}
+
+priv fn is_codex_subcommand(word: str) -> bool {
+    match word {
+        "exec" | "e" | "agents" | "review" | "login" | "logout" | "mcp" | "plugin" | "app-server" |
+        "remote-control" | "app" | "completion" | "update" | "doctor" | "sandbox" | "debug" | "queue" |
+        "archive" | "delete" | "unarchive" | "migrate-rollouts" | "migrate-nfs-db" | "exec-server" |
+        "features" | "fork" | "help" => true,
+        _ => false,
+    }
+}
+
+priv fn takes_value(flag: str) -> bool {
+    match flag {
+        "--codex-bin" | "--mode" | "-m" | "--model" | "--reasoning-effort" | "-s" | "--sandbox" |
+        "--approval-policy" | "-a" | "--ask-for-approval" | "-C" | "--cwd" | "--cd" | "--resume-id" |
+        "--prompt" | "-p" | "--profile" | "-c" | "--config" | "--enable" | "--disable" | "-i" |
+        "--image" | "--add-dir" | "--local-provider" => true,
+        _ => false,
+    }
+}
+
+priv fn push_pair(mut list: Vec<str>, flag: str, value: str) {
+    list.push(flag.clone())
+    list.push(value.clone())
+}
+
+pub fn parse_args(raw: [str]) -> Parsed {
+    // Sessions on a cloud, a remote server or a managed worktree exist only in official codex.
+    let i: u64 = 0u64
+    while i < raw.len() && raw[i] != "--" {
+        let a = raw[i].clone()
+        if a == "--cloud" || a == "--worktree" || a == "--remote" || a.starts_with("--remote=") || a == "--no-daemon" {
+            return official(raw)
+        }
+        i += 1u64
+    }
+
+    let cli = CliArgs {}
+    let opts: Vec<str> = []
+    let images: Vec<str> = []
+    let words: Vec<str> = []
+    let roots: Vec<str> = []
+    let local_provider = ""
+    let oss = false
+    let only_words = false
+    i = 0u64
+    while i < raw.len() {
+        let arg = raw[i].clone()
+        i += 1u64
+        if only_words || arg == "-" || !arg.starts_with("-") {
+            if words.is_empty() && !only_words && is_codex_subcommand(arg) {
+                return official(raw)
+            }
+            words.push(arg)
+            continue
+        }
+        if arg == "--" {
+            only_words = true
+            continue
+        }
+
+        // `--flag=value` is the same as `--flag value`.
+        let flag = arg.clone()
+        let value = ""
+        let inline = false
+        if arg.starts_with("--") {
+            let split: Option<u64> = try { .Some(std.text.find(arg, "=")?) } catch { std.NotFound { .. } => .None }
+            if split is .Some(at) {
+                flag = arg[0..at].clone()
+                value = arg[at + 1u64..arg.len()].clone()
+                inline = true
+            }
+        }
+        if takes_value(flag) {
+            if !inline {
+                if i >= raw.len() {
+                    return Parsed.Bad { message: "$flag needs a value" }
+                }
+                value = raw[i].clone()
+                i += 1u64
+            }
+        } else if inline {
+            return Parsed.Bad { message: "$flag takes no value" }
+        }
+
+        match flag {
+            "--codex-bin" => { cli.codex_bin = value }
+            "--mode" => { cli.mode = value }
+            "-m" | "--model" => { cli.model = value }
+            "--reasoning-effort" => { cli.reasoning_effort = value }
+            "-s" | "--sandbox" => { cli.sandbox = value }
+            "--approval-policy" | "-a" | "--ask-for-approval" => { cli.approval_policy = value }
+            "-C" | "--cwd" | "--cd" => { cli.cwd = value }
+            "--resume-id" => { cli.resume_id = value }
+            "--resume-last" => { cli.resume_last = true }
+            "--last" => {
+                if words.is_empty() || words[0u64] != "resume" { return official(raw) }
+                cli.resume_last = true
+            }
+            "--auto-approve" => { cli.auto_approve = true }
+            "--deny-approvals" => { cli.deny_approvals = true }
+            "--cancel-after-delta" => { cli.cancel_after_delta = true }
+            "--no-alt-screen" => { cli.no_alt_screen = true }
+            "--skip-git-repo-check" => { cli.skip_git_repo_check = true }
+            "--prompt" => { cli.prompt = value }
+            "-p" | "--profile" => { push_pair(mut opts, "--profile", value) }
+            "-c" | "--config" => { push_pair(mut opts, "-c", value) }
+            "--enable" => { push_pair(mut opts, "--enable", value) }
+            "--disable" => { push_pair(mut opts, "--disable", value) }
+            "--strict-config" => { opts.push("--strict-config") }
+            "--search" => { push_pair(mut opts, "-c", "web_search=\"live\"") }
+            "--add-dir" => { roots.push(value) }
+            "--oss" => { oss = true }
+            "--local-provider" => { local_provider = value }
+            "-i" | "--image" => { images.push(value) }
+            "--dangerously-bypass-approvals-and-sandbox" => {
+                cli.sandbox = "danger-full-access"
+                cli.approval_policy = "never"
+            }
+            "-h" | "--help" => { cli.help = true }
+            "-V" | "--version" => { cli.version = true }
+            // Anything else is official codex's business; it also reports real typos.
+            _ => return official(raw),
+        }
+    }
+
+    if oss || !local_provider.is_empty() {
+        let provider = if local_provider.is_empty() { "ollama" } else { local_provider.clone() }
+        push_pair(mut opts, "-c", "model_provider=\"$provider\"")
+    }
+    if !roots.is_empty() {
+        let quoted = ""
+        for r in roots {
+            let comma = if quoted.is_empty() { "" } else { "," }
+            quoted = "$quoted$comma\"$r\""
+        }
+        push_pair(mut opts, "-c", "sandbox_workspace_write.writable_roots=[$quoted]")
+    }
+
+    // `resume <id>` and `resume --last` open in this TUI; the bare picker is official codex's.
+    if words.len() > 0u64 && words[0u64] == "resume" {
+        let rest: u64 = 1u64
+        if !cli.resume_last {
+            if words.len() < 2u64 {
+                return official(raw)
+            }
+            cli.resume_id = words[1u64].clone()
+            rest = 2u64
+        }
+        cli.initial_prompt = if words.len() > rest { words[rest].clone() } else { "" }
+    } else if words.len() == 1u64 {
+        cli.initial_prompt = words[0u64].clone()
+    } else if words.len() > 1u64 {
+        return Parsed.Bad { message: "unexpected argument `${words[1u64]}` (quote a prompt that has spaces)" }
+    }
+    Parsed.Ours { args: cli, codex_opts: opts, images: images }
+}
+
+priv fn official(raw: [str]) -> Parsed {
+    let args: Vec<str> = []
+    let codex_bin = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        // `--codex-bin` is ours; codex must not see it.
+        if raw[i] == "--codex-bin" && i + 1u64 < raw.len() {
+            codex_bin = raw[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        args.push(raw[i].clone())
+        i += 1u64
+    }
+    Parsed.Official { args: args, codex_bin: codex_bin }
+}
+
+/// `argv` with codex-wide options placed right after the program name.
+pub fn with_codex_opts(argv: [str], opts: [str]) -> Vec<str> {
+    let full: Vec<str> = []
+    let i: u64 = 0u64
+    while i < argv.len() {
+        full.push(argv[i].clone())
+        if i == 0u64 {
+            for o in opts {
+                full.push(o.clone())
+            }
+        }
+        i += 1u64
+    }
+    full
+}
+
+/// Adds local image attachments to the input of an encoded `turn/start` request.
+pub fn with_images(request: str, images: [str]) -> str {
+    let items = ""
+    for path in images {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("type", "localImage")
+        w.field_str("path", path)
+        w.end_object()
+        let item = w.finish()
+        items = "$items$item,"
+    }
+    if items.is_empty() {
+        return request.clone()
+    }
+    let at: Option<u64> = try { .Some(std.text.find(request, "\"input\":[")?) } catch { std.NotFound { .. } => .None }
+    match at {
+        .Some(start) => {
+            let cut = start + 9u64
+            "${request[0..cut]}$items${request[cut..request.len()]}"
+        }
+        .None => request.clone(),
+    }
+}
+
+pub fn cli_help_text() -> str {
+    "Blood TUI for official Codex. Same commands and flags as `codex`.\n\nUsage: blood-codex [OPTIONS] [PROMPT]\n       blood-codex resume [--last | ID]\n       blood-codex <codex command> ...      (exec, login, mcp, review, ... run official codex)\n\nOptions:\n  -m, --model <MODEL>\n  -p, --profile <NAME>\n  -s, --sandbox <read-only|workspace-write|danger-full-access>\n  -a, --ask-for-approval <on-request|never|untrusted>\n  -C, --cd <DIR>\n      --add-dir <DIR>\n  -i, --image <FILE>\n  -c, --config <key=value>\n      --enable <FEATURE> / --disable <FEATURE>\n      --search, --oss, --local-provider <NAME>, --strict-config\n      --no-alt-screen\n      --dangerously-bypass-approvals-and-sandbox\n  -h, --help\n  -V, --version\n\nblood-codex only:\n      --prompt <TEXT>        one-shot run (mode exec unless --mode says otherwise)\n      --mode <tui|exec|app-server>\n      --reasoning-effort <LEVEL>\n      --resume-id <ID>, --resume-last\n      --auto-approve, --deny-approvals, --cancel-after-delta\n      --skip-git-repo-check\n      --codex-bin <PATH>     (env: BLOOD_CODEX_BIN)\n"
+}
+
+/// A profile file as `-c key=value` pairs, for codex commands that refuse `--profile`.
+pub fn profile_overrides(toml_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let table = ""
+    let pending = ""
+    for raw_line in std.text.split(toml_text, "\n") {
+        let line = std.text.trim(raw_line)
+        if pending.is_empty() {
+            if line.is_empty() || line.starts_with("#") { continue }
+            if line.starts_with("[") && !line.starts_with("[[") {
+                let end: u64 = 1u64
+                while end < line.len() && std.text.byte(line, end) != 93u8 { end += 1u64 }
+                let name = line[1u64..end].clone()
+                table = "$name."
+                continue
+            }
+            pending = line.clone()
+        } else {
+            pending = "$pending $line"
+        }
+        // An array or inline table may run over several lines.
+        if open_brackets(pending) > 0i64 { continue }
+        out.push("-c")
+        out.push("$table$pending")
+        pending = ""
+    }
+    out
+}
+
+priv fn open_brackets(text: str) -> i64 {
+    let depth: i64 = 0i64
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = std.text.byte(text, i)
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == 35u8 {
+            break
+        } else if c == 91u8 || c == 123u8 {
+            depth += 1i64
+        } else if c == 93u8 || c == 125u8 {
+            depth -= 1i64
+        }
+        i += 1u64
+    }
+    depth
+}
+
+/// The `-c` values as config lines, last one first, so the first match is the winner.
+pub fn override_lines(opts: [str]) -> str {
+    let lines = ""
+    let i: u64 = 0u64
+    while i + 1u64 < opts.len() {
+        if opts[i] == "-c" {
+            let value = opts[i + 1u64].clone()
+            lines = "$value\n$lines"
+        }
+        i += 1u64
+    }
+    lines
+}

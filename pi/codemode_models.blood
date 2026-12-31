@@ -1,0 +1,280 @@
+namespace blood_pi
+
+// `models.*` in codemode scripts: classifiers (System One protocol) and image
+// models (OpenRouter), from a small built-in catalog.
+
+struct ScriptModel {
+    kind: str,
+    provider: str,
+    id: str,
+    name: str,
+    api: str,
+    base_url: str,
+    output: str = "",
+    context_window: u64 = 0,
+}
+
+fn script_models(agent_dir: str) -> Vec<ScriptModel> needs { std.sys.Fs } {
+    let typesafe = provider_base(agent_dir, "typesafe", "https://api.typesafe.ai/v1/")
+    let router = provider_base(agent_dir, "openrouter", "https://openrouter.ai/api/v1")
+    let out: Vec<ScriptModel> = []
+    out.push(ScriptModel { kind: "classifier", provider: "typesafe", id: "jev-latest", name: "Jev", api: "typesafe-system-one", base_url: typesafe, context_window: 64000 })
+    for (id, name) in [("~typesafe/jev-latest", "TypeSafe: Jev Latest"), ("typesafe/jev-1.16", "TypeSafe: Jev 1.16")] {
+        out.push(ScriptModel { kind: "classifier", provider: "openrouter", id: id.clone(), name: name.clone(), api: "typesafe-system-one", base_url: router.clone(), context_window: 262144 })
+    }
+    for (id, name) in [("google/gemini-2.5-flash-image", "Google: Nano Banana (Gemini 2.5 Flash Image)"), ("google/gemini-3-pro-image", "Google: Nano Banana Pro (Gemini 3 Pro Image)"), ("openai/gpt-5.4-image-2", "OpenAI: GPT-5.4 Image 2")] {
+        out.push(ScriptModel { kind: "image", provider: "openrouter", id: id.clone(), name: name.clone(), api: "openrouter-chat-images", base_url: router.clone(), output: "[\"image\",\"text\"]" })
+    }
+    out.push(ScriptModel { kind: "image", provider: "openrouter", id: "black-forest-labs/flux.2-pro", name: "Black Forest Labs: FLUX.2 Pro", api: "openrouter-images", base_url: router, output: "[\"image\"]" })
+    out
+}
+
+// models.json may point a provider somewhere else.
+fn provider_base(agent_dir: str, provider: str, fallback: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(agent_dir, "models.json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => return fallback.clone() }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return fallback.clone() }
+    let .Some(providers) = doc.get_view("providers") else { return fallback.clone() }
+    let .Some(entry) = providers.get_view(provider) else { return fallback.clone() }
+    let url = json_str_field(entry.to_owned(), "baseUrl")
+    if url.is_empty() { fallback.clone() } else { url }
+}
+
+fn model_key(agent_dir: str, provider: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = if provider == "typesafe" { "TYPESAFE_API_KEY" } else { "OPENROUTER_API_KEY" }
+    let stored = stored_key(agent_dir, provider)
+    if !stored.is_empty() { return stored }
+    std.sys.Env.var_non_empty(name) ?? ""
+}
+
+fn script_model_info(m: ScriptModel) -> str {
+    let out = "{\"type\":\"${m.kind}\",\"id\":${json_string(m.id)},\"name\":${json_string(m.name)},\"api\":\"${m.api}\",\"provider\":\"${m.provider}\",\"baseUrl\":${json_string(m.base_url)},\"input\":[\"text\",\"image\"]"
+    if !m.output.is_empty() { out.push(",\"output\":${m.output}") }
+    if m.context_window > 0 { out.push(",\"contextWindow\":${m.context_window}") }
+    out.push("}")
+    out
+}
+
+fn value_at(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn argument(msg: std.json.Value, i: u64) -> std.json.Value {
+    match value_at(msg, "args").at_view(i) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn json_of(v: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(v.clone())
+}
+
+pub fn model_request(s: AppState, op: str, msg: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let catalog = script_models(s.agent_dir)
+    if op == "list" || op == "available" {
+        let kind = argument(msg, 0).as_str() ?? ""
+        if kind != "chat" && kind != "image" && kind != "classifier" {
+            return .Err("Unknown model type ${json_of(argument(msg, 0))}. Use \"chat\", \"image\", or \"classifier\".")
+        }
+        let provider = argument(msg, 1).as_str() ?? ""
+        let out: Vec<str> = []
+        for m in catalog {
+            if m.kind != kind || !provider.is_empty() && m.provider != provider { continue }
+            if op == "available" && model_key(s.agent_dir, m.provider).is_empty() { continue }
+            out.push(script_model_info(m))
+        }
+        return .Ok("[${std.text.join(out, ",")}]")
+    }
+    let images = op == "images"
+    let name = if images { "models.generateImages" } else { "models.classify" }
+    let kind = if images { "image" } else { "classifier" }
+    let wanted = argument(msg, 0)
+    let provider = json_str_field(wanted, "provider")
+    let id = json_str_field(wanted, "id")
+    if provider.is_empty() || id.is_empty() {
+        return .Err("$name() expects ${if images { "an image" } else { "a classifier" }} model as its first argument. List the $kind models you can use with models.getAvailableOfType(\"$kind\").")
+    }
+    for m in catalog {
+        if m.kind != kind || m.provider != provider || m.id != id { continue }
+        let context = argument(msg, 1)
+        if images { return generate_images(s.agent_dir, m, context, argument(msg, 2)) }
+        return classify(s.agent_dir, m, context)
+    }
+    .Err("Unknown $kind model \"$provider/$id\". List the $kind models you can use with models.getAvailableOfType(\"$kind\").")
+}
+
+// POST JSON; the parsed reply or why it failed. The key stays off the process list.
+fn post_json(url: str, key: str, extra: str, body: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process } {
+    let quoted = body.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    let config = "url = \"$url\"\nheader = \"Content-Type: application/json\"\nheader = \"Authorization: Bearer $key\"\n${extra}data-raw = \"$quoted\"\n"
+    let (status, _, _, text) = split_http(run_curl(config, 600))
+    if status != 200 { return .Err("$status ${truncate_text(text.trim(), 400)}") }
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Err("unexpected response") }
+    .Ok(v)
+}
+
+fn model_result(m: ScriptModel, rest: str) -> str {
+    "{\"api\":\"${m.api}\",\"provider\":\"${m.provider}\",\"model\":${json_string(m.id)},$rest}"
+}
+
+fn endpoint(base: str, path: str) -> str {
+    if base.ends_with("/") { "$base$path" } else { "$base/$path" }
+}
+
+fn classify(agent_dir: str, m: ScriptModel, context: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let shape = "models.classify() expects a context of { state: { ... }, questions: { <id>: { type, instructions, criteria } } }"
+    let state = value_at(context, "state")
+    let questions = value_at(context, "questions")
+    if !json_of(state).starts_with("{") || object_keys(questions).is_empty() { return .Err("$shape.") }
+    let wire: Vec<str> = []
+    for id in object_keys(questions) {
+        let q = value_at(questions, id)
+        let kind = json_str_field(q, "type")
+        if kind != "choice" && kind != "score" && kind != "bool" {
+            return .Err("models.classify() context.questions.$id.type must be \"choice\", \"score\", or \"bool\".")
+        }
+        let body = if kind == "bool" { json_with_member(json_of(q), "type", "\"noul\"") } else { json_of(q) }
+        wire.push("${json_string(id)}:$body")
+    }
+    let sent_state = json_of(state)
+    let extra = ""
+    let assets = ""
+    let images = value_at(context, "images")
+    let pictures: Vec<str> = []
+    let names: Vec<str> = []
+    for i in 0..images.len() {
+        let .Some(image) = images.at_view(i) else { continue }
+        let v = image.to_owned()
+        let mime = json_str_field(v, "mimeType")
+        if m.provider == "typesafe" {
+            let label = "\"<image-${i + 1}>\""
+            names.push(label.clone())
+            pictures.push("$label:{\"type\":\"image\",\"format\":\"${mime.replace("image/", "")}\",\"data_base64\":${json_string(json_str_field(v, "data"))}}")
+        } else {
+            pictures.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${json_string("data:$mime;base64,${json_str_field(v, "data")}")}}}")
+        }
+    }
+    if !pictures.is_empty() {
+        if m.provider == "typesafe" {
+            extra = "header = \"TypeSafe-Danger-Zone-Images: true\"\n"
+            sent_state = "[${std.text.join(names, ",")},$sent_state]"
+            assets = ",\"assets\":{${std.text.join(pictures, ",")}}"
+        } else {
+            sent_state = "[${std.text.join(pictures, ",")},$sent_state]"
+        }
+    }
+    let request = "{\"model\":${json_string(m.id)},\"state\":$sent_state,\"questions\":{${std.text.join(wire, ",")}}$assets}"
+    let fail = "\"answers\":{},\"stopReason\":\"error\",\"errorMessage\":"
+    let key = model_key(agent_dir, m.provider)
+    if key.is_empty() { return .Ok(model_result(m, "$fail${json_string("No API key for ${m.provider}")}")) }
+    let reply = match post_json(endpoint(m.base_url, "systemone"), key, extra, request) {
+        .Ok(v) => v.clone(),
+        .Err(why) => return .Ok(model_result(m, "$fail${json_string("System One API error: $why")}")),
+    }
+    let answers = value_at(reply, "answers")
+    let out: Vec<str> = []
+    for id in object_keys(questions) {
+        let a = value_at(answers, id)
+        if a is .Null { return .Ok(model_result(m, "$fail${json_string("System One API did not return an answer for $id")}")) }
+        let text = json_of(a)
+        if json_str_field(a, "type") == "noul" {
+            text = "{\"type\":\"bool\",\"probability\":${json_of(value_at(a, "noul"))}}"
+        }
+        out.push("${json_string(id)}:$text")
+    }
+    let rest = "\"answers\":{${std.text.join(out, ",")}},\"stopReason\":\"stop\""
+    let response_id = json_str_field(reply, "id")
+    if !response_id.is_empty() { rest.push(",\"responseId\":${json_string(response_id)}") }
+    .Ok(model_result(m, rest))
+}
+
+fn data_url_block(url: str) -> str {
+    if !url.starts_with("data:") { return "" }
+    let at = url.find(";base64,") catch { NotFound { .. } => return "" }
+    "{\"type\":\"image\",\"mimeType\":${json_string(url[5..at].clone())},\"data\":${json_string(url[(at + 8)..url.len()].clone())}}"
+}
+
+fn generate_images(agent_dir: str, m: ScriptModel, context: std.json.Value, options: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let shape = "Expected context: { input: [{ type: \"text\", text: <prompt> }, ...optional { type: \"image\", data: <base64>, mimeType } references] }."
+    let input = value_at(context, "input")
+    if input.len() == 0 { return .Err("models.generateImages() context.input must be a non-empty array of blocks. $shape") }
+    for k in object_keys(options) {
+        if k != "aspectRatio" && k != "size" { return .Err("models.generateImages() does not accept options.$k. Expected options: { aspectRatio?, size? }.") }
+    }
+    let chat = m.api == "openrouter-chat-images"
+    let prompts: Vec<str> = []
+    let parts: Vec<str> = []
+    let references: Vec<str> = []
+    for i in 0..input.len() {
+        let .Some(item) = input.at_view(i) else { continue }
+        let v = item.to_owned()
+        let kind = json_str_field(v, "type")
+        if kind == "text" {
+            prompts.push(json_str_field(v, "text"))
+            parts.push(json_of(v))
+        } else if kind == "image" {
+            let url = "{\"type\":\"image_url\",\"image_url\":{\"url\":${json_string("data:${json_str_field(v, "mimeType")};base64,${json_str_field(v, "data")}")}}}"
+            parts.push(url.clone())
+            references.push(url)
+        } else {
+            return .Err("models.generateImages() context.input[$i] must be a text or image block. $shape")
+        }
+    }
+    let ratio = json_str_field(options, "aspectRatio").trim()
+    let size = json_str_field(options, "size").trim()
+    let body = "{\"model\":${json_string(m.id)}"
+    if chat {
+        let modalities = if m.output.contains("text") { "[\"image\",\"text\"]" } else { "[\"image\"]" }
+        body.push(",\"messages\":[{\"role\":\"user\",\"content\":[${std.text.join(parts, ",")}]}],\"stream\":false,\"modalities\":$modalities")
+        let config: Vec<str> = []
+        if !ratio.is_empty() { config.push("\"aspect_ratio\":${json_string(ratio)}") }
+        if !size.is_empty() { config.push("\"image_size\":${json_string(size)}") }
+        if !config.is_empty() { body.push(",\"image_config\":{${std.text.join(config, ",")}}") }
+    } else {
+        body.push(",\"prompt\":${json_string(std.text.join(prompts, "\n\n").trim())},\"response_format\":\"b64_json\"")
+        if !ratio.is_empty() { body.push(",\"aspect_ratio\":${json_string(ratio)}") }
+        if !size.is_empty() { body.push(",\"resolution\":${json_string(size)}") }
+        if !references.is_empty() { body.push(",\"input_references\":[${std.text.join(references, ",")}]") }
+    }
+    body.push("}")
+    let fail = "\"output\":[],\"stopReason\":\"error\",\"errorMessage\":"
+    let key = model_key(agent_dir, m.provider)
+    if key.is_empty() { return .Ok(model_result(m, "$fail${json_string("No API key for ${m.provider}")}")) }
+    let reply = match post_json(endpoint(m.base_url, if chat { "chat/completions" } else { "images" }), key, "", body) {
+        .Ok(v) => v.clone(),
+        .Err(why) => return .Ok(model_result(m, "$fail${json_string(why)}")),
+    }
+    let out: Vec<str> = []
+    if chat {
+        if value_at(reply, "choices").at_view(0) is .Some(choice) {
+            let message = value_at(choice.to_owned(), "message")
+            let text = json_str_field(message, "content")
+            if !text.is_empty() { out.push("{\"type\":\"text\",\"text\":${json_string(text)}}") }
+            let pictures = value_at(message, "images")
+            for i in 0..pictures.len() {
+                let .Some(p) = pictures.at_view(i) else { continue }
+                let block = data_url_block(json_str_field(value_at(p.to_owned(), "image_url"), "url"))
+                if !block.is_empty() { out.push(block) }
+            }
+        }
+    } else {
+        let data = value_at(reply, "data")
+        for i in 0..data.len() {
+            let .Some(p) = data.at_view(i) else { continue }
+            let v = p.to_owned()
+            let b64 = json_str_field(v, "b64_json")
+            let block = if b64.starts_with("data:") {
+                data_url_block(b64)
+            } else {
+                let mime = json_str_field(v, "media_type")
+                if b64.is_empty() || mime.is_empty() { "" } else { "{\"type\":\"image\",\"mimeType\":${json_string(mime)},\"data\":${json_string(b64)}}" }
+            }
+            if !block.is_empty() { out.push(block) }
+        }
+    }
+    if out.is_empty() { return .Ok(model_result(m, "$fail\"Provider returned no images\"")) }
+    .Ok(model_result(m, "\"output\":[${std.text.join(out, ",")}],\"stopReason\":\"stop\""))
+}

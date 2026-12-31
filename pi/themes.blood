@@ -1,0 +1,308 @@
+namespace blood_pi
+
+// Themes by name: built-ins, the system theme, and theme files from the user,
+// the trusted project, settings, packages and --theme.
+
+pub struct ThemeFile {
+    pub name: str,
+    pub path: str,
+}
+
+// The terminal's own colors: ANSI indices, faint secondary text, default text.
+pub fn system_palette() -> Palette {
+    Palette {
+        accent: "\x1b[38;5;5m",
+        muted: "\x1b[2m",
+        user: "\x1b[39m",
+        assistant: "\x1b[39m",
+        tool: "\x1b[39m",
+        ok: "\x1b[38;5;2m",
+        warn: "\x1b[38;5;3m",
+        err: "\x1b[38;5;1m",
+        border: "\x1b[38;5;4m",
+    }
+}
+
+fn add_theme_file(path: str, mut out: Vec<ThemeFile>) needs { std.sys.Fs } {
+    if !path.ends_with(".json") { return }
+    let raw = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return }
+    let name = json_str_field(doc, "name")
+    if name.is_empty() {
+        let parts = path.split("/")
+        let last = parts[parts.len() - 1].clone()
+        name = last[0..(last.len() - 5)].clone()
+    }
+    if name == "system" || name.contains("/") { return }
+    for t in out {
+        if t.name == name { return }
+    }
+    out.push(ThemeFile { name, path: path.clone() })
+}
+
+// A theme file, or every theme file in a folder.
+fn add_theme_path(path: str, mut out: Vec<ThemeFile>) needs { std.sys.Fs } {
+    if path.ends_with(".json") {
+        add_theme_file(path, mut out)
+        return
+    }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for n in names { add_theme_file(std.path.join(path, n), mut out) }
+}
+
+// The `themes` setting of one folder, with its !, + and - patterns, then its themes/ folder.
+fn add_scope_themes(base: str, home: str, mut out: Vec<ThemeFile>) needs { std.sys.Fs } {
+    let entries = settings_list(read_settings_doc(base), "themes")
+    let patterns: Vec<str> = []
+    for e in entries {
+        if e.starts_with("!") || e.starts_with("+") || e.starts_with("-") { patterns.push(e.clone()) }
+    }
+    let found: Vec<ThemeFile> = []
+    for e in entries {
+        if patterns.contains(e) { continue }
+        let full = if e.starts_with("~/") && !home.is_empty() { std.path.join(home, e[2..e.len()].clone()) } else { resolve_path(base, e) }
+        add_theme_path(full, mut found)
+    }
+    add_theme_path(std.path.join(base, "themes"), mut found)
+    for t in found {
+        if override_allows(t.path, base, patterns.view_of()) { add_theme_file(t.path, mut out) }
+    }
+}
+
+fn add_package_themes(s: AppState, mut out: Vec<ThemeFile>) needs { std.sys.Fs } {
+    for local in [true, false] {
+        if local && s.no_approve_project { continue }
+        let dir = pkg_scope_dir(s.agent_dir, s.cwd, local)
+        for e in package_entries(dir) {
+            let src = match parse_source(e.source.clone()) { .Ok(v) => v, .Err(_) => continue }
+            let root = package_path(dir, src)
+            let manifest = std.sys.Fs.read_text(std.path.join(root, "package.json")) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => "{}"
+            }
+            for sub in resource_roots(manifest, "themes") {
+                let found: Vec<ThemeFile> = []
+                add_theme_path(std.path.join(root, sub), mut found)
+                for t in found {
+                    let prefix = "$root/"
+                    let rel = if t.path.starts_with(prefix) { t.path[prefix.len()..t.path.len()].clone() } else { t.path.clone() }
+                    if package_allows(e.json.clone(), "themes", rel) { add_theme_file(t.path, mut out) }
+                }
+            }
+        }
+    }
+}
+
+// Every theme file by name; the first of a name wins.
+pub fn discover_themes(s: AppState) -> Vec<ThemeFile> needs { std.sys.Fs } {
+    let out: Vec<ThemeFile> = []
+    if !s.theme_path.is_empty() { add_theme_path(resolve_path(s.cwd, s.theme_path), mut out) }
+    if s.no_themes { return out }
+    if !s.no_approve_project { add_scope_themes(resolve_path(s.cwd, ".pi"), s.home, mut out) }
+    if !s.agent_dir.is_empty() { add_scope_themes(s.agent_dir, s.home, mut out) }
+    add_package_themes(s, mut out)
+    out
+}
+
+fn rgb_code(rgb: u64, truecolor: bool) -> str {
+    let r = rgb / 65536
+    let g = (rgb / 256) % 256
+    let b = rgb % 256
+    if truecolor { "\x1b[38;2;$r;$g;${b}m" } else { "\x1b[38;5;${ansi256(r, g, b)}m" }
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+fn cube_index(v: u64) -> u64 {
+    if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 }
+}
+
+fn cube_value(i: u64) -> u64 {
+    if i == 0 { 0 } else { 55 + i * 40 }
+}
+
+fn weighted(r: u64, g: u64, b: u64, x: u64, y: u64, z: u64) -> u64 {
+    let dr = distance(r, x)
+    let dg = distance(g, y)
+    let db = distance(b, z)
+    299 * dr * dr + 587 * dg * dg + 114 * db * db
+}
+
+// The nearest of the 256 terminal colors, weighted as pi weighs them.
+fn ansi256(r: u64, g: u64, b: u64) -> u64 {
+    let ri = cube_index(r)
+    let gi = cube_index(g)
+    let bi = cube_index(b)
+    let gray = (299 * r + 587 * g + 114 * b + 500) / 1000
+    let step = if gray < 8 { 0u64 } else if gray > 238 { 23u64 } else { (gray - 3) / 10 }
+    let gv = 8 + step * 10
+    let high = if r > g { r } else { g }
+    let top = if high > b { high } else { b }
+    let low = if r < g { r } else { g }
+    let bottom = if low < b { low } else { b }
+    if top - bottom < 10 && weighted(r, g, b, gv, gv, gv) < weighted(r, g, b, cube_value(ri), cube_value(gi), cube_value(bi)) { return 232 + step }
+    16 + 36 * ri + 6 * gi + bi
+}
+
+fn color_of(raw: str, truecolor: bool) -> Option<str> needs { StdioProcSys } {
+    let t = raw.trim()
+    if t.is_empty() { return .Some("\x1b[39m") }
+    let low = ascii_lower(t)
+    if low.starts_with("okhsl(") || low.starts_with("oklch(") {
+        let bytes = str_bytes_raw(t)
+        let rgb = StdioProcSys.bc_color(bytes.view_of())
+        return if rgb < 0i64 { .None } else { .Some(rgb_code(rgb.to_u64(), truecolor)) }
+    }
+    if t.starts_with("#") && (t.len() == 4 || t.len() == 7) {
+        let full = if t.len() == 4 { "#${t[1..2]}${t[1..2]}${t[2..3]}${t[2..3]}${t[3..4]}${t[3..4]}" } else { t.clone() }
+        let code = parse_theme_color(full)?
+        if truecolor { return .Some(code) }
+        let parts = code.split(";")
+        let r = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let g = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let b = std.num.parse_u64(parts[4][0..(parts[4].len() - 1)]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        return .Some(rgb_code(r * 65536 + g * 256 + b, false))
+    }
+    parse_theme_color(t)
+}
+
+fn object_at(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+// The color a theme gives one role: variables may point at other variables.
+fn role_color(doc: std.json.Value, keys: [str], truecolor: bool) -> Result<Option<str>, str> needs { StdioProcSys } {
+    let colors = object_at(doc, "colors")
+    if colors is .Null { colors = doc.clone() }
+    let vars = object_at(doc, "vars")
+    for key in keys {
+        let value = object_at(colors, key)
+        if value is .Null { continue }
+        let text = if value.as_str() is .Some(t) { t.clone() } else { std.json.encode<std.json.Value>(value.clone()) }
+        for hop in 0..16 {
+            if color_of(text, truecolor) is .Some(code) { return .Ok(.Some(code)) }
+            let next = object_at(vars, text.trim())
+            if next is .Null { break }
+            text = if next.as_str() is .Some(t) { t.clone() } else { std.json.encode<std.json.Value>(next.clone()) }
+        }
+        return .Err("invalid color '$text' for '$key'")
+    }
+    .Ok(.None)
+}
+
+pub fn load_theme_palette(path: str, truecolor: bool) -> Result<Palette, str> needs { std.sys.Fs, StdioProcSys } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("error: cannot read theme file '$path'"),
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err("error: theme file '$path' contains invalid JSON"),
+    }
+    let base = system_palette()
+    let picked: Vec<str> = []
+    let matched: u64 = 0
+    let fallbacks = [base.accent, base.muted, base.user, base.assistant, base.tool, base.ok, base.warn, base.err, base.border]
+    let roles = ["accent", "muted", "userMessageText user", "text assistant", "toolTitle tool", "success ok", "warning warn", "error err", "border"]
+    for i in 0..9 {
+        let keys = roles[i].split(" ")
+        match role_color(doc, keys.view_of(), truecolor) {
+            .Ok(found) => {
+                if found is .Some(code) {
+                    picked.push(code.clone())
+                    matched += 1
+                } else {
+                    picked.push(fallbacks[i].clone())
+                }
+            }
+            .Err(why) => return .Err("error: $why in '$path'"),
+        }
+    }
+    if matched == 0 { return .Err("error: theme file '$path' contains no recognized color keys") }
+    .Ok(Palette { accent: picked[0].clone(), muted: picked[1].clone(), user: picked[2].clone(), assistant: picked[3].clone(), tool: picked[4].clone(), ok: picked[5].clone(), warn: picked[6].clone(), err: picked[7].clone(), border: picked[8].clone() })
+}
+
+// "light/dark" picks by the terminal's background, which COLORFGBG may tell.
+fn pick_side(setting: str) -> str needs { std.sys.Env } {
+    let parts = setting.split("/")
+    if parts.len() != 2 { return setting.trim() }
+    let hint = std.sys.Env.var_non_empty("COLORFGBG") ?? ""
+    let fields = hint.split(";")
+    let background = fields[fields.len() - 1].clone()
+    let light = background == "7" || background == "9" || background == "1${"0"}" || background == "11" || background == "12" || background == "13" || background == "14" || background == "15"
+    if light { parts[0].trim() } else { parts[1].trim() }
+}
+
+// Switch to a theme by name; false leaves the current one and explains why.
+pub fn apply_theme(mut s: AppState, setting: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, StdioProcSys } {
+    let name = pick_side(setting)
+    if parse_theme(name) is .Some(kind) {
+        s.theme = kind
+        s.custom_palette = .None
+        s.theme_name = ""
+        return .Ok(name.clone())
+    }
+    let term = std.sys.Env.var_non_empty("COLORTERM") ?? ""
+    let truecolor = term == "truecolor" || term == "24bit"
+    for t in discover_themes(s) {
+        if t.name != name { continue }
+        return match load_theme_palette(t.path, truecolor) {
+            .Ok(palette) => {
+                s.custom_palette = .Some(palette.clone())
+                s.theme_name = name.clone()
+                .Ok(name.clone())
+            }
+            .Err(why) => .Err(why.clone()),
+        }
+    }
+    .Err("Unknown theme '$name'. Choose ${std.text.join(theme_names(s), ", ")}.")
+}
+
+pub fn theme_names(s: AppState) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["system", "dark", "light", "nord"]
+    for t in discover_themes(s) {
+        if !out.contains(t.name) { out.push(t.name.clone()) }
+    }
+    out
+}
+
+pub fn theme_shown(s: AppState) -> str {
+    if s.theme_name.is_empty() { "${s.theme}" } else { s.theme_name.clone() }
+}
+
+fn switch_to(mut s: AppState, name: str) -> str needs { std.sys.Fs, std.sys.Env, StdioProcSys } {
+    match apply_theme(mut s, name) {
+        .Ok(_) => {
+            s.status_text = "theme: ${theme_shown(s)}"
+            "Switched theme to ${theme_shown(s)}."
+        }
+        .Err(why) => why.clone(),
+    }
+}
+
+pub fn switch_builtin_theme(mut s: AppState, kind: ThemeKind) -> str {
+    s.theme = kind
+    s.custom_palette = .None
+    s.theme_name = ""
+    s.status_text = "theme: $kind"
+    "Switched theme to $kind."
+}
+
+// `/theme` and `/settings theme`, which may read theme files.
+pub fn theme_command(mut s: AppState, cmd: SlashCmd) -> Option<str> needs { std.sys.Fs, std.sys.Env, StdioProcSys } {
+    if cmd is .Theme { name } {
+        if name.is_empty() { return .Some("Current theme: ${theme_shown(s)} (options: ${std.text.join(theme_names(s), ", ")})") }
+        if parse_theme(name).is_none() { return .Some(switch_to(mut s, name)) }
+    }
+    if cmd is .Settings { spec } {
+        let (key, value) = split_first_word(spec.trim())
+        let v = value.trim()
+        if ascii_lower(key) == "theme" && !v.is_empty() && parse_theme(v).is_none() { return .Some(switch_to(mut s, v)) }
+    }
+    .None
+}

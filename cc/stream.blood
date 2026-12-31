@@ -1,0 +1,545 @@
+namespace claude_code_blood
+
+/// Normalized streaming events emitted by both the Claude CLI subscription
+/// backend (`claude -p --output-format stream-json --verbose --include-partial-messages`)
+/// and the direct Anthropic Messages API SSE backend.
+@derive(Eq, Show)
+pub enum StreamEvent {
+    SessionInit { session_id: str, model: str },
+    TextDelta { text: str },
+    ToolUseStart { id: str, name: str },
+    ToolInputDelta { partial_json: str },
+    ToolBlockStop,
+    ToolResult { summary: str, is_error: bool },
+    Usage { input_tokens: u64, output_tokens: u64 },
+    TurnDone { session_id: str, cost_usd: str, input_tokens: u64, output_tokens: u64 },
+    Error { message: str },
+    Ignore,
+}
+
+/// Conversation message stored in history for multi-turn HTTP agentic calls.
+@derive(Eq, Show)
+pub enum ConvBlock {
+    Text { text: str },
+    ToolUse { id: str, name: str, input_json: str },
+    ToolResult { tool_use_id: str, content: str, is_error: bool },
+}
+
+@derive(Eq, Show)
+pub struct ConvMessage {
+    pub role: str,
+    pub blocks: Vec<ConvBlock>,
+}
+
+/// Parse a single NDJSON line into zero or more StreamEvents (handles multi-block `tool_result` arrays).
+pub fn parse_claude_stream_events(line: str) -> Vec<StreamEvent> {
+    let out: Vec<StreamEvent> = []
+    let trimmed = std.text.trim(line)
+    if trimmed.is_empty() {
+        return out
+    }
+    let bytes = std.text.into_bytes(trimmed.clone())
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let kind = cur.opt_str("type") catch {
+        std.json.Bad { .. } => return out,
+    }
+    match kind {
+        .Some(ev_type) => {
+            if ev_type == "user" {
+                let msg_opt = cur.opt_field("message") catch { std.json.Bad { .. } => .None }
+                match msg_opt {
+                    .Some(msg) => {
+                        let content_opt = msg.opt_field("content") catch { std.json.Bad { .. } => .None }
+                        match content_opt {
+                            .Some(content) => {
+                                let c = content
+                                loop {
+                                    let elem_opt = c.next_elem() catch { std.json.Bad { .. } => break }
+                                    match elem_opt {
+                                        .Some(elem) => {
+                                            let ctype = elem.str_or("type", "") catch { std.json.Bad { .. } => continue }
+                                            if ctype == "tool_result" {
+                                                let is_err = elem.bool_or("is_error", false) catch { std.json.Bad { .. } => false }
+                                                let txt = elem.str_or("content", "") catch { std.json.Bad { .. } => "(unreadable tool result)" }
+                                                let preview = truncate_line(txt, 120u64)
+                                                out.push(StreamEvent.ToolResult { summary: preview, is_error: is_err })
+                                            }
+                                        },
+                                        .None => break,
+                                    }
+                                }
+                                return out
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                return out
+            }
+        },
+        .None => return out,
+    }
+    let single = parse_claude_stream_line(line)
+    match single {
+        .Ignore => {},
+        _ => out.push(single),
+    }
+    out
+}
+
+/// Parse a single NDJSON line from `claude -p --output-format stream-json --verbose --include-partial-messages`.
+/// Never traps on malformed or unknown event shapes.
+pub fn parse_claude_stream_line(line: str) -> StreamEvent {
+    let trimmed = std.text.trim(line)
+    if trimmed.is_empty() {
+        return StreamEvent.Ignore
+    }
+    let bytes = std.text.into_bytes(trimmed.clone())
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let kind = cur.opt_str("type") catch {
+        std.json.Bad { .. } => return StreamEvent.Ignore,
+    }
+    match kind {
+        .None => StreamEvent.Ignore,
+        .Some(ev_type) => {
+            if ev_type == "system" {
+                let sid = cur.str_or("session_id", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                let model = cur.str_or("model", "") catch { std.json.Bad { .. } => "" }
+                return StreamEvent.SessionInit { session_id: sid, model: model }
+            }
+            if ev_type == "stream_event" {
+                let inner_opt = cur.opt_field("event") catch { std.json.Bad { .. } => .None }
+                match inner_opt {
+                    // One message ending is not the turn ending; only `result` is.
+                    .Some(inner) => return match parse_anthropic_event_cursor(inner) {
+                        .TurnDone { .. } => StreamEvent.Ignore,
+                        other => other,
+                    },
+                    .None => return StreamEvent.Ignore,
+                }
+            }
+            if ev_type == "user" {
+                // Tool results returned by `claude` CLI appear as `type: "user"` with `tool_result` blocks.
+                let msg_opt = cur.opt_field("message") catch { std.json.Bad { .. } => .None }
+                match msg_opt {
+                    .Some(msg) => {
+                        let content_opt = msg.opt_field("content") catch { std.json.Bad { .. } => .None }
+                        match content_opt {
+                            .Some(content) => {
+                                let c = content
+                                let elem_opt = c.next_elem() catch { std.json.Bad { .. } => .None }
+                                match elem_opt {
+                                    .Some(elem) => {
+                                        let ctype = elem.str_or("type", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                                        if ctype == "tool_result" {
+                                            let is_err = elem.bool_or("is_error", false) catch { std.json.Bad { .. } => false }
+                                            let txt = elem.str_or("content", "") catch { std.json.Bad { .. } => "(unreadable tool result)" }
+                                            let preview = truncate_line(txt, 120u64)
+                                            return StreamEvent.ToolResult { summary: preview, is_error: is_err }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                return StreamEvent.Ignore
+            }
+            if ev_type == "result" {
+                let is_err = cur.bool_or("is_error", false) catch { std.json.Bad { .. } => false }
+                if is_err {
+                    let msg = cur.str_or("result", "Claude CLI returned an error") catch {
+                        std.json.Bad { .. } => "Claude CLI returned an error",
+                    }
+                    return StreamEvent.Error { message: msg }
+                }
+                let sid = cur.str_or("session_id", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                let cost_str = match cur.opt_f64("total_cost_usd") catch { std.json.Bad { .. } => .None } {
+                    .Some(c) => format_usd(c),
+                    .None => "",
+                }
+                let in_tok: u64 = 0u64
+                let out_tok: u64 = 0u64
+                match cur.opt_field("usage") catch { std.json.Bad { .. } => .None } {
+                    .Some(u) => {
+                        in_tok = u.u64_or("input_tokens", 0u64) catch { std.json.Bad { .. } => 0u64 }
+                        out_tok = u.u64_or("output_tokens", 0u64) catch { std.json.Bad { .. } => 0u64 }
+                    },
+                    .None => {},
+                }
+                return StreamEvent.TurnDone {
+                    session_id: sid,
+                    cost_usd: cost_str,
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                }
+            }
+            if ev_type == "error" {
+                let msg = cur.str_or("message", "Unknown stream error") catch {
+                    std.json.Bad { .. } => "Unknown stream error",
+                }
+                return StreamEvent.Error { message: msg }
+            }
+            StreamEvent.Ignore
+        },
+    }
+}
+
+/// Parse a single SSE line from Anthropic `/v1/messages` (`data: {...}`).
+pub fn parse_anthropic_sse_line(line: str) -> StreamEvent {
+    let trimmed = std.text.trim(line)
+    if trimmed.is_empty() {
+        return StreamEvent.Ignore
+    }
+    let payload = std.text.strip_prefix(trimmed, "data:") catch {
+        NotFound => return StreamEvent.Ignore,
+    }
+    let json_str = std.text.trim(payload)
+    if json_str.is_empty() || json_str == "[DONE]" {
+        return StreamEvent.Ignore
+    }
+    let bytes = std.text.into_bytes(json_str)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    parse_anthropic_event_cursor(cur)
+}
+
+priv fn parse_anthropic_event_cursor(cur: std.json.Cursor) -> StreamEvent {
+    let kind = cur.opt_str("type") catch {
+        std.json.Bad { .. } => return StreamEvent.Ignore,
+    }
+    match kind {
+        .None => StreamEvent.Ignore,
+        .Some(ev_type) => {
+            if ev_type == "message_start" {
+                match cur.opt_field("message") catch { std.json.Bad { .. } => .None } {
+                    .Some(msg) => {
+                        let model = msg.str_or("model", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                        let sid = msg.str_or("id", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                        if !model.is_empty() || !sid.is_empty() {
+                            return StreamEvent.SessionInit { session_id: sid, model: model }
+                        }
+                    },
+                    .None => {},
+                }
+                return StreamEvent.Ignore
+            }
+            if ev_type == "content_block_delta" {
+                let delta_opt = cur.opt_field("delta") catch { std.json.Bad { .. } => .None }
+                match delta_opt {
+                    .Some(delta) => {
+                        let dtype = delta.str_or("type", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                        if dtype == "text_delta" {
+                            let text = delta.str_or("text", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                            if !text.is_empty() {
+                                return StreamEvent.TextDelta { text: text }
+                            }
+                        }
+                        if dtype == "input_json_delta" {
+                            let partial = delta.str_or("partial_json", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                            if !partial.is_empty() {
+                                return StreamEvent.ToolInputDelta { partial_json: partial }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                return StreamEvent.Ignore
+            }
+            if ev_type == "content_block_start" {
+                let cb_opt = cur.opt_field("content_block") catch { std.json.Bad { .. } => .None }
+                match cb_opt {
+                    .Some(cb) => {
+                        let cb_type = cb.str_or("type", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                        if cb_type == "tool_use" {
+                            let name = cb.str_or("name", "tool") catch { std.json.Bad { .. } => "tool" }
+                            let id = cb.str_or("id", "") catch { std.json.Bad { .. } => return StreamEvent.Ignore }
+                            return StreamEvent.ToolUseStart { id: id, name: name }
+                        }
+                    },
+                    .None => {},
+                }
+                return StreamEvent.Ignore
+            }
+            if ev_type == "content_block_stop" {
+                return StreamEvent.ToolBlockStop
+            }
+            if ev_type == "message_delta" {
+                match cur.opt_field("usage") catch { std.json.Bad { .. } => .None } {
+                    .Some(u) => {
+                        let in_tok = u.u64_or("input_tokens", 0u64) catch { std.json.Bad { .. } => 0u64 }
+                        let out_tok = u.u64_or("output_tokens", 0u64) catch { std.json.Bad { .. } => 0u64 }
+                        if in_tok > 0u64 || out_tok > 0u64 {
+                            return StreamEvent.Usage { input_tokens: in_tok, output_tokens: out_tok }
+                        }
+                    },
+                    .None => {},
+                }
+                return StreamEvent.Ignore
+            }
+            if ev_type == "message_stop" {
+                return StreamEvent.TurnDone { session_id: "", cost_usd: "", input_tokens: 0u64, output_tokens: 0u64 }
+            }
+            if ev_type == "error" {
+                let err_opt = cur.opt_field("error") catch { std.json.Bad { .. } => .None }
+                match err_opt {
+                    .Some(err_obj) => {
+                        let msg = err_obj.str_or("message", "Anthropic API error") catch {
+                            std.json.Bad { .. } => "Anthropic API error",
+                        }
+                        return StreamEvent.Error { message: msg }
+                    },
+                    .None => return StreamEvent.Error { message: "Anthropic API error" },
+                }
+            }
+            StreamEvent.Ignore
+        },
+    }
+}
+
+pub fn format_usd(amount: f64) -> str {
+    let s = "$"
+    std.text.push_f64_trimmed(mut s, amount, 4u8)
+    s
+}
+
+pub fn truncate_line(s: str, max_bytes: u64) -> str {
+    let clean = std.text.replace(s, "\n", " ")
+    let trimmed = std.text.trim(clean)
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    let end = trimmed.floor_char_boundary(max_bytes)
+    let out = trimmed[0..end].clone()
+    out.push("...")
+    out
+}
+
+/// Build the JSON request body for Anthropic `/v1/messages` with full multi-turn
+/// conversation history, system prompt, and coding tool schemas.
+pub fn build_messages_request_with_tools_json(
+    model: str,
+    system_prompt: str,
+    messages: Vec<ConvMessage>,
+    max_tokens: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_u64("max_tokens", max_tokens)
+    w.field_bool("stream", true)
+    if !system_prompt.is_empty() {
+        w.field_str("system", system_prompt)
+    }
+
+    w.key("tools")
+    w.begin_array()
+    write_tool_schema(mut w, "Read", "Read the contents of a file relative to the workspace", "path", "File path to read")
+    write_tool_schema_two(mut w, "Write", "Write or overwrite a file in the workspace", "path", "File path to write", "content", "Full file content")
+    write_tool_schema_three(mut w, "Edit", "Replace an exact substring in a file", "path", "File path to edit", "old_string", "Exact text to find", "new_string", "Replacement text")
+    write_tool_schema(mut w, "LS", "List directory contents", "path", "Directory path (default .)")
+    write_tool_schema(mut w, "Glob", "Find files matching a glob pattern", "pattern", "Glob pattern (e.g. *.blood)")
+    write_tool_schema(mut w, "Grep", "Search file contents for a literal pattern", "pattern", "Text pattern to search")
+    write_tool_schema(mut w, "Bash", "Run a shell command in the workspace directory", "command", "Shell command to execute")
+    w.end_array()
+
+    w.key("messages")
+    w.begin_array()
+    let i: u64 = 0u64
+    let n = messages.len()
+    while i < n {
+        match messages.get_view(i) {
+            .Some(msg) => {
+                w.begin_object()
+                w.field_str("role", msg.role)
+                w.key("content")
+                w.begin_array()
+                let j: u64 = 0u64
+                let m = msg.blocks.len()
+                while j < m {
+                    match msg.blocks.get_view(j) {
+                        .Some(blk) => {
+                            match blk {
+                                .Text { text } => {
+                                    w.begin_object()
+                                    w.field_str("type", "text")
+                                    w.field_str("text", text)
+                                    w.end_object()
+                                },
+                                .ToolUse { id, name, input_json } => {
+                                    w.begin_object()
+                                    w.field_str("type", "tool_use")
+                                    w.field_str("id", id)
+                                    w.field_str("name", name)
+                                    let safe_json = if std.text.trim(input_json).is_empty() { "{}" } else { input_json }
+                                    w.field_raw("input", safe_json) catch {
+                                        std.json.Bad { .. } => {
+                                            w.field_raw("input", "{}") catch {
+                                                std.json.Bad { .. } => w.field_str("input_parse_error", "invalid json"),
+                                            }
+                                        },
+                                    }
+                                    w.end_object()
+                                },
+                                .ToolResult { tool_use_id, content, is_error } => {
+                                    w.begin_object()
+                                    w.field_str("type", "tool_result")
+                                    w.field_str("tool_use_id", tool_use_id)
+                                    w.field_str("content", content)
+                                    w.field_bool("is_error", is_error)
+                                    w.end_object()
+                                },
+                            }
+                        },
+                        .None => {},
+                    }
+                    j = j + 1u64
+                }
+                w.end_array()
+                w.end_object()
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_tool_schema(mut w: std.json.Writer, name: str, desc: str, p1: str, d1: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    w.key("input_schema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key(p1)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", d1)
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str(p1)
+    w.end_array()
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_tool_schema_two(mut w: std.json.Writer, name: str, desc: str, p1: str, d1: str, p2: str, d2: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    w.key("input_schema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key(p1)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", d1)
+    w.end_object()
+    w.key(p2)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", d2)
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str(p1)
+    w.str(p2)
+    w.end_array()
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_tool_schema_three(mut w: std.json.Writer, name: str, desc: str, p1: str, d1: str, p2: str, d2: str, p3: str, d3: str) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    w.key("input_schema")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key(p1)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", d1)
+    w.end_object()
+    w.key(p2)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", d2)
+    w.end_object()
+    w.key(p3)
+    w.begin_object()
+    w.field_str("type", "string")
+    w.field_str("description", d3)
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str(p1)
+    w.str(p2)
+    w.str(p3)
+    w.end_array()
+    w.end_object()
+    w.end_object()
+}
+
+test "parse claude stream init, delta, tool, usage, and cost" {
+    let init_line = "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess_42\",\"model\":\"claude-sonnet-4-6\"}"
+    assert(parse_claude_stream_line(init_line) == StreamEvent.SessionInit { session_id: "sess_42", model: "claude-sonnet-4-6" })
+
+    let delta_line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}}"
+    assert(parse_claude_stream_line(delta_line) == StreamEvent.TextDelta { text: "Hello" })
+
+    let tool_line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"Bash\"}}}"
+    assert(parse_claude_stream_line(tool_line) == StreamEvent.ToolUseStart { id: "tu_1", name: "Bash" })
+
+    let input_line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}}"
+    assert(parse_claude_stream_line(input_line) == StreamEvent.ToolInputDelta { partial_json: "{\"cmd\":\"ls\"}" })
+
+    let done_line = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"sess_42\",\"total_cost_usd\":0.0125,\"usage\":{\"input_tokens\":120,\"output_tokens\":45}}"
+    assert(parse_claude_stream_line(done_line) == StreamEvent.TurnDone {
+        session_id: "sess_42",
+        cost_usd: "$0.0125",
+        input_tokens: 120u64,
+        output_tokens: 45u64,
+    })
+}
+
+test "parse anthropic sse and malformed" {
+    let sse = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Blood\"}}"
+    assert(parse_anthropic_sse_line(sse) == StreamEvent.TextDelta { text: "Blood" })
+    assert(parse_anthropic_sse_line("event: content_block_delta") == StreamEvent.Ignore)
+    assert(parse_claude_stream_line("not-json-at-all") == StreamEvent.Ignore)
+}
+
+test "build messages request json includes tools and history" {
+    let blocks: Vec<ConvBlock> = [ConvBlock.Text { text: "hi" }]
+    let msgs: Vec<ConvMessage> = [ConvMessage { role: "user", blocks: blocks }]
+    let body = build_messages_request_with_tools_json("claude-sonnet-4-6", "You are helpful.", msgs, 1024u64)
+    assert(std.text.contains(body, "\"stream\":true"))
+    assert(std.text.contains(body, "\"system\":\"You are helpful.\""))
+    assert(std.text.contains(body, "\"name\":\"Read\""))
+    assert(std.text.contains(body, "\"name\":\"Bash\""))
+    assert(std.text.contains(body, "\"text\":\"hi\""))
+}
+
+test "a message ending inside a CLI turn does not end the turn" {
+    let line = "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}"
+    assert(parse_claude_stream_line(line) == StreamEvent.Ignore)
+}

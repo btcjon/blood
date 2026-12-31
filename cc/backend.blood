@@ -1,0 +1,1856 @@
+namespace claude_code_blood
+
+/// Active backend mode.
+/// - `ClaudeSub` (default): Uses the official `claude` CLI in headless stream-json
+///   mode so your Claude Pro/Max subscription is used compliantly via Anthropic's
+///   official binary (never extracting or spoofing OAuth tokens).
+/// - `AnthropicHttp`: Uses pure-Blood `pkg/http` + TLS directly against
+///   `${ANTHROPIC_BASE_URL}/v1/messages` with a full local tool-execution loop
+///   when `ANTHROPIC_API_KEY` is configured.
+@derive(Copy, Eq, Show)
+pub enum BackendMode {
+    ClaudeSub,
+    AnthropicHttp,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PermissionDecision {
+    Allow,
+    AlwaysAllow,
+    Deny,
+}
+
+pub struct BackendConfig {
+    pub mode: BackendMode,
+    pub claude_bin: str,
+    pub api_key: str,
+    pub base_url: str,
+    pub model: str,
+    pub cwd: str,
+    pub home: str,
+    pub permission_mode: PermissionMode,
+    pub max_turns: u64,
+    pub system_prompt: str,
+    pub append_system_prompt: str,
+    pub allowed_tools: Vec<str>,
+    pub disallowed_tools: Vec<str>,
+    pub add_dirs: Vec<str>,
+    pub settings: str,
+    pub setting_sources: str,
+    pub fallback_model: str,
+    pub effort: str,
+    pub autocompact: str,
+    pub session_name: str,
+    pub session_id: str,
+    pub no_session_persistence: bool,
+    pub mcp_configs: Vec<str>,
+    pub strict_mcp_config: bool,
+    pub agent: str,
+    pub agents: str,
+    pub plugin_dirs: Vec<str>,
+    pub max_budget_usd: str,
+    pub output_format: str,
+    pub input_format: str,
+    pub json_schema: str,
+    pub verbose: bool,
+    pub bare: bool,
+    pub restricted: bool,
+    pub safe_mode: bool,
+    pub disable_slash_commands: bool,
+    pub brief: bool,
+    pub worktree: bool,
+    pub worktree_name: str,
+    pub tmux_mode: str,
+    pub from_pr: bool,
+    pub from_pr_value: str,
+    pub chrome: bool,
+    pub no_chrome: bool,
+}
+
+pub fn validate_backend_config(opts: CliOptions) -> str needs { std.sys.Env } {
+    let api_key = match std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") {
+        .Some(k) => k,
+        .None => "",
+    }
+    let env_backend = match std.sys.Env.var_non_empty("CLAUDE_CODE_BLOOD_BACKEND") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let backend_pref = if !opts.backend_override.is_empty() {
+        opts.backend_override.clone()
+    } else {
+        env_backend
+    }
+    if !backend_pref.is_empty() && backend_pref != "cli" && backend_pref != "http" {
+        return "Invalid CLAUDE_CODE_BLOOD_BACKEND: '${backend_pref}' (expected cli or http)"
+    }
+    if backend_pref == "http" && api_key.is_empty() {
+        return "--backend http (or CLAUDE_CODE_BLOOD_BACKEND=http) requires ANTHROPIC_API_KEY to be set"
+    }
+    let resolved_http = backend_pref == "http" || (backend_pref != "cli" && !api_key.is_empty())
+    if opts.max_turns_set && !resolved_http {
+        return "--max-turns is only supported in HTTP mode (--backend http); official claude 2.1.358 does not accept it"
+    }
+    if resolved_http && !permission_mode_supported_http(opts.permission_mode) {
+        let mlabel = permission_mode_label(opts.permission_mode)
+        return "--permission-mode ${mlabel} is only supported on the subscription CLI backend (--backend cli); direct HTTP mode cannot emulate official ${mlabel} semantics"
+    }
+    if resolved_http {
+        if !opts.allowed_tools.is_empty() {
+            return "--allowedTools/--allowed-tools is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.disallowed_tools.is_empty() {
+            return "--disallowedTools/--disallowed-tools is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.add_dirs.is_empty() {
+            return "--add-dir is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.settings.is_empty() {
+            return "--settings is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.setting_sources.is_empty() {
+            return "--setting-sources is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.fallback_model.is_empty() {
+            return "--fallback-model is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.effort.is_empty() {
+            return "--effort is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.autocompact.is_empty() {
+            return "--autocompact is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.session_name.is_empty() {
+            return "-n/--name is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.session_id.is_empty() {
+            return "--session-id is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.no_session_persistence {
+            return "--no-session-persistence is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.mcp_configs.is_empty() {
+            return "--mcp-config is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.strict_mcp_config {
+            return "--strict-mcp-config is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.agent.is_empty() {
+            return "--agent is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.agents.is_empty() {
+            return "--agents is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.plugin_dirs.is_empty() {
+            return "--plugin-dir is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.max_budget_usd.is_empty() {
+            return "--max-budget-usd is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.output_format.is_empty() {
+            return "--output-format is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.input_format.is_empty() {
+            return "--input-format is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.json_schema.is_empty() {
+            return "--json-schema is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.verbose {
+            return "--verbose is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.bare {
+            return "--bare is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.restricted {
+            return "--restricted is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.safe_mode {
+            return "--safe-mode is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.disable_slash_commands {
+            return "--disable-slash-commands is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.brief {
+            return "--brief is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.worktree {
+            return "-w/--worktree is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if !opts.tmux_mode.is_empty() {
+            return "--tmux is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.from_pr {
+            return "--from-pr is only supported on the subscription CLI backend (--backend cli)"
+        }
+        if opts.chrome || opts.no_chrome {
+            return "--chrome/--no-chrome is only supported on the subscription CLI backend (--backend cli)"
+        }
+    }
+    if !opts.tmux_mode.is_empty() && !opts.worktree {
+        return "--tmux requires --worktree"
+    }
+    if opts.chrome && opts.no_chrome {
+        return "--chrome and --no-chrome cannot be combined"
+    }
+    if !opts.session_id.is_empty() && (!opts.resume_id.is_empty() || opts.continue_last) {
+        return "--session-id cannot be combined with --resume or --continue"
+    }
+    ""
+}
+
+// PWD can be stale when the parent changed folder without updating it.
+// /bin/pwd trusts PWD only when it names the folder we are really in.
+priv fn working_dir() -> str needs { std.sys.Env, std.sys.Process } {
+    let fallback = std.sys.Env.var_non_empty("PWD") ?? "."
+    let args: Vec<str> = []
+    let cmd = std.sys.Command {
+        program: "/bin/pwd",
+        args: args,
+        cwd: ".",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return fallback }
+    let dir = std.text.trim(out.stdout)
+    if dir.is_empty() { fallback } else { dir.clone() }
+}
+
+pub fn load_backend_config(opts: CliOptions) -> BackendConfig needs { std.sys.Env, std.sys.Process } {
+    let api_key = match std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") {
+        .Some(k) => k,
+        .None => "",
+    }
+    let env_backend = match std.sys.Env.var_non_empty("CLAUDE_CODE_BLOOD_BACKEND") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let backend_pref = if !opts.backend_override.is_empty() {
+        opts.backend_override.clone()
+    } else {
+        env_backend
+    }
+    let mode = if backend_pref == "http" {
+        BackendMode.AnthropicHttp
+    } else if backend_pref == "cli" {
+        BackendMode.ClaudeSub
+    } else if !api_key.is_empty() {
+        BackendMode.AnthropicHttp
+    } else {
+        BackendMode.ClaudeSub
+    }
+    let claude_bin = match std.sys.Env.var_non_empty("CLAUDE_BIN") {
+        .Some(b) => b,
+        .None => "claude",
+    }
+    let base_url = match std.sys.Env.var_non_empty("ANTHROPIC_BASE_URL") {
+        .Some(u) => u,
+        .None => "https://api.anthropic.com",
+    }
+    let env_model = match std.sys.Env.var_non_empty("CLAUDE_MODEL") {
+        .Some(m) => m,
+        // On the plan path, no model means: whatever the user's Claude is set to.
+        .None => if mode == BackendMode.AnthropicHttp { "claude-sonnet-5-6" } else { "" },
+    }
+    let model = if !opts.model.is_empty() {
+        opts.model.clone()
+    } else {
+        env_model
+    }
+    let cwd = working_dir()
+    let home = match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => h,
+        .None => "",
+    }
+    BackendConfig {
+        mode: mode,
+        claude_bin: claude_bin,
+        api_key: api_key,
+        base_url: base_url,
+        model: model,
+        cwd: cwd,
+        home: home,
+        permission_mode: opts.permission_mode,
+        max_turns: opts.max_turns,
+        system_prompt: opts.system_prompt.clone(),
+        append_system_prompt: opts.append_system_prompt.clone(),
+        allowed_tools: opts.allowed_tools.clone(),
+        disallowed_tools: opts.disallowed_tools.clone(),
+        add_dirs: opts.add_dirs.clone(),
+        settings: opts.settings.clone(),
+        setting_sources: opts.setting_sources.clone(),
+        fallback_model: opts.fallback_model.clone(),
+        effort: opts.effort.clone(),
+        autocompact: opts.autocompact.clone(),
+        session_name: opts.session_name.clone(),
+        session_id: opts.session_id.clone(),
+        no_session_persistence: opts.no_session_persistence,
+        mcp_configs: opts.mcp_configs.clone(),
+        strict_mcp_config: opts.strict_mcp_config,
+        agent: opts.agent.clone(),
+        agents: opts.agents.clone(),
+        plugin_dirs: opts.plugin_dirs.clone(),
+        max_budget_usd: opts.max_budget_usd.clone(),
+        output_format: opts.output_format.clone(),
+        input_format: opts.input_format.clone(),
+        json_schema: opts.json_schema.clone(),
+        verbose: opts.verbose,
+        bare: opts.bare,
+        restricted: opts.restricted,
+        safe_mode: opts.safe_mode,
+        disable_slash_commands: opts.disable_slash_commands,
+        brief: opts.brief,
+        worktree: opts.worktree,
+        worktree_name: opts.worktree_name.clone(),
+        tmux_mode: opts.tmux_mode.clone(),
+        from_pr: opts.from_pr,
+        from_pr_value: opts.from_pr_value.clone(),
+        chrome: opts.chrome,
+        no_chrome: opts.no_chrome,
+    }
+}
+
+pub fn mode_label(mode: BackendMode) -> str {
+    match mode {
+        .ClaudeSub => "Official claude CLI (subscription)",
+        .AnthropicHttp => "Direct Anthropic API (HTTP/TLS)",
+    }
+}
+
+/// Generic captured CLI command run on the background worker (auth status, mcp, plugin, agents, doctor, git diff).
+pub struct CliJob {
+    pub label: str,
+    pub bin: str,
+    pub args: Vec<str>,
+}
+
+/// Interactive terminal handoff executed after `tui.run` cleanly restores the terminal.
+pub struct TerminalHandoff {
+    pub label: str,
+    pub args: Vec<str>,
+    pub check_auth_first: bool,
+}
+
+/// Request sent from the TUI event loop to the background streaming worker.
+pub struct PromptRequest {
+    pub prompt: str,
+    pub session_id: str,
+    pub mode: BackendMode,
+    pub model: str,
+    pub effort: str,
+    pub autocompact: str,
+    pub permission_mode: PermissionMode,
+    pub add_dirs: Vec<str>,
+    pub output_style: str,
+    pub fork_session: bool,
+    pub reset_history: bool,
+    pub auth_only: bool,
+    pub cli_job: Option<CliJob>,
+}
+
+/// Messages sent from the background streaming worker back to `tui.run`.
+@derive(Eq, Show)
+pub enum AppMsg {
+    SessionInit { session_id: str, model: str },
+    TextDelta { text: str },
+    ToolUse { name: str, summary: str },
+    ToolResult { summary: str, is_error: bool },
+    PermissionRequest { id: str, name: str, summary: str },
+    Usage { input_tokens: u64, output_tokens: u64 },
+    TurnDone { session_id: str, cost_usd: str, input_tokens: u64, output_tokens: u64 },
+    SystemNote { text: str },
+    Error { message: str },
+}
+
+priv fn push_app_msg(
+    tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+    move msg: AppMsg,
+) needs { terminal.TermWakeSys } {
+    let _ = std.sync.Sink.send(tx, move msg)
+    let _ = waker.wake()
+}
+
+priv fn push_stream_event(
+    tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+    ev: StreamEvent,
+    cwd: str,
+) needs { terminal.TermWakeSys, std.sys.Fs } {
+    match ev {
+        .SessionInit { session_id, model } => {
+            if !session_id.is_empty() {
+                save_last_session(cwd, session_id)
+            }
+            push_app_msg(tx, waker, move AppMsg.SessionInit { session_id: session_id.clone(), model: model.clone() })
+        },
+        .TextDelta { text } => {
+            push_app_msg(tx, waker, move AppMsg.TextDelta { text: text.clone() })
+        },
+        .ToolUseStart { name, .. } => {
+            push_app_msg(tx, waker, move AppMsg.ToolUse { name: name.clone(), summary: name.clone() })
+        },
+        .ToolResult { summary, is_error } => {
+            push_app_msg(tx, waker, move AppMsg.ToolResult { summary: summary.clone(), is_error: is_error })
+        },
+        .Usage { input_tokens, output_tokens } => {
+            push_app_msg(tx, waker, move AppMsg.Usage { input_tokens: input_tokens, output_tokens: output_tokens })
+        },
+        .TurnDone { session_id, cost_usd, input_tokens, output_tokens } => {
+            if !session_id.is_empty() {
+                save_last_session(cwd, session_id)
+            }
+            push_app_msg(tx, waker, move AppMsg.TurnDone {
+                session_id: session_id.clone(),
+                cost_usd: cost_usd.clone(),
+                input_tokens: input_tokens,
+                output_tokens: output_tokens,
+            })
+        },
+        .Error { message } => {
+            push_app_msg(tx, waker, move AppMsg.Error { message: message.clone() })
+        },
+        .ToolInputDelta { .. } => {},
+        .ToolBlockStop => {},
+        .Ignore => {},
+    }
+}
+
+pub fn is_loopback_http_url(url: str) -> bool {
+    let scheme = "http:"
+    let sep = "//"
+    let prefix = "${scheme}${sep}"
+    if !url.starts_with(prefix) {
+        return false
+    }
+    let rest = url[prefix.len()..url.len()]
+    let host_end = rest.len()
+    let i: u64 = 0u64
+    let n = rest.len()
+    while i < n {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            host_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let authority = rest[0u64..host_end]
+    let host = if authority.starts_with("[") {
+        let close_idx = authority.len()
+        let j: u64 = 1u64
+        while j < authority.len() {
+            if authority.byte(j) == 93u8 {
+                close_idx = j
+                break
+            }
+            j = j + 1u64
+        }
+        authority[1u64..close_idx]
+    } else {
+        let colon_idx = authority.len()
+        let j: u64 = 0u64
+        while j < authority.len() {
+            if authority.byte(j) == 58u8 {
+                colon_idx = j
+                break
+            }
+            j = j + 1u64
+        }
+        authority[0u64..colon_idx]
+    }
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+priv fn build_claude_cli_command(cfg: BackendConfig, req: PromptRequest, ask: bool) -> std.sys.Command {
+    let cmd = std.sys.command(cfg.claude_bin)
+    std.sys.in_dir(mut cmd, cfg.cwd)
+    std.sys.arg(mut cmd, "-p")
+    if ask {
+        // Claude asks before a tool over these pipes; the prompt goes in on stdin.
+        std.sys.arg(mut cmd, "--input-format")
+        std.sys.arg(mut cmd, "stream-json")
+        std.sys.arg(mut cmd, "--permission-prompt-tool")
+        std.sys.arg(mut cmd, "stdio")
+    } else {
+        std.sys.arg(mut cmd, req.prompt)
+    }
+    if cfg.output_format == "json" {
+        std.sys.arg(mut cmd, "--output-format")
+        std.sys.arg(mut cmd, "json")
+    } else {
+        std.sys.arg(mut cmd, "--output-format")
+        std.sys.arg(mut cmd, "stream-json")
+        std.sys.arg(mut cmd, "--verbose")
+        std.sys.arg(mut cmd, "--include-partial-messages")
+    }
+    if !cfg.input_format.is_empty() {
+        std.sys.arg(mut cmd, "--input-format")
+        std.sys.arg(mut cmd, cfg.input_format)
+    }
+    if !cfg.json_schema.is_empty() {
+        std.sys.arg(mut cmd, "--json-schema")
+        std.sys.arg(mut cmd, cfg.json_schema)
+    }
+    if cfg.verbose && cfg.output_format == "json" {
+        std.sys.arg(mut cmd, "--verbose")
+    }
+    if cfg.bare {
+        std.sys.arg(mut cmd, "--bare")
+    }
+    if cfg.restricted {
+        std.sys.arg(mut cmd, "--restricted")
+    }
+    if cfg.safe_mode {
+        std.sys.arg(mut cmd, "--safe-mode")
+    }
+    if cfg.disable_slash_commands {
+        std.sys.arg(mut cmd, "--disable-slash-commands")
+    }
+    if cfg.brief {
+        std.sys.arg(mut cmd, "--brief")
+    }
+    if cfg.worktree {
+        std.sys.arg(mut cmd, "--worktree")
+        if !cfg.worktree_name.is_empty() {
+            std.sys.arg(mut cmd, cfg.worktree_name)
+        }
+    }
+    if cfg.tmux_mode == "classic" {
+        std.sys.arg(mut cmd, "--tmux=classic")
+    } else if !cfg.tmux_mode.is_empty() {
+        std.sys.arg(mut cmd, "--tmux")
+    }
+    if cfg.from_pr {
+        std.sys.arg(mut cmd, "--from-pr")
+        if !cfg.from_pr_value.is_empty() {
+            std.sys.arg(mut cmd, cfg.from_pr_value)
+        }
+    }
+    if cfg.chrome {
+        std.sys.arg(mut cmd, "--chrome")
+    }
+    if cfg.no_chrome {
+        std.sys.arg(mut cmd, "--no-chrome")
+    }
+    if !req.model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, req.model)
+    }
+    match req.permission_mode {
+        .Default => {},
+        .AcceptEdits => {
+            std.sys.arg(mut cmd, "--permission-mode")
+            std.sys.arg(mut cmd, "acceptEdits")
+        },
+        .Auto => {
+            std.sys.arg(mut cmd, "--permission-mode")
+            std.sys.arg(mut cmd, "auto")
+        },
+        .Manual => {
+            std.sys.arg(mut cmd, "--permission-mode")
+            std.sys.arg(mut cmd, "manual")
+        },
+        .DontAsk => {
+            std.sys.arg(mut cmd, "--permission-mode")
+            std.sys.arg(mut cmd, "dontAsk")
+        },
+        .Plan => {
+            std.sys.arg(mut cmd, "--permission-mode")
+            std.sys.arg(mut cmd, "plan")
+        },
+        .BypassPermissions => {
+            std.sys.arg(mut cmd, "--permission-mode")
+            std.sys.arg(mut cmd, "bypassPermissions")
+        },
+    }
+    // --max-turns is HTTP-mode only; official claude 2.1.358 CLI does not accept it.
+    if !cfg.system_prompt.is_empty() {
+        std.sys.arg(mut cmd, "--system-prompt")
+        std.sys.arg(mut cmd, cfg.system_prompt)
+    }
+    let style_note = if req.output_style == "concise" {
+        "Output style: concise. Keep answers brief, direct, and focused on essential facts."
+    } else if req.output_style == "explanatory" {
+        "Output style: explanatory. Briefly explain reasoning, trade-offs, and key mechanisms."
+    } else if req.output_style == "detailed" {
+        "Output style: detailed. Provide thorough step-by-step analysis and concrete examples."
+    } else {
+        ""
+    }
+    if !cfg.append_system_prompt.is_empty() && !style_note.is_empty() {
+        std.sys.arg(mut cmd, "--append-system-prompt")
+        std.sys.arg(mut cmd, "${cfg.append_system_prompt}\n\n${style_note}")
+    } else if !cfg.append_system_prompt.is_empty() {
+        std.sys.arg(mut cmd, "--append-system-prompt")
+        std.sys.arg(mut cmd, cfg.append_system_prompt)
+    } else if !style_note.is_empty() {
+        std.sys.arg(mut cmd, "--append-system-prompt")
+        std.sys.arg(mut cmd, style_note)
+    }
+    if !req.effort.is_empty() {
+        std.sys.arg(mut cmd, "--effort")
+        std.sys.arg(mut cmd, req.effort)
+    }
+    if !req.autocompact.is_empty() {
+        std.sys.arg(mut cmd, "--autocompact")
+        std.sys.arg(mut cmd, req.autocompact)
+    }
+    if !cfg.model.is_empty() && req.model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, cfg.model)
+    }
+    if !cfg.fallback_model.is_empty() {
+        std.sys.arg(mut cmd, "--fallback-model")
+        std.sys.arg(mut cmd, cfg.fallback_model)
+    }
+    if !cfg.settings.is_empty() {
+        std.sys.arg(mut cmd, "--settings")
+        std.sys.arg(mut cmd, cfg.settings)
+    }
+    if !cfg.setting_sources.is_empty() {
+        std.sys.arg(mut cmd, "--setting-sources")
+        std.sys.arg(mut cmd, cfg.setting_sources)
+    }
+    let ati: u64 = 0u64
+    let atn = cfg.allowed_tools.len()
+    while ati < atn {
+        match cfg.allowed_tools.get_view(ati) {
+            .Some(t) => {
+                std.sys.arg(mut cmd, "--allowedTools")
+                std.sys.arg(mut cmd, t.to_owned())
+            },
+            .None => {},
+        }
+        ati = ati + 1u64
+    }
+    let dti: u64 = 0u64
+    let dtn = cfg.disallowed_tools.len()
+    while dti < dtn {
+        match cfg.disallowed_tools.get_view(dti) {
+            .Some(t) => {
+                std.sys.arg(mut cmd, "--disallowedTools")
+                std.sys.arg(mut cmd, t.to_owned())
+            },
+            .None => {},
+        }
+        dti = dti + 1u64
+    }
+    let di: u64 = 0u64
+    let dn = req.add_dirs.len()
+    while di < dn {
+        match req.add_dirs.get_view(di) {
+            .Some(d) => {
+                std.sys.arg(mut cmd, "--add-dir")
+                std.sys.arg(mut cmd, d.to_owned())
+            },
+            .None => {},
+        }
+        di = di + 1u64
+    }
+    if !cfg.session_name.is_empty() {
+        std.sys.arg(mut cmd, "--name")
+        std.sys.arg(mut cmd, cfg.session_name)
+    }
+    if cfg.no_session_persistence {
+        std.sys.arg(mut cmd, "--no-session-persistence")
+    }
+    let mci: u64 = 0u64
+    let mcn = cfg.mcp_configs.len()
+    while mci < mcn {
+        match cfg.mcp_configs.get_view(mci) {
+            .Some(mc) => {
+                std.sys.arg(mut cmd, "--mcp-config")
+                std.sys.arg(mut cmd, mc.to_owned())
+            },
+            .None => {},
+        }
+        mci = mci + 1u64
+    }
+    if cfg.strict_mcp_config {
+        std.sys.arg(mut cmd, "--strict-mcp-config")
+    }
+    if !cfg.agent.is_empty() {
+        std.sys.arg(mut cmd, "--agent")
+        std.sys.arg(mut cmd, cfg.agent)
+    }
+    if !cfg.agents.is_empty() {
+        std.sys.arg(mut cmd, "--agents")
+        std.sys.arg(mut cmd, cfg.agents)
+    }
+    let pdi: u64 = 0u64
+    let pdn = cfg.plugin_dirs.len()
+    while pdi < pdn {
+        match cfg.plugin_dirs.get_view(pdi) {
+            .Some(pd) => {
+                std.sys.arg(mut cmd, "--plugin-dir")
+                std.sys.arg(mut cmd, pd.to_owned())
+            },
+            .None => {},
+        }
+        pdi = pdi + 1u64
+    }
+    if !cfg.max_budget_usd.is_empty() {
+        std.sys.arg(mut cmd, "--max-budget-usd")
+        std.sys.arg(mut cmd, cfg.max_budget_usd)
+    }
+    if req.fork_session && !req.session_id.is_empty() {
+        std.sys.arg(mut cmd, "--fork-session")
+    }
+    if !req.session_id.is_empty() {
+        std.sys.arg(mut cmd, "--resume")
+        std.sys.arg(mut cmd, req.session_id)
+    } else if !cfg.session_id.is_empty() {
+        std.sys.arg(mut cmd, "--session-id")
+        std.sys.arg(mut cmd, cfg.session_id)
+    }
+    cmd
+}
+
+/// Drain complete `\n`-terminated NDJSON lines from `buf` for the Claude CLI backend.
+priv fn drain_cli_lines(
+    mut buf: std.bytes.Bytes,
+    tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+    cwd: str,
+    mut asks: Vec<str>,
+) -> bool needs { terminal.TermWakeSys, std.sys.Fs } {
+    let saw_done = false
+    loop {
+        let newline_pos: Option<u64> = .None
+        let i: u64 = 0u64
+        let n = buf.len()
+        while i < n {
+            if buf.byte(i) == 10u8 {
+                newline_pos = .Some(i)
+                break
+            }
+            i = i + 1u64
+        }
+        match newline_pos {
+            .None => break,
+            .Some(pos) => {
+                let line = buf.to_str_range(0u64, pos) catch {
+                    std.Malformed { .. } => {
+                        buf.consume(pos + 1u64)
+                        continue
+                    },
+                }
+                buf.consume(pos + 1u64)
+                if line.starts_with("{\"type\":\"control_request\"") {
+                    asks.push(line.clone())
+                    continue
+                }
+                let events = parse_claude_stream_events(line)
+                let ei: u64 = 0u64
+                let en = events.len()
+                while ei < en {
+                    match events.get_view(ei) {
+                        .Some(ev) => {
+                            let ev_copy = ev.clone()
+                            match ev_copy {
+                                .TurnDone { .. } => saw_done = true,
+                                _ => {},
+                            }
+                            push_stream_event(tx, waker, ev_copy, cwd)
+                        },
+                        .None => {},
+                    }
+                    ei = ei + 1u64
+                }
+            },
+        }
+    }
+    saw_done
+}
+
+priv fn drain_stderr_text(mut child: std.sys.IoChild) -> str {
+    let err_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let chunk = std.bytes.Bytes.with_capacity(1024u64)
+    let rounds: u64 = 0u64
+    while rounds < 8u64 {
+        rounds = rounds + 1u64
+        chunk.clear()
+        let n = child.read_stderr_some(mut chunk) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        err_buf.push_bytes(chunk.view_of())
+    }
+    std.text.trim(err_buf.into_str_lossy())
+}
+
+/// Run any unmodified CLI subcommand with captured stdout/stderr and emit its real output as a SystemNote.
+pub fn run_cli_capture(
+    cfg: BackendConfig,
+    job: CliJob,
+    tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    let cmd = std.sys.command(job.bin)
+    std.sys.in_dir(mut cmd, cfg.cwd)
+    let ai: u64 = 0u64
+    let an = job.args.len()
+    while ai < an {
+        match job.args.get_view(ai) {
+            .Some(a) => std.sys.arg(mut cmd, a.to_owned()),
+            .None => {},
+        }
+        ai = ai + 1u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            push_app_msg(
+                tx,
+                waker,
+                move AppMsg.SystemNote {
+                    text: "${job.label}: failed to spawn '${job.bin}' (${kind.message()} ${path}).",
+                },
+            )
+            return
+        },
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        out_buf.push_bytes(chunk.view_of())
+    }
+    let stderr_text = drain_stderr_text(mut child)
+    let exit_status = child.close_exit() catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let stdout_text = std.text.trim(out_buf.into_str_lossy())
+    let body = if !stdout_text.is_empty() && !stderr_text.is_empty() {
+        "${stdout_text}
+${stderr_text}"
+    } else if !stdout_text.is_empty() {
+        stdout_text
+    } else if !stderr_text.is_empty() {
+        stderr_text
+    } else {
+        "(no output)"
+    }
+    let msg = "${job.label}: ${body}"
+    match exit_status {
+        .Code { code } => {
+            if code != 0u8 {
+                let note = "${msg} [exit ${code}]"
+                push_app_msg(tx, waker, move AppMsg.SystemNote { text: note })
+                return
+            }
+        },
+        .Signal { number } => {
+            let note = "${msg} [signal ${number}]"
+            push_app_msg(tx, waker, move AppMsg.SystemNote { text: note })
+            return
+        },
+        .Unknown => {},
+    }
+    push_app_msg(tx, waker, move AppMsg.SystemNote { text: msg })
+}
+
+/// Run an unmodified official `claude` interactive flow on the restored terminal (inherited stdio).
+/// When `check_auth_first` is true (for `/login`), captures and returns current `claude auth status --text` first.
+pub fn run_cli_handoff(
+    cfg: BackendConfig,
+    h: TerminalHandoff,
+) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let pre_status = ""
+    if h.check_auth_first {
+        let scmd = std.sys.command(cfg.claude_bin)
+        std.sys.in_dir(mut scmd, cfg.cwd)
+        std.sys.arg(mut scmd, "auth")
+        std.sys.arg(mut scmd, "status")
+        std.sys.arg(mut scmd, "--text")
+        let sopts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let sopt: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(scmd, sopts)?) } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match sopt {
+            .Some(schild) => {
+                let sbuf = std.bytes.Bytes.with_capacity(1024u64)
+                let schunk = std.bytes.Bytes.with_capacity(1024u64)
+                let c = schild
+                loop {
+                    schunk.clear()
+                    let n = c.read_stdout_some(mut schunk) catch {
+                        std.sys.IoError { .. } => break,
+                    }
+                    if n == 0u64 {
+                        break
+                    }
+                    sbuf.push_bytes(schunk.view_of())
+                }
+                let _ = drain_stderr_text(mut c)
+                let _ = c.close_exit() catch {
+                    std.sys.IoError { .. } => std.sys.Exit.Unknown,
+                }
+                let stxt = std.text.trim(sbuf.into_str_lossy())
+                if !stxt.is_empty() {
+                    pre_status = stxt
+                    let banner = "Current auth status: ${pre_status}
+"
+                    let bb = std.text.into_bytes(banner)
+                    std.sys.Stdio.write_out(bb.view_of()) catch {
+                        std.sys.IoError { kind, .. } => {
+                            pre_status = "${stxt} (stdout note failed: ${kind.message()})"
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let pre_banner = "→ Launching ${h.label} in ${cfg.cwd}…\n"
+    let pbb = std.text.into_bytes(pre_banner)
+    std.sys.Stdio.write_out(pbb.view_of()) catch {
+        std.sys.IoError { kind, .. } => {
+            pre_status = if pre_status.is_empty() {
+                "handoff banner failed: ${kind.message()}"
+            } else {
+                "${pre_status} (banner failed: ${kind.message()})"
+            }
+        },
+    }
+
+    let cmd = std.sys.command(cfg.claude_bin)
+    std.sys.in_dir(mut cmd, cfg.cwd)
+    let ai: u64 = 0u64
+    let an = h.args.len()
+    while ai < an {
+        match h.args.get_view(ai) {
+            .Some(a) => std.sys.arg(mut cmd, a.to_owned()),
+            .None => {},
+        }
+        ai = ai + 1u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            return "${h.label}: failed to launch '${cfg.claude_bin}' (${kind.message()} ${path})."
+        },
+    }
+    let status = child.close_exit() catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let code_str = match status {
+        .Code { code } => "exit ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+    if !pre_status.is_empty() {
+        return "${h.label}: prior status='${pre_status}' -> completed (${code_str})."
+    }
+    "${h.label}: completed (${code_str})."
+}
+
+/// Run unmodified official `claude auth status --text` and report its real output.
+pub fn run_claude_auth_status(
+    cfg: BackendConfig,
+    tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, terminal.TermWakeSys } {
+    let cmd = std.sys.command(cfg.claude_bin)
+    std.sys.in_dir(mut cmd, cfg.cwd)
+    std.sys.arg(mut cmd, "auth")
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--text")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            push_app_msg(
+                tx,
+                waker,
+                move AppMsg.SystemNote {
+                    text: "Account status unavailable: failed to spawn '${cfg.claude_bin} auth status --text' (${kind.message()} ${path}).",
+                },
+            )
+            return
+        },
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let chunk = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        out_buf.push_bytes(chunk.view_of())
+    }
+    let stderr_text = drain_stderr_text(mut child)
+    let exit_status = child.close_exit() catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let stdout_text = std.text.trim(out_buf.into_str_lossy())
+    let msg = if !stdout_text.is_empty() {
+        "Account status (${cfg.claude_bin} auth status --text): ${stdout_text}"
+    } else if !stderr_text.is_empty() {
+        "Account status (${cfg.claude_bin} auth status --text): ${stderr_text}"
+    } else {
+        "Account status (${cfg.claude_bin} auth status --text): no output"
+    }
+    match exit_status {
+        .Code { code } => {
+            if code != 0u8 {
+                let note = "${msg} [exit ${code}]"
+                push_app_msg(tx, waker, move AppMsg.SystemNote { text: note })
+                return
+            }
+        },
+        .Signal { number } => {
+            let note = "${msg} [signal ${number}]"
+            push_app_msg(tx, waker, move AppMsg.SystemNote { text: note })
+            return
+        },
+        .Unknown => {},
+    }
+    push_app_msg(tx, waker, move AppMsg.SystemNote { text: msg })
+}
+
+/// Compliant Claude Pro/Max subscription backend:
+/// spawns official `claude -p <prompt> --output-format stream-json --verbose --include-partial-messages`.
+priv fn push_stopped(
+    tx: std.sync.Sink<AppMsg>,
+    waker: terminal.Waker,
+    session_id: str,
+    input_tokens: u64,
+    output_tokens: u64,
+) needs { terminal.TermWakeSys } {
+    push_app_msg(tx, waker, move AppMsg.SystemNote { text: "Stopped." })
+    push_app_msg(tx, waker, move AppMsg.TurnDone {
+        session_id: session_id.clone(),
+        cost_usd: "",
+        input_tokens: input_tokens,
+        output_tokens: output_tokens,
+    })
+}
+
+priv struct ToolAsk {
+    id: str,
+    name: str,
+    input: str,
+    summary: str,
+}
+
+priv fn json_text(s: str) -> str {
+    std.json.encode<std.json.Value>(.Str { value: s.clone() })
+}
+
+priv fn send_line(mut child: std.sys.IoChild, line: str) needs { std.sys.Process } {
+    let text = "$line\n"
+    let _ = child.write_all(std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn allow_reply(id: str, input: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${json_text(id)},\"response\":{\"behavior\":\"allow\",\"updatedInput\":$input}}}"
+}
+
+priv fn deny_reply(id: str, why: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${json_text(id)},\"response\":{\"behavior\":\"deny\",\"message\":${json_text(why)}}}}"
+}
+
+// Control characters become spaces so a tool cannot redraw the approval box.
+priv fn printable(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0xC2u8 && i + 1u64 < s.len() && s.byte(i + 1u64) < 0xA0u8 {
+            out.push_byte(32u8)
+            i = i + 2u64
+            continue
+        }
+        out.push_byte(if b < 32u8 || b == 127u8 { 32u8 } else { b })
+        i = i + 1u64
+    }
+    let text = out.to_str_range(0u64, out.len()) catch { std.Malformed { .. } => return "(unreadable input)" }
+    text.clone()
+}
+
+priv fn field_of(input: str) -> str fails { std.json.Bad } {
+    let v = std.json.Value.parse(input)?
+    for key in ["command", "file_path", "url", "path", "pattern"] {
+        if v.get_view(key) is .Some(field) {
+            if field.as_str() is .Some(text) { return text.clone() }
+        }
+    }
+    ""
+}
+
+// Both ends of a long input stay visible, and the gap says how much is hidden.
+priv fn approval_summary(name: str, input: str) -> str {
+    let shown = input.clone()
+    let picked = field_of(input) catch { std.json.Bad { .. } => "" }
+    if !picked.is_empty() { shown = picked }
+    let clean = printable(shown)
+    if clean.len() <= 300u64 {
+        return "$name: $clean"
+    }
+    let head = clean.floor_char_boundary(200u64)
+    let tail = clean.floor_char_boundary(clean.len() - 80u64)
+    "$name: ${clean[0..head]} [... ${tail - head} bytes hidden ...] ${clean[tail..clean.len()]}"
+}
+
+priv fn parse_tool_ask(line: str) -> Option<ToolAsk> {
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    let id = match v.get_view("request_id") {
+        .Some(x) => match x.as_str() { .Some(t) => t.clone(), .None => return .None },
+        .None => return .None,
+    }
+    let req = match v.get_view("request") { .Some(r) => r, .None => return .None }
+    let name = match req.get_view("tool_name") {
+        .Some(x) => match x.as_str() { .Some(t) => t.clone(), .None => return .None },
+        .None => return .None,
+    }
+    let input = match req.get_view("input") { .Some(x) => x.encode(), .None => "{}" }
+    let summary = approval_summary(name, input)
+    .Some(ToolAsk { id: id, name: name, input: input, summary: summary })
+}
+
+test "approval text hides nothing silently and replies are valid JSON" {
+    let long = "echo "
+    for _ in 0..100u64 { long.push("aaaa ") }
+    long.push("END")
+    let s = approval_summary("Bash", "{\"command\":${json_text(long)}}")
+    assert s.contains("bytes hidden") && s.ends_with("END")
+    assert approval_summary("Write", "{\"file_path\":\"a\\u001b[2J\"}") == "Write: a [2J"
+    assert allow_reply("r\"1", "{}").contains("\"behavior\":\"allow\"")
+    assert deny_reply("r1", "no").contains("\"behavior\":\"deny\"")
+}
+
+pub fn run_claude_sub_turn(
+    cfg: BackendConfig,
+    req: PromptRequest,
+    tx: std.sync.Sink<AppMsg>,
+    perm_rx: std.sync.Receiver<PermissionDecision>,
+    mut always: Vec<str>,
+    cancel_rx: std.sync.Receiver<bool>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+    // A caller who picked their own input or output format keeps plain `-p`.
+    let ask = cfg.input_format.is_empty() && cfg.output_format != "json"
+    let cmd = build_claude_cli_command(cfg, req, ask)
+    let opts = std.sys.SpawnOptions {
+        stdin: if ask { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => {
+            push_app_msg(
+                tx,
+                waker,
+                move AppMsg.Error {
+                    message: "Failed to spawn '${cfg.claude_bin}' CLI: ${kind.message()} (${path}). Ensure Claude Code is installed and logged in (or set ANTHROPIC_API_KEY).",
+                },
+            )
+            return
+        },
+    }
+
+    let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let saw_done = false
+    let asks: Vec<str> = []
+    let waiting: Option<ToolAsk> = .None
+    if ask {
+        send_line(mut child, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${json_text(req.prompt)}},\"parent_tool_use_id\":null,\"session_id\":\"\"}")
+    }
+
+    loop {
+        while waiting.is_none() && !asks.is_empty() {
+            let line = asks.remove(0u64) catch { std.NotFound => break }
+            match parse_tool_ask(line) {
+                .None => {},
+                .Some(a) => {
+                    if a.name == "AskUserQuestion" {
+                        send_line(mut child, deny_reply(a.id, "blood-cc cannot show this question box. Ask in plain text instead."))
+                    } else if always.contains(a.name) {
+                        send_line(mut child, allow_reply(a.id, a.input))
+                    } else {
+                        // An answer left from an earlier prompt must not decide this one.
+                        while std.sync.Receiver.try_recv(perm_rx) is .Ok(_) {}
+                        push_app_msg(tx, waker, move AppMsg.PermissionRequest { id: a.id.clone(), name: a.name.clone(), summary: a.summary.clone() })
+                        waiting = .Some(a)
+                    }
+                },
+            }
+        }
+        if waiting.is_some() {
+            let got: Option<PermissionDecision> = match std.sync.Receiver.try_recv(perm_rx) {
+                .Ok(d) => .Some(d),
+                .Err(_) => .None,
+            }
+            if got is .Some(decision) {
+                if std.mem.replace(mut waiting, .None) is .Some(a) {
+                    match decision {
+                        .Allow => send_line(mut child, allow_reply(a.id, a.input)),
+                        .AlwaysAllow => {
+                            always.push(a.name.clone())
+                            send_line(mut child, allow_reply(a.id, a.input))
+                        },
+                        .Deny => send_line(mut child, deny_reply(a.id, "The user declined this tool call.")),
+                    }
+                }
+                continue
+            }
+        }
+        if std.sync.Receiver.try_recv(cancel_rx) is .Ok(_) {
+            child.abort()
+            push_stopped(tx, waker, req.session_id, 0u64, 0u64)
+            return
+        }
+        chunk.clear()
+        let n = child.read_stdout_within(mut chunk, 100000000u64) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { continue }
+                break
+            },
+        }
+        if n == 0u64 {
+            break
+        }
+        line_buf.push_bytes(chunk.view_of())
+        if drain_cli_lines(mut line_buf, tx, waker, cfg.cwd, mut asks) {
+            saw_done = true
+            // With stdin open Claude would wait for another message.
+            if ask { child.close_stdin() }
+        }
+    }
+
+    if !line_buf.is_empty() {
+        line_buf.push_byte(10u8)
+        if drain_cli_lines(mut line_buf, tx, waker, cfg.cwd, mut asks) {
+            saw_done = true
+        }
+    }
+
+    let stderr_text = drain_stderr_text(mut child)
+    let exit_status = child.close_exit() catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    match exit_status {
+        .Code { code } => {
+            if code != 0u8 && !saw_done {
+                let detail = if stderr_text.is_empty() {
+                    "claude CLI exited with status ${code}."
+                } else {
+                    "claude CLI exited with status ${code}: ${truncate_line(stderr_text, 240u64)}"
+                }
+                push_app_msg(tx, waker, move AppMsg.Error { message: detail })
+                return
+            }
+        },
+        .Signal { number } => {
+            if !saw_done {
+                push_app_msg(
+                    tx,
+                    waker,
+                    move AppMsg.Error { message: "claude CLI terminated by signal ${number}." },
+                )
+                return
+            }
+        },
+        .Unknown => {},
+    }
+
+    if !saw_done {
+        push_app_msg(tx, waker, move AppMsg.TurnDone {
+            session_id: req.session_id.clone(),
+            cost_usd: "",
+            input_tokens: 0u64,
+            output_tokens: 0u64,
+        })
+    }
+}
+
+priv fn make_stream_config(base_url: str) -> http.StreamConfig {
+    let loopback = is_loopback_http_url(base_url)
+    http.StreamConfig {
+        allow_http: loopback,
+        allow_private_ips: loopback,
+        read_chunk_bytes: 1024u64,
+        max_head_bytes: http.MAX_REPLY_HEAD,
+        max_body_bytes: Option.None,
+    }
+}
+
+priv fn build_full_system_prompt(cfg: BackendConfig) -> str needs { std.sys.Fs } {
+    let out = if !cfg.system_prompt.is_empty() {
+        cfg.system_prompt.clone()
+    } else {
+        let base = "You are a coding assistant running inside blood-cc in directory ${cfg.cwd}. Use the available tools (Read, Write, Edit, LS, Glob, Grep, Bash) to inspect and modify files accurately. Be concise and direct."
+        let claude_md = load_claude_md(cfg.cwd)
+        let def_out = base
+        if !claude_md.is_empty() {
+            def_out.push("\n\nProject CLAUDE.md:\n${claude_md}")
+        }
+        def_out
+    }
+    if !cfg.append_system_prompt.is_empty() {
+        out.push("\n\n${cfg.append_system_prompt}")
+    }
+    out
+}
+
+/// Optional pure-Blood HTTPS agentic backend using unbuffered `http.HttpStream` + `http.tls.Live`
+/// against `${ANTHROPIC_BASE_URL}/v1/messages` with full multi-turn tool execution and
+/// interactive permission gating. Plain HTTP and private IPs are enabled only for loopback URLs.
+pub fn run_anthropic_http_turn(
+    cfg: BackendConfig,
+    req: PromptRequest,
+    mut history: Vec<ConvMessage>,
+    tx: std.sync.Sink<AppMsg>,
+    perm_rx: std.sync.Receiver<PermissionDecision>,
+    cancel_rx: std.sync.Receiver<bool>,
+    waker: terminal.Waker,
+) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    if req.reset_history {
+        history.clear()
+    }
+    let history_start = history.len()
+    let user_blocks: Vec<ConvBlock> = [ConvBlock.Text { text: req.prompt.clone() }]
+    history.push(ConvMessage { role: "user", blocks: user_blocks })
+
+    let sys_prompt = build_full_system_prompt(cfg)
+    if req.output_style == "concise" {
+        sys_prompt.push("
+
+Output style: concise. Keep answers brief, direct, and focused on essential facts.")
+    } else if req.output_style == "explanatory" {
+        sys_prompt.push("
+
+Output style: explanatory. Briefly explain reasoning, trade-offs, and key mechanisms.")
+    } else if req.output_style == "detailed" {
+        sys_prompt.push("
+
+Output style: detailed. Provide thorough step-by-step analysis and concrete examples.")
+    }
+    let effective_mode = req.permission_mode
+    let total_in: u64 = 0u64
+    let total_out: u64 = 0u64
+    let turn: u64 = 0u64
+    let stream_cfg = make_stream_config(cfg.base_url)
+
+    while turn < cfg.max_turns {
+        turn = turn + 1u64
+        let url = "${cfg.base_url}/v1/messages"
+        let headers = http.ClientHeaders.new()
+        headers.set("x-api-key", cfg.api_key) catch {
+            e => {
+                push_app_msg(tx, waker, move AppMsg.Error { message: "Invalid API key header: ${std.text.show(e)}" })
+                return
+            },
+        }
+        headers.set("anthropic-version", "2023-06-01") catch {
+            e => {
+                push_app_msg(tx, waker, move AppMsg.Error { message: "Invalid version header: ${std.text.show(e)}" })
+                return
+            },
+        }
+        headers.set("content-type", "application/json") catch {
+            e => {
+                push_app_msg(tx, waker, move AppMsg.Error { message: "Invalid content-type header: ${std.text.show(e)}" })
+                return
+            },
+        }
+
+        let body_json = build_messages_request_with_tools_json(req.model, sys_prompt, history, 4096u64)
+        let http_req = http.ClientRequest {
+            method: http.Method.Post,
+            url: url,
+            headers: headers,
+            body: http.ClientBody.Json { data: body_json },
+            timeout: http.ClientTimeout.streaming(),
+        }
+
+        let stream = http.HttpStream.open(http_req, stream_cfg) catch {
+            e => {
+                push_app_msg(tx, waker, move AppMsg.Error { message: "HTTP request failed: ${std.text.show(e)}" })
+                return
+            },
+        }
+
+        let status = http.HttpStream.status(stream)
+        if status < 200u16 || status >= 300u16 {
+            http.HttpStream.close(move stream)
+            push_app_msg(tx, waker, move AppMsg.Error { message: "Anthropic API returned HTTP ${status}" })
+            return
+        }
+
+        let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+        let assistant_text = ""
+        let tool_calls: Vec<ToolCall> = []
+        let active_tool_id = ""
+        let active_tool_name = ""
+        let active_tool_json = ""
+        let in_tool = false
+        let failed = false
+
+        loop {
+            let chunk_opt = http.HttpStream.next_chunk(mut stream) catch {
+                e => {
+                    http.HttpStream.close(move stream)
+                    push_app_msg(tx, waker, move AppMsg.Error { message: "Stream read error: ${std.text.show(e)}" })
+                    return
+                },
+            }
+            match chunk_opt {
+                .None => break,
+                .Some(data) => {
+                    if std.sync.Receiver.try_recv(cancel_rx) is .Ok(_) {
+                        http.HttpStream.close(move stream)
+                        // A half-finished turn would leave the history unusable.
+                        history.truncate(history_start)
+                        push_stopped(tx, waker, req.session_id, total_in, total_out)
+                        return
+                    }
+                    if !data.is_empty() {
+                        line_buf.push_bytes(data.view_of())
+                        loop {
+                            let newline_pos: Option<u64> = .None
+                            let i: u64 = 0u64
+                            let n = line_buf.len()
+                            while i < n {
+                                if line_buf.byte(i) == 10u8 {
+                                    newline_pos = .Some(i)
+                                    break
+                                }
+                                i = i + 1u64
+                            }
+                            match newline_pos {
+                                .None => break,
+                                .Some(pos) => {
+                                    let line = line_buf.to_str_range(0u64, pos) catch {
+                                        std.Malformed { .. } => {
+                                            line_buf.consume(pos + 1u64)
+                                            continue
+                                        },
+                                    }
+                                    line_buf.consume(pos + 1u64)
+                                    let ev = parse_anthropic_sse_line(line)
+                                    match ev {
+                                        .SessionInit { session_id, model } => {
+                                            push_app_msg(tx, waker, move AppMsg.SessionInit { session_id: session_id.clone(), model: model.clone() })
+                                        },
+                                        .TextDelta { text } => {
+                                            assistant_text.push(text)
+                                            push_app_msg(tx, waker, move AppMsg.TextDelta { text: text.clone() })
+                                        },
+                                        .ToolUseStart { id, name } => {
+                                            in_tool = true
+                                            active_tool_id = id.clone()
+                                            active_tool_name = name.clone()
+                                            active_tool_json = ""
+                                        },
+                                        .ToolInputDelta { partial_json } => {
+                                            if in_tool {
+                                                active_tool_json.push(partial_json)
+                                            }
+                                        },
+                                        .ToolBlockStop => {
+                                            if in_tool {
+                                                tool_calls.push(ToolCall {
+                                                    id: active_tool_id.clone(),
+                                                    name: active_tool_name.clone(),
+                                                    input_json: active_tool_json.clone(),
+                                                })
+                                                in_tool = false
+                                            }
+                                        },
+                                        .Usage { input_tokens, output_tokens } => {
+                                            total_in = total_in + input_tokens
+                                            total_out = total_out + output_tokens
+                                            push_app_msg(tx, waker, move AppMsg.Usage { input_tokens: input_tokens, output_tokens: output_tokens })
+                                        },
+                                        .Error { message } => {
+                                            failed = true
+                                            push_app_msg(tx, waker, move AppMsg.Error { message: message.clone() })
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        http.HttpStream.close(move stream)
+
+        if failed {
+            return
+        }
+
+        // Record assistant turn in conversation history
+        let asst_blocks: Vec<ConvBlock> = []
+        if !assistant_text.is_empty() {
+            asst_blocks.push(ConvBlock.Text { text: assistant_text })
+        }
+        let ti: u64 = 0u64
+        let tn = tool_calls.len()
+        while ti < tn {
+            match tool_calls.get_view(ti) {
+                .Some(tc) => {
+                    asst_blocks.push(ConvBlock.ToolUse {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        input_json: tc.input_json.clone(),
+                    })
+                },
+                .None => {},
+            }
+            ti = ti + 1u64
+        }
+        if !asst_blocks.is_empty() {
+            history.push(ConvMessage { role: "assistant", blocks: asst_blocks })
+        }
+
+        // If no tool calls, this turn is complete!
+        if tool_calls.is_empty() {
+            push_app_msg(tx, waker, move AppMsg.TurnDone {
+                session_id: req.session_id.clone(),
+                cost_usd: "",
+                input_tokens: total_in,
+                output_tokens: total_out,
+            })
+            return
+        }
+
+        // Execute each requested tool (with approval gate) and feed results back
+        let result_blocks: Vec<ConvBlock> = []
+        let k: u64 = 0u64
+        let kn = tool_calls.len()
+        while k < kn {
+            match tool_calls.get_view(k) {
+                .Some(tc) => {
+                    let call_copy = ToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        input_json: tc.input_json.clone(),
+                    }
+                    let summary = summarize_tool_call(call_copy)
+                    push_app_msg(tx, waker, move AppMsg.ToolUse { name: call_copy.name.clone(), summary: summary.clone() })
+
+                    let allowed = true
+                    if tool_needs_approval(call_copy.name, effective_mode) {
+                        push_app_msg(tx, waker, move AppMsg.PermissionRequest {
+                            id: call_copy.id.clone(),
+                            name: call_copy.name.clone(),
+                            summary: summary.clone(),
+                        })
+                        let decision = std.sync.Receiver.recv(perm_rx) catch {
+                            std.sync.ChannelClosed => PermissionDecision.Deny,
+                        }
+                        match decision {
+                            .Allow => allowed = true,
+                            .AlwaysAllow => {
+                                effective_mode = PermissionMode.BypassPermissions
+                                allowed = true
+                            },
+                            .Deny => allowed = false,
+                        }
+                    }
+
+                    let res = if allowed {
+                        execute_tool(cfg.cwd, call_copy)
+                    } else {
+                        ToolResult { output: "Permission denied by user.", is_error: true }
+                    }
+
+                    let preview = truncate_line(res.output, 120u64)
+                    push_app_msg(tx, waker, move AppMsg.ToolResult { summary: preview, is_error: res.is_error })
+                    result_blocks.push(ConvBlock.ToolResult {
+                        tool_use_id: call_copy.id.clone(),
+                        content: res.output,
+                        is_error: res.is_error,
+                    })
+                },
+                .None => {},
+            }
+            k = k + 1u64
+        }
+        history.push(ConvMessage { role: "user", blocks: result_blocks })
+        if std.sync.Receiver.try_recv(cancel_rx) is .Ok(_) {
+            history.truncate(history_start)
+            push_stopped(tx, waker, req.session_id, total_in, total_out)
+            return
+        }
+    }
+
+    push_app_msg(tx, waker, move AppMsg.Error { message: "Reached max turns (${cfg.max_turns}) without completing." })
+}
+
+/// Non-interactive print mode (`-p` / `--print`): streams text straight to stdout,
+/// supports full multi-turn HTTP tool round-trips, and denies approval-required tools
+/// without prompting when running non-interactively.
+pub fn run_print_mode(cfg: BackendConfig, prompt: str) -> u8 needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Stdio,
+    http.Tls,
+    http.HostLookup,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    match cfg.mode {
+        // `main` hands CLI print mode to claude before this point (`passthrough_args`).
+        .ClaudeSub => {
+            std.sys.Stdio.eprintln("internal error: CLI print mode should have gone to claude")
+            1u8
+        },
+        .AnthropicHttp => {
+            let sys_prompt = build_full_system_prompt(cfg)
+            let user_blocks: Vec<ConvBlock> = [ConvBlock.Text { text: prompt.clone() }]
+            let history: Vec<ConvMessage> = [ConvMessage { role: "user", blocks: user_blocks }]
+            let turn: u64 = 0u64
+            let stream_cfg = make_stream_config(cfg.base_url)
+
+            while turn < cfg.max_turns {
+                turn = turn + 1u64
+                let body_json = build_messages_request_with_tools_json(cfg.model, sys_prompt, history, 4096u64)
+                let headers = http.ClientHeaders.new()
+                headers.set("x-api-key", cfg.api_key) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("Invalid API key header: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                headers.set("anthropic-version", "2023-06-01") catch {
+                    e => {
+                        std.sys.Stdio.eprintln("Invalid version header: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                headers.set("content-type", "application/json") catch {
+                    e => {
+                        std.sys.Stdio.eprintln("Invalid content-type header: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                let http_req = http.ClientRequest {
+                    method: http.Method.Post,
+                    url: "${cfg.base_url}/v1/messages",
+                    headers: headers,
+                    body: http.ClientBody.Json { data: body_json },
+                    timeout: http.ClientTimeout.streaming(),
+                }
+                let stream = http.HttpStream.open(http_req, stream_cfg) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("HTTP request failed: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                let status = http.HttpStream.status(stream)
+                if status < 200u16 || status >= 300u16 {
+                    http.HttpStream.close(move stream)
+                    std.sys.Stdio.eprintln("Anthropic API returned HTTP ${status}")
+                    return 1u8
+                }
+                let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+                let assistant_text = ""
+                let tool_calls: Vec<ToolCall> = []
+                let active_tool_id = ""
+                let active_tool_name = ""
+                let active_tool_json = ""
+                let in_tool = false
+                let failed = false
+
+                loop {
+                    let chunk_opt = http.HttpStream.next_chunk(mut stream) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("Stream read error: ${std.text.show(e)}")
+                            http.HttpStream.close(move stream)
+                            return 1u8
+                        },
+                    }
+                    match chunk_opt {
+                        .None => break,
+                        .Some(data) => {
+                            if !data.is_empty() {
+                                line_buf.push_bytes(data.view_of())
+                                loop {
+                                    let newline_pos: Option<u64> = .None
+                                    let i: u64 = 0u64
+                                    let blen = line_buf.len()
+                                    while i < blen {
+                                        if line_buf.byte(i) == 10u8 {
+                                            newline_pos = .Some(i)
+                                            break
+                                        }
+                                        i = i + 1u64
+                                    }
+                                    match newline_pos {
+                                        .None => break,
+                                        .Some(pos) => {
+                                            let line = line_buf.to_str_range(0u64, pos) catch {
+                                                std.Malformed { .. } => {
+                                                    line_buf.consume(pos + 1u64)
+                                                    continue
+                                                },
+                                            }
+                                            line_buf.consume(pos + 1u64)
+                                            match parse_anthropic_sse_line(line) {
+                                                .TextDelta { text } => {
+                                                    assistant_text.push(text)
+                                                    let b = std.text.into_bytes(text)
+                                                    std.sys.Stdio.write_out(b.view_of()) catch {
+                                                        std.sys.IoError { .. } => {
+                                                            http.HttpStream.close(move stream)
+                                                            return 1u8
+                                                        },
+                                                    }
+                                                },
+                                                .ToolUseStart { id, name } => {
+                                                    in_tool = true
+                                                    active_tool_id = id.clone()
+                                                    active_tool_name = name.clone()
+                                                    active_tool_json = ""
+                                                },
+                                                .ToolInputDelta { partial_json } => {
+                                                    if in_tool {
+                                                        active_tool_json.push(partial_json)
+                                                    }
+                                                },
+                                                .ToolBlockStop => {
+                                                    if in_tool {
+                                                        tool_calls.push(ToolCall {
+                                                            id: active_tool_id.clone(),
+                                                            name: active_tool_name.clone(),
+                                                            input_json: active_tool_json.clone(),
+                                                        })
+                                                        in_tool = false
+                                                    }
+                                                },
+                                                .Error { message } => {
+                                                    failed = true
+                                                    std.sys.Stdio.eprintln(message)
+                                                },
+                                                _ => {},
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+                http.HttpStream.close(move stream)
+                if failed {
+                    return 1u8
+                }
+
+                let asst_blocks: Vec<ConvBlock> = []
+                if !assistant_text.is_empty() {
+                    asst_blocks.push(ConvBlock.Text { text: assistant_text })
+                }
+                let ti: u64 = 0u64
+                let tn = tool_calls.len()
+                while ti < tn {
+                    match tool_calls.get_view(ti) {
+                        .Some(tc) => {
+                            asst_blocks.push(ConvBlock.ToolUse {
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                input_json: tc.input_json.clone(),
+                            })
+                        },
+                        .None => {},
+                    }
+                    ti = ti + 1u64
+                }
+                if !asst_blocks.is_empty() {
+                    history.push(ConvMessage { role: "assistant", blocks: asst_blocks })
+                }
+
+                if tool_calls.is_empty() {
+                    let nl = std.text.into_bytes("\n")
+                    std.sys.Stdio.write_out(nl.view_of()) catch { std.sys.IoError { .. } => return 1u8 }
+                    return 0u8
+                }
+
+                let result_blocks: Vec<ConvBlock> = []
+                let k: u64 = 0u64
+                let kn = tool_calls.len()
+                while k < kn {
+                    match tool_calls.get_view(k) {
+                        .Some(tc) => {
+                            let call_copy = ToolCall {
+                                id: tc.id.clone(),
+                                name: tc.name.clone(),
+                                input_json: tc.input_json.clone(),
+                            }
+                            let res = if tool_needs_approval(call_copy.name, cfg.permission_mode) {
+                                ToolResult {
+                                    output: "Permission denied in non-interactive print mode (use --permission-mode acceptEdits or bypassPermissions).",
+                                    is_error: true,
+                                }
+                            } else {
+                                execute_tool(cfg.cwd, call_copy)
+                            }
+                            result_blocks.push(ConvBlock.ToolResult {
+                                tool_use_id: call_copy.id.clone(),
+                                content: res.output,
+                                is_error: res.is_error,
+                            })
+                        },
+                        .None => {},
+                    }
+                    k = k + 1u64
+                }
+                history.push(ConvMessage { role: "user", blocks: result_blocks })
+            }
+
+            std.sys.Stdio.eprintln("Reached max turns (${cfg.max_turns}) without completing.")
+            1u8
+        },
+    }
+}

@@ -1,0 +1,21 @@
+namespace blood_pi
+
+// JSON indented by two spaces, as JavaScript writes it.
+pub fn json_pretty(v: std.json.Value, indent: str = "") -> str {
+    let inner = "$indent  "
+    let flat = std.json.encode<std.json.Value>(v.clone())
+    let parts: Vec<str> = []
+    if flat.starts_with("{") {
+        for name in object_keys(v.clone()) {
+            if v.get_view(name) is .Some(x) { parts.push("$inner${json_string(name)}: ${json_pretty(x.to_owned(), inner)}") }
+        }
+        return if parts.is_empty() { "{}" } else { "{\n${std.text.join(parts, ",\n")}\n$indent}" }
+    }
+    if flat.starts_with("[") {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) { parts.push("$inner${json_pretty(x.to_owned(), inner)}") }
+        }
+        return if parts.is_empty() { "[]" } else { "[\n${std.text.join(parts, ",\n")}\n$indent]" }
+    }
+    flat
+}

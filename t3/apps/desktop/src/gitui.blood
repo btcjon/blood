@@ -1,0 +1,257 @@
+namespace t3_desktop
+
+// Git work on the thread's folder: commit, push, pull, pull request and branches.
+
+pub struct GitPanel {
+    pub branch: str,
+    pub ahead: str,
+    pub files: Vec<str>,
+    pub skipped: Vec<str>,
+    pub branches: Vec<str>,
+    pub message: str,
+    pub new_branch: str,
+    pub result: str,
+}
+
+pub fn no_git() -> GitPanel {
+    GitPanel { branch: "", ahead: "", files: Vec.new(), skipped: Vec.new(), branches: Vec.new(), message: "", new_branch: "", result: "" }
+}
+
+/// Run one program and return (worked, everything it printed). Arguments are never re-parsed.
+fn run_both(program: str, args: Vec<str>, cwd: str) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = cwd.clone()
+    for a in ["-c", "GIT_TERMINAL_PROMPT=0 \"$$@\" 2>&1; printf '\\n%s' \"$$?\"", "run"] { cmd.args.push(a.clone()) }
+    cmd.args.push(program.clone())
+    for i in 0..args.len() { cmd.args.push(args[i].clone()) }
+    let text = try {
+        std.sys.Process.run(cmd)?.stdout.clone()
+    } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => return (false, "Could not run $program")
+    }
+    let lines: Vec<str> = Vec.new()
+    for line in text.lines() { lines.push(line.clone()) }
+    if lines.len() == 0 { return (false, "") }
+    let worked = lines[lines.len() - 1] == "0"
+    let out = ""
+    for i in 0..lines.len() - 1 {
+        if lines[i].len() > 0 { out = if out.len() == 0 { lines[i].clone() } else { "$out\n${lines[i]}" } }
+    }
+    (worked, out)
+}
+
+fn words(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+/// The path of a `git status --porcelain` line; a rename names its new path.
+pub fn status_path(line: str) -> str {
+    if line.len() < 4 { return "" }
+    let path = line[3..line.len()].clone()
+    let at = path.len()
+    for i in 0..path.len() {
+        if i + 4 <= path.len() && path[i..i + 4] == " -> " { at = i + 4 }
+    }
+    unquoted(if at < path.len() { path[at..path.len()].clone() } else { path })
+}
+
+/// Git wraps a name holding spaces or quotes in quotes, escaping the latter.
+fn unquoted(path: str) -> str {
+    if path.len() < 2 || path.byte(0) != 34u8 || path.byte(path.len() - 1) != 34u8 { return path.clone() }
+    let body = path[1..path.len() - 1].clone()
+    let out = ""
+    let from = 0u64
+    let i = 0u64
+    while i < body.len() {
+        if body.byte(i) == 92u8 && i + 1 < body.len() {
+            out = "$out${body[from..i]}"
+            from = i + 1
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    "$out${body[from..body.len()]}"
+}
+
+pub fn load_git(workspace: str, mut git: GitPanel) needs { std.sys.Process } {
+    let (is_repo, branch) = run_both("git", words(["rev-parse", "--abbrev-ref", "HEAD"]), workspace)
+    git.branch = if is_repo { branch } else { "" }
+    let (_, status) = run_both("git", words(["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]), workspace)
+    git.files = Vec.new()
+    if is_repo {
+        for line in status.lines() {
+            if line.len() > 3 { git.files.push(line.clone()) }
+        }
+    }
+    let (tracked, counts) = run_both("git", words(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]), workspace)
+    git.ahead = if tracked { ahead_text(counts) } else { "Not on a remote yet" }
+    let (_, names) = run_both("git", words(["for-each-ref", "--sort=-committerdate", "--count=20", "--format=%(refname:short)", "refs/heads"]), workspace)
+    git.branches = Vec.new()
+    for line in names.lines() {
+        if is_repo && line.len() > 0 { git.branches.push(line.clone()) }
+    }
+}
+
+/// "2 to push, 1 to pull" from `rev-list --left-right --count` output (behind, ahead).
+pub fn ahead_text(counts: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for part in counts.split("\t") { parts.push(part.trim().clone()) }
+    if parts.len() != 2 { return "" }
+    if parts[0] == "0" && parts[1] == "0" { "Up to date with the remote" }
+    else if parts[0] == "0" { "${parts[1]} to push" }
+    else if parts[1] == "0" { "${parts[0]} to pull" }
+    else { "${parts[1]} to push, ${parts[0]} to pull" }
+}
+
+pub fn skips(git: GitPanel, path: str) -> bool {
+    for i in 0..git.skipped.len() {
+        if git.skipped[i] == path { return true }
+    }
+    false
+}
+
+/// Commit exactly the ticked files. The message says what happened.
+pub fn commit(workspace: str, mut git: GitPanel) -> bool needs { std.sys.Process } {
+    if git.message.trim().len() == 0 {
+        git.result = "Type a commit message first"
+        return false
+    }
+    let paths: Vec<str> = Vec.new()
+    for i in 0..git.files.len() {
+        let path = status_path(git.files[i].clone())
+        if !skips(git, path.clone()) { paths.push(path) }
+    }
+    if paths.len() == 0 {
+        git.result = "No files are ticked"
+        return false
+    }
+    let add = words(["add", "-A", "--"])
+    let com = words(["commit", "-m"])
+    com.push(git.message.clone())
+    com.push("--")
+    for i in 0..paths.len() {
+        add.push(paths[i].clone())
+        com.push(paths[i].clone())
+    }
+    let (added, why_add) = run_both("git", add, workspace)
+    if !added {
+        git.result = why_add
+        return false
+    }
+    let (ok, out) = run_both("git", com, workspace)
+    git.result = if ok { "Committed ${paths.len()} file(s)" } else { out }
+    if ok {
+        git.message = ""
+        git.skipped = Vec.new()
+    }
+    ok
+}
+
+pub fn push(workspace: str, mut git: GitPanel) needs { std.sys.Process } {
+    let (tracked, _) = run_both("git", words(["rev-parse", "--abbrev-ref", "@{upstream}"]), workspace)
+    let args = if tracked { words(["push"]) } else { words(["push", "-u", "origin", "HEAD"]) }
+    let (ok, out) = run_both("git", args, workspace)
+    git.result = if ok { "Pushed ${git.branch}" } else { out }
+}
+
+pub fn pull(workspace: str, mut git: GitPanel) needs { std.sys.Process } {
+    let (ok, out) = run_both("git", words(["pull", "--ff-only"]), workspace)
+    git.result = if ok { "Pulled" } else { out }
+}
+
+pub fn create_pr(workspace: str, gh: str, mut git: GitPanel) needs { std.sys.Process } {
+    let (ok, out) = run_both(gh, words(["pr", "create", "--fill"]), workspace)
+    git.result = if ok { "Pull request created: $out" } else { out }
+}
+
+pub fn switch_branch(workspace: str, name: str, create: bool, mut git: GitPanel) needs { std.sys.Process } {
+    if name.len() == 0 || name.starts_with("-") {
+        git.result = "That is not a branch name"
+        return
+    }
+    let args = if create { words(["switch", "-c"]) } else { words(["switch"]) }
+    args.push(name.clone())
+    let (ok, out) = run_both("git", args, workspace)
+    git.result = if ok { "Now on $name" } else { out }
+    if ok { git.new_branch = "" }
+}
+
+pub fn draw_git(s: DesktopState, mut v: ui.View<Msg>) {
+    let strong = ink(13.0, ui.FACE_MEDIUM, 0xEDEDED, mut v)
+    let muted = ink(12.0, ui.FACE_REGULAR, 0x8A8A8A, mut v)
+    let mono = ink(12.0, ui.FACE_MONO, 0xC8C8C8, mut v)
+    let card = card_style(mut v)
+    let git = s.screens.git
+    if git.branch.len() == 0 {
+        v.text("norepo", "This folder is not a git repository.", muted)
+        return
+    }
+    if git.result.len() > 0 {
+        v.col("result", ui.Box { w: .Fill, pad: ui.Insets.all(12.0), style: card }) { mut v =>
+            let shown = 0u64
+            for line in git.result.lines() {
+                if shown < 8 { v.text("r_$shown", line.clone(), strong) }
+                shown = shown + 1
+            }
+        }
+    }
+    v.col("changes", ui.Box { w: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, style: card }) { mut v =>
+        v.text("h", "${git.files.len()} changed file(s)", strong)
+        let limit = if git.files.len() < 100 { git.files.len() } else { 100 }
+        for i in 0..limit {
+            let line = git.files[i].clone()
+            let path = status_path(line.clone())
+            let mark = if skips(git, path.clone()) { "☐" } else { "☑" }
+            v.row_ix(i, ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                v.text("tick", mark, strong)
+                v.text("code", line[0..2].clone(), mono)
+                v.text("path", path.clone(), mono)
+                v.spacer("gap", .Fill, .Hug)
+                v.on_click(Msg.GitSkip(path.clone()))
+            }
+        }
+        if git.files.len() > limit { v.text("more", "and ${git.files.len() - limit} more, all ticked", muted) }
+        v.field("msg", "Commit message", git.message, ui.FieldSpec {}, { move change => Msg.GitMessage(change) })
+        v.row("commit_row", ui.Box { w: .Fill, gap: 8.0, justify: .End }) { mut v =>
+            choice("write_msg", "Write message", false, Msg.WriteCommitMessage, mut v)
+            v.spacer("gap", .Fill, .Hug)
+            choice("do_commit", "Commit", false, Msg.GitCommit(false), mut v)
+            choice("do_commit_push", "Commit and push", false, Msg.GitCommit(true), mut v)
+        }
+    }
+    v.row("remote", ui.Box { w: .Fill, pad: ui.Insets.all(12.0), gap: 8.0, align: .Center, style: card }) { mut v =>
+        v.text("ahead", git.ahead.clone(), muted)
+        v.spacer("gap", .Fill, .Hug)
+        choice("do_pull", "Pull", false, Msg.GitPull, mut v)
+        choice("do_push", "Push", false, Msg.GitPush, mut v)
+        choice("do_pr", "Create pull request", false, Msg.GitCreatePr, mut v)
+    }
+    v.col("branches", ui.Box { w: .Fill, pad: ui.Insets.all(12.0), gap: 6.0, style: card }) { mut v =>
+        v.text("h", "Branches", strong)
+        for i in 0..git.branches.len() {
+            let name = git.branches[i].clone()
+            v.row_ix(i, ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.text("name", name.clone(), mono)
+                v.spacer("gap", .Fill, .Hug)
+                if name == git.branch { v.text("cur", "current", muted) } else { choice("switch", "Switch", false, Msg.GitSwitch(name.clone()), mut v) }
+            }
+        }
+        v.row("new", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            v.field("new_name", "New branch name", git.new_branch, ui.FieldSpec {}, { move change => Msg.GitNewName(change) })
+            choice("do_new", "Create", false, Msg.GitNewBranch, mut v)
+        }
+    }
+}
+
+test "git status paths and ahead counts read correctly" {
+    assert status_path(" M src/a.rs") == "src/a.rs"
+    assert status_path("R  old.txt -> new.txt") == "new.txt"
+    assert status_path("?? notes.md") == "notes.md"
+    assert status_path("?? \"keep me.txt\"") == "keep me.txt"
+    assert ahead_text("0\t2") == "2 to push"
+    assert ahead_text("1\t0") == "1 to pull"
+    assert ahead_text("0\t0") == "Up to date with the remote"
+}

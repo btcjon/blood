@@ -1,0 +1,364 @@
+namespace blood_pi
+
+// Where Grok Build, Claude Code and Cursor keep rules, skills, plugins and MCP servers.
+
+const VENDOR_DIRS: str = ".grok,.claude,.cursor,.agents"
+
+pub fn grok_home(home: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("GROK_HOME") ?? std.path.join(home, ".grok")
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+pub fn sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+pub fn parent_dir(path: str) -> str {
+    std.path.parent(path) catch { NotFound { .. } => "" }
+}
+
+// The git root that holds `cwd`, or `cwd` itself outside a repository.
+pub fn workspace_root(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    for _ in 0u64..40u64 {
+        if file_exists(std.path.join(dir, ".git")) { return dir }
+        let up = parent_dir(dir)
+        if up.is_empty() || up == dir { break }
+        dir = up
+    }
+    cwd.clone()
+}
+
+// Directories from the workspace root down to `cwd`.
+pub fn project_chain(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = workspace_root(cwd)
+    let up: Vec<str> = []
+    let dir = cwd.clone()
+    for _ in 0u64..40u64 {
+        up.push(dir.clone())
+        if dir == root { break }
+        let next = parent_dir(dir)
+        if next.is_empty() || next == dir { break }
+        dir = next
+    }
+    let out: Vec<str> = []
+    let i = up.len()
+    while i > 0 {
+        i -= 1
+        out.push(up[i].clone())
+    }
+    out
+}
+
+// Project hooks and project MCP servers load only in a trusted folder.
+pub fn folder_trusted(home: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let entries = parse_toml(read_or_empty(std.path.join(grok_home(home), "trusted_folders.toml")))
+    for e in parse_toml(read_or_empty("${state_dir(home)}/trusted_folders.toml")) { entries.push(e.clone()) }
+    let dir = cwd.clone()
+    for _ in 0u64..40u64 {
+        for e in entries {
+            if e.table == "folders.$dir" && e.key == "trusted" { return e.value == "true" }
+        }
+        let up = parent_dir(dir)
+        if up.is_empty() || up == dir { break }
+        dir = up
+    }
+    false
+}
+
+pub fn grok_config(home: str) -> Vec<TomlEntry> needs { std.sys.Fs, std.sys.Env } {
+    parse_toml(read_or_empty(std.path.join(grok_home(home), "config.toml")))
+}
+
+fn expand_home(path: str, home: str) -> str {
+    if path.starts_with("~/") {
+        let rest = path[2..path.len()].clone()
+        return std.path.join(home, rest)
+    }
+    path.clone()
+}
+
+// Installed plugin folders: any folder under `installed-plugins` with a manifest or parts.
+fn claude_plugin_dirs(home: str, off: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(settings) = try_json(read_or_empty("$home/.claude/settings.json")) else { return out }
+    let .Some(installed) = try_json(read_or_empty("$home/.claude/plugins/installed_plugins.json")) else { return out }
+    let .Some(enabled) = settings.get_view("enabledPlugins") else { return out }
+    let .Some(plugins) = installed.get_view("plugins") else { return out }
+    if enabled.to_owned() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !(values[i] is .Bool(true)) { continue }
+            let name = keys[i].split("@")[0].clone()
+            if off.contains(name) { continue }
+            let .Some(entries) = plugins.get_view(keys[i]) else { continue }
+            if entries.at_view(0) is .Some(first) {
+                let path = json_str_field(first, "installPath")
+                if !path.is_empty() && file_exists(path) { out.push(path) }
+            }
+        }
+    }
+    out
+}
+
+pub fn plugin_dirs(home: str, extra: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for dir in extra { out.push(dir.clone()) }
+    let base = std.path.join(grok_home(home), "installed-plugins")
+    let off = toml_string_list(grok_config(home).view_of(), "plugins", "disabled")
+    for n in switched_off(home, "plugins") { off.push(n.clone()) }
+    for name in sorted_names(own_plugins_dir(home)) {
+        if !off.contains(name) { out.push("${own_plugins_dir(home)}/$name") }
+    }
+    for name in sorted_names(base) {
+        let dir = std.path.join(base, name)
+        if off.contains(name) { continue }
+        for mark in ["plugin.json", ".claude-plugin/plugin.json", "skills", "hooks", ".mcp.json", "commands", "agents"] {
+            if file_exists(std.path.join(dir, mark)) {
+                out.push(dir.clone())
+                break
+            }
+        }
+    }
+    for dir in claude_plugin_dirs(home, off) {
+        if !out.contains(dir) { out.push(dir.clone()) }
+    }
+    out
+}
+
+fn push_context_file(path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !file_exists(path) || out.contains(path) { return }
+    // The same file under another letter case counts once.
+    let body = read_or_empty(path)
+    for seen in out {
+        if ascii_lower(seen) == ascii_lower(path) && read_or_empty(seen) == body { return }
+    }
+    out.push(path.clone())
+}
+
+fn push_rule_dir(dir: str, cursor: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    for name in sorted_names(dir) {
+        let path = std.path.join(dir, name)
+        if name.ends_with(".md") {
+            push_context_file(path, mut out)
+        } else if cursor && name.ends_with(".mdc") {
+            let raw = read_or_empty(path)
+            if parse_frontmatter_field(raw, "alwaysApply") == "true" { push_context_file(path, mut out) }
+        }
+    }
+}
+
+// Every rules file Grok would read, home files first, then root to `cwd`.
+pub fn grok_rule_files(home: str, cwd: str, include_project: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let names = ["Agents.md", "Claude.md", "CLAUDE.md", "CLAUDE.local.md", "AGENT.md", "AGENTS.md"]
+    let out: Vec<str> = []
+    let ghome = grok_home(home)
+    for dir in [ghome.clone(), std.path.join(home, ".claude"), std.path.join(home, ".cursor")] {
+        for name in names { push_context_file(std.path.join(dir, name), mut out) }
+        push_rule_dir(std.path.join(dir, "rules"), dir.ends_with(".cursor"), mut out)
+    }
+    for extra in toml_string_list(grok_config(home).view_of(), "paths", "extra_rule_dirs") {
+        push_rule_dir(expand_home(extra, home), false, mut out)
+    }
+    if include_project {
+        for dir in project_chain(cwd) {
+            for name in names {
+                push_context_file(std.path.join(dir, name), mut out)
+            }
+            push_context_file(std.path.join(dir, ".claude/CLAUDE.md"), mut out)
+            push_context_file(std.path.join(dir, ".claude/CLAUDE.local.md"), mut out)
+            push_context_file(std.path.join(dir, ".pi/AGENTS.md"), mut out)
+            for vendor in [".grok", ".claude", ".cursor"] {
+                push_rule_dir(std.path.join(dir, "$vendor/rules"), vendor == ".cursor", mut out)
+            }
+        }
+        push_context_file(std.path.join(workspace_root(cwd), ".cursorrules"), mut out)
+    }
+    out
+}
+
+fn level_dirs(home: str, cwd: str, include_project: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if include_project {
+        let chain = project_chain(cwd)
+        let i = chain.len()
+        while i > 0 {
+            i -= 1
+            for vendor in VENDOR_DIRS.split(",") { out.push(std.path.join(chain[i], vendor)) }
+        }
+    }
+    for vendor in VENDOR_DIRS.split(",") {
+        let dir = if vendor == ".grok" { grok_home(home) } else { std.path.join(home, vendor) }
+        if !out.contains(dir) { out.push(dir) }
+    }
+    out
+}
+
+fn scan_skill_tree(dir: str, depth: u64, ignored: [str], mut out: Vec<SkillEntry>) needs { std.sys.Fs } {
+    if depth > 3 { return }
+    for name in sorted_names(dir) {
+        if name.starts_with(".") { continue }
+        let child = std.path.join(dir, name)
+        let skip = false
+        for i in ignored {
+            if child == i || child.starts_with("$i/") { skip = true }
+        }
+        if skip { continue }
+        let skill_md = std.path.join(child, "SKILL.md")
+        if file_exists(skill_md) {
+            if load_skill_file(skill_md, name) is .Some(sk) {
+                if !skill_exists_in(out.view_of(), sk.name) { out.push(sk) }
+            }
+        } else {
+            scan_skill_tree(child, depth + 1, ignored, mut out)
+        }
+    }
+}
+
+// Skills and commands from every vendor folder, plugin and configured path.
+pub fn add_grok_skills(home: str, cwd: str, include_project: bool, plugins: [str], mut out: Vec<SkillEntry>) needs { std.sys.Fs, std.sys.Env } {
+    let config = grok_config(home)
+    let ignored: Vec<str> = []
+    for p in toml_string_list(config.view_of(), "skills", "ignore") { ignored.push(expand_home(p, home)) }
+    let bases = level_dirs(home, cwd, include_project)
+    for extra in toml_string_list(config.view_of(), "skills", "paths") { bases.push(expand_home(extra, home)) }
+    for p in plugins { bases.push(p.clone()) }
+    bases.push("${grok_home(home)}/bundled")
+    for base in bases {
+        // A configured path may point at the skills folder itself.
+        let skills = std.path.join(base, "skills")
+        scan_skill_tree(if file_exists(skills) { skills } else { "$base/skills" }, 0, ignored.view_of(), mut out)
+        let commands = std.path.join(base, "commands")
+        for name in sorted_names(commands) {
+            if !name.ends_with(".md") { continue }
+            if load_skill_file(std.path.join(commands, name), basename_no_ext(name)) is .Some(sk) {
+                if !skill_exists_in(out.view_of(), sk.name) { out.push(sk) }
+            }
+        }
+    }
+    let disabled = toml_string_list(config.view_of(), "skills", "disabled")
+    if disabled.is_empty() { return }
+    let kept: Vec<SkillEntry> = []
+    for sk in out {
+        if !disabled.contains(sk.name) { kept.push(sk.clone()) }
+    }
+    out = kept
+}
+
+pub fn skills_prompt(skills: [SkillEntry]) -> str {
+    if skills.is_empty() { return "" }
+    let out = "\n\n## Skills\nEach skill is a saved procedure. When a task fits one, read its file and follow it.\n"
+    for sk in skills {
+        let about = truncate_text(sk.description.replace("\n", " "), 200)
+        out.push("- ${sk.name}: $about (${sk.path})\n")
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct NamedServer {
+    pub name: str,
+    pub json: str,
+    pub source: str,
+}
+
+fn add_server(name: str, json: str, source: str, mut out: Vec<NamedServer>) {
+    for s in out {
+        if s.name == name { return }
+    }
+    out.push(NamedServer { name: name.clone(), json: json.clone(), source: source.clone() })
+}
+
+fn add_json_servers(doc: std.json.Value, source: str, mut out: Vec<NamedServer>) {
+    let .Some(servers) = doc.get_view("mcpServers") else { return }
+    let owned = servers.to_owned()
+    if owned is .Object { keys, values } {
+        for i in 0..keys.len() {
+            add_server(keys[i], std.json.encode<std.json.Value>(values[i].clone()), source, mut out)
+        }
+    }
+}
+
+fn add_json_file(path: str, mut out: Vec<NamedServer>) needs { std.sys.Fs } {
+    let raw = read_or_empty(path)
+    if raw.is_empty() { return }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return }
+    add_json_servers(doc, path, mut out)
+}
+
+// Every MCP server Grok would see. The first definition of a name wins:
+// project files, Grok's config, plugins, Claude's files, then Cursor's.
+pub fn grok_mcp_servers(home: str, cwd: str, include_project: bool, plugins: [str]) -> Vec<NamedServer> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<NamedServer> = []
+    let tomls: Vec<str> = []
+    if include_project {
+        for dir in project_chain(cwd) { tomls.push(std.path.join(dir, ".grok/config.toml")) }
+    }
+    tomls.push("${state_dir(home)}/config.toml")
+    tomls.push(std.path.join(grok_home(home), "config.toml"))
+    for file in tomls {
+        let entries = parse_toml(read_or_empty(file))
+        for name in toml_subtables(entries.view_of(), "mcp_servers") {
+            let json = toml_table_json(entries.view_of(), "mcp_servers.$name")
+            add_server(name, json, file, mut out)
+        }
+    }
+    if include_project {
+        for dir in project_chain(cwd) {
+            add_json_file(std.path.join(dir, ".mcp.json"), mut out)
+            add_json_file(std.path.join(dir, ".cursor/mcp.json"), mut out)
+        }
+    }
+    for dir in plugins {
+        add_json_file(std.path.join(dir, ".mcp.json"), mut out)
+        // A manifest may name its server file, or hold the servers itself.
+        for mark in [".claude-plugin/plugin.json", "plugin.json"] {
+            let .Some(manifest) = try_json(read_or_empty(std.path.join(dir, mark))) else { continue }
+            let file = json_str_field(manifest, "mcpServers")
+            if file.is_empty() {
+                add_json_servers(manifest, std.path.join(dir, mark), mut out)
+            } else if !file.contains("..") && !file.starts_with("/") {
+                add_json_file(std.path.join(dir, file.replace("./", "")), mut out)
+            }
+        }
+    }
+    let claude = read_or_empty(std.path.join(home, ".claude.json"))
+    if !claude.is_empty() {
+        if try_json(claude) is .Some(doc) {
+            if doc.get_view("projects") is .Some(projects) {
+                if projects.get_view(cwd) is .Some(mine) {
+                    add_json_servers(mine.to_owned(), "~/.claude.json", mut out)
+                }
+            }
+            add_json_servers(doc, "~/.claude.json", mut out)
+        }
+    }
+    add_json_file(std.path.join(home, ".cursor/mcp.json"), mut out)
+    out
+}
+
+pub fn try_json(raw: str) -> Option<std.json.Value> {
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    .Some(doc)
+}
+
+// `--trust` is remembered in blood-grok's own list, never in Grok's.
+pub fn record_trust(home: str, cwd: str) needs { std.sys.Fs, std.sys.Env } {
+    let dir = state_dir(home)
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    let path = "$dir/trusted_folders.toml"
+    let body = read_or_empty(path)
+    if body.contains("[folders.${json_string(cwd)}]") { return }
+    body.push("[folders.${json_string(cwd)}]\ntrusted = true\n\n")
+    std.sys.write_text(path, body) catch { std.sys.IoError { .. } => return }
+}

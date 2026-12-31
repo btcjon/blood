@@ -1,0 +1,13 @@
+Package {
+    name: "t3_http"
+    version: "0.1.0"
+    entry: "t3_http.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "contracts", caps: [] }
+        Dep { name: "auth", caps: [] }
+        Dep { name: "providers", caps: [.Env, .Fs, .Process] }
+        Dep { name: "orchestrator", caps: [.Clock, .Db, .Fs, .Process] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,207 @@
+namespace blood_pi
+
+// Model-written compaction. Old messages stay in the session tree; the active
+// branch is rebuilt as summary + recent messages.
+
+pub const COMPACT_SYSTEM: str = "You are a context summarization assistant. Read the conversation and output only the structured summary. Do not continue the conversation and do not call tools."
+
+pub const COMPACT_PROMPT: str = "The text above is a conversation to summarize. Write a context checkpoint another model will use to continue the work, with these sections: ## Goal, ## Constraints & Preferences, ## Progress (Done, In Progress, Blocked), ## Key Decisions, ## Next Steps, ## Critical Context. Keep exact file paths, function names and error messages. If the conversation begins with an earlier summary, merge it in."
+
+pub const SUMMARY_PREFIX: str = "The conversation history before this point was compacted into the following summary:"
+
+// Roughly four bytes per token, as official pi estimates.
+pub fn estimate_message_tokens(m: Message) -> u64 {
+    let n = m.content.len()
+    for tc in m.tool_calls {
+        n += tc.name.len() + tool_args_json_str(tc).len()
+    }
+    if m.tool_result is .Some(tr) {
+        if m.content != tr.output { n += tr.output.len() }
+    }
+    // Official pi counts an image as about 1200 tokens.
+    (n + 3) / 4 + m.images.len() * 1200
+}
+
+pub fn estimate_context_tokens(s: AppState, path: [Message]) -> u64 {
+    let total = (s.system_prompt.len() + 3) / 4
+    for m in path {
+        total += estimate_message_tokens(m)
+    }
+    total
+}
+
+pub fn context_window_for(provider: str, model: str) -> u64 {
+    if provider == "google" { return 1_000_000 }
+    if provider == "anthropic" { return 200_000 }
+    if model.contains("gpt-5") { return 272_000 }
+    128_000
+}
+
+// Index of the first message to keep; 0 means there is nothing to summarize.
+pub fn compaction_cut(path: [Message], keep_tokens: u64, manual: bool) -> u64 {
+    let cut = path.len()
+    let kept: u64 = 0
+    while cut > 0 && kept < keep_tokens {
+        cut -= 1
+        kept += estimate_message_tokens(path[cut])
+    }
+    // A short conversation still compacts on request, keeping the last 4 messages.
+    if cut == 0 && manual && path.len() > 4 {
+        cut = path.len() - 4
+    }
+    // A tool result must stay with the call that produced it.
+    while cut > 0 && cut < path.len() && path[cut].role == .Tool {
+        cut -= 1
+    }
+    cut
+}
+
+fn serialize_for_summary(path: [Message], end: u64) -> str {
+    let out = ""
+    for i in 0..end {
+        let m = path[i]
+        match m.role {
+            .User => out.push("[User]: ${m.content}\n\n"),
+            .Assistant => {
+                if !m.content.is_empty() { out.push("[Assistant]: ${m.content}\n\n") }
+                for tc in m.tool_calls {
+                    out.push("[Assistant tool call]: ${tc.name} ${truncate_text(tool_args_json_str(tc), 500)}\n\n")
+                }
+            }
+            .Tool => {
+                if m.tool_result is .Some(tr) {
+                    out.push("[Tool result]: ${truncate_text(tr.output, 2000)}\n\n")
+                }
+            }
+            .System => ()
+        }
+    }
+    out
+}
+
+// Append summary + kept messages as a new chain; nothing is deleted.
+pub fn apply_compaction(mut s: AppState, path: [Message], cut: u64, summary: str) {
+    s.branch_head = 0
+    let _ = s.add_message(.User, "$SUMMARY_PREFIX\n\n<summary>\n$summary\n</summary>")
+    for i in cut..path.len() {
+        let m = path[i]
+        let _ = s.add_message(
+            m.role,
+            m.content,
+            m.thinking,
+            m.tool_call,
+            m.tool_calls.clone(),
+            m.tool_result,
+            0,
+            0,
+            m.images.clone(),
+        )
+    }
+}
+
+// Ok(n): n messages were summarized (0 = nothing to do). Err: history unchanged.
+pub fn compact_with_model(
+    mut s: AppState,
+    manual: bool,
+    instructions: str = "",
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    let cut = compaction_cut(path.view_of(), s.compaction_keep, manual)
+    if cut == 0 {
+        return .Ok(0)
+    }
+    compact_hooks(s, "PreCompact", manual)
+    let ask = AppState.new(s.cwd, s.provider, s.model)
+    ask.api_key = s.api_key.clone()
+    ask.base_url = s.base_url.clone()
+    ask.has_api_key = s.has_api_key
+    ask.retry_max = s.retry_max
+    ask.retry_delay_ms = s.retry_delay_ms
+    ask.system_prompt = COMPACT_SYSTEM.clone()
+    let focus = if instructions.is_empty() { "" } else { "\n\nFocus on: $instructions" }
+    let _ = ask.add_message(.User, "<conversation>\n${serialize_for_summary(path.view_of(), cut)}</conversation>\n\n$COMPACT_PROMPT$focus")
+    let request = branch_path(ask.messages.view_of(), ask.branch_head)
+    let reply = call_with_retry(ask, request.view_of())
+    if reply.is_error {
+        return .Err(reply.text.clone())
+    }
+    if reply.text.trim().is_empty() {
+        return .Err("the model returned an empty summary")
+    }
+    apply_compaction(mut s, path.view_of(), cut, reply.text)
+    compact_hooks(s, "PostCompact", manual)
+    s.tokens_in += reply.tokens_in
+    s.tokens_out += reply.tokens_out
+    .Ok(cut)
+}
+
+pub fn can_summarize_with_model(s: AppState) -> bool {
+    s.provider != "codex" && s.has_api_key && !s.offline && s.stream_cmd.is_empty()
+}
+
+fn report_compaction(mut s: AppState, done: u64) -> str {
+    if done == 0 {
+        return "Nothing to compact (4 or fewer messages on active branch)."
+    }
+    s.scroll_offset = 0
+    s.status_text = "compacted $done"
+    "Compacted $done earlier messages."
+}
+
+// Without a model (offline, or Codex which owns its thread) keep a short local note.
+pub fn compact_locally(mut s: AppState) -> str {
+    let done = compact_active_branch(mut s, 4)
+    let text = report_compaction(mut s, done)
+    if done > 0 && s.provider == "codex" {
+        text.push(" Codex keeps its own thread context; this shortens Blood Pi's transcript only.")
+    }
+    text
+}
+
+pub fn dispatch_slash(cmd: SlashCmd, mut s: AppState) -> str needs { StdioProcSys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if cmd is .Login { provider } {
+        return login_command(mut s, provider)
+    }
+    if cmd is .Logout { provider } {
+        if !provider.is_empty() {
+            let pi_bin = detect_pi_host_bin(s.home)
+            if !pi_bin.is_empty() && run_on_tty([pi_bin.clone(), "auth", "logout", provider.clone()]) {
+                if s.oauth_provider == provider {
+                    s.has_api_key = false
+                    s.api_key = ""
+                    s.oauth_provider = ""
+                }
+                return "Signed out of $provider."
+            }
+            return "Could not sign out of $provider."
+        }
+    }
+    if cmd is .Unknown { name, args } {
+        if run_extension_command(mut s, name, args) is .Some(reply) { return reply }
+        if grok_slash(name, args, mut s) is .Some(reply) { return reply }
+    }
+    if cmd is .Copy {
+        let text = last_assistant_text(s)
+        return if text.is_empty() { "No reply to copy yet." } else { copy_to_clipboard(text) }
+    }
+    if !(cmd is .Compact) || !can_summarize_with_model(s) {
+        return handle_slash(cmd, mut s)
+    }
+    match compact_with_model(mut s, true) {
+        .Ok(n) => report_compaction(mut s, n),
+        .Err(why) => "Compaction failed, history unchanged: ${truncate_text(why, 300)}",
+    }
+}
+
+// Called before each model request. A failed summary leaves history alone.
+pub fn maybe_auto_compact(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !s.compaction_enabled || !can_summarize_with_model(s) { return }
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    let window = context_window_for(s.provider, s.model)
+    if window <= s.compaction_reserve { return }
+    if estimate_context_tokens(s, path.view_of()) <= window - s.compaction_reserve { return }
+    match compact_with_model(mut s, false) {
+        .Ok(n) => { if n > 0 { s.status_text = "auto-compacted $n" } }
+        .Err(_) => s.status_text = "auto-compaction failed",
+    }
+}

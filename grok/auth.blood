@@ -1,0 +1,133 @@
+namespace blood_pi
+
+// `blood-grok auth` without official pi: API keys in ~/.pi/agent/auth.json.
+// Account sign-ins still need official pi.
+
+pub fn auth_env_name(provider: str) -> str {
+    match provider {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        "google" => "GEMINI_API_KEY",
+        "xai" => "XAI_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        "together" => "TOGETHER_API_KEY",
+        "fireworks" => "FIREWORKS_API_KEY",
+        "cerebras" => "CEREBRAS_API_KEY",
+        "zai" => "ZAI_API_KEY",
+        "zai-coding-cn" => "ZAI_CODING_CN_API_KEY",
+        _ => "",
+    }
+}
+
+fn read_auth_doc(agent_dir: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(agent_dir, "auth.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+}
+
+// Set (entry is JSON text) or remove (empty entry) one provider; keep the others.
+fn write_auth_entry(agent_dir: str, provider: str, entry: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let raw = read_auth_doc(agent_dir)
+    let out = "{"
+    let first = true
+    let written = false
+    if !raw.trim().is_empty() {
+        let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+        for name in object_keys(doc.clone()) {
+            if name == provider && entry.is_empty() { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("\n  ${json_string(name.clone())}: ")
+            if name == provider {
+                out.push(entry)
+                written = true
+            } else if doc.get_view(name) is .Some(v) {
+                out.push(std.json.encode<std.json.Value>(v.to_owned()))
+            }
+        }
+    }
+    if !written && !entry.is_empty() {
+        if !first { out.push(",") }
+        out.push("\n  ${json_string(provider)}: $entry")
+    }
+    out.push("\n}\n")
+    let _ = std.sys.Fs.make_dir_all(agent_dir) catch { std.sys.IoError { .. } => () }
+    let path = std.path.join(agent_dir, "auth.json")
+    // Create the file private before any key is written to it.
+    let cmd = std.sys.command("sh")
+    for a in ["-c", "umask 077 && : >> \"$$1\" && chmod 600 \"$$1\"", "sh"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, path.clone())
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    if !(res.status is .Code(0)) { return false }
+    let _ = std.sys.write_text(path, out) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// Read one line from the terminal without showing it.
+fn read_secret() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "stty -echo </dev/tty; printf 'API key: ' >/dev/tty; IFS= read -r k </dev/tty; stty echo </dev/tty; echo >/dev/tty; printf %s \"$$k\"")
+    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    res.stdout.trim().clone()
+}
+
+fn stored_key(agent_dir: str, provider: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let env = auth_env_name(provider)
+    if !env.is_empty() {
+        if std.sys.Env.var_non_empty(env) is .Some(v) { return v }
+    }
+    let doc = std.json.Value.parse(read_auth_doc(agent_dir)) catch { std.json.Bad { .. } => return "" }
+    let .Some(entry) = doc.get_view(provider) else { return "" }
+    json_str_field(entry, "key")
+}
+
+pub fn native_auth(agent_dir: str, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let usage = "Usage: blood-grok auth <login|logout|check|print-api-key> <provider>\n  login stores an API key. Account sign-ins need official pi."
+    let verb = if args.len() > 1 { args[1].clone() } else { "" }
+    let provider = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--provider" && i + 1 < args.len() {
+            provider = args[i + 1].clone()
+            i += 1
+        } else if !args[i].starts_with("-") {
+            provider = args[i].clone()
+        }
+        i += 1
+    }
+    if provider.is_empty() || verb.is_empty() {
+        std.sys.Stdio.eprintln(usage)
+        return 1
+    }
+    if verb == "login" {
+        let key = read_secret()
+        if key.is_empty() { std.sys.Stdio.eprintln("No key entered. Nothing saved."); return 1 }
+        if !write_auth_entry(agent_dir, provider, "{\"type\": \"api_key\", \"key\": ${json_string(key)}}") {
+            std.sys.Stdio.eprintln("Could not save auth.json")
+            return 1
+        }
+        std.sys.Stdio.eprintln("Saved the API key for $provider.")
+        return 0
+    }
+    if verb == "logout" {
+        if !write_auth_entry(agent_dir, provider, "") { std.sys.Stdio.eprintln("Could not save auth.json"); return 1 }
+        std.sys.Stdio.eprintln("Removed stored credentials for $provider.")
+        return 0
+    }
+    let key = stored_key(agent_dir, provider)
+    if verb == "check" {
+        let _ = write_stdout(if key.is_empty() { "not_ready\n" } else { "ready\n" }) catch { std.sys.IoError { .. } => () }
+        return if key.is_empty() { 1 } else { 0 }
+    }
+    if verb == "print-api-key" {
+        if key.is_empty() { std.sys.Stdio.eprintln("No API key for $provider."); return 1 }
+        let _ = write_stdout("$key\n") catch { std.sys.IoError { .. } => () }
+        return 0
+    }
+    std.sys.Stdio.eprintln(usage)
+    1
+}
