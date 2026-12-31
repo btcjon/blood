@@ -308,6 +308,79 @@ fn visual_key(mut v: Vim, mut e: LineEditor, key: str) {
     }
 }
 
+// `iw`, `a"`, `i(` and friends: the span as [from, to).
+fn text_object(t: str, at: u64, around: bool, obj: str) -> Option<(u64, u64)> {
+    if t.is_empty() { return .None }
+    let here = if at >= t.len() { prev_at(t, t.len()) } else { at }
+    if obj == "w" || obj == "W" {
+        let big = obj == "W"
+        let c = class_of(t, here, big)
+        let from = here
+        while from > line_start(t, here) && class_of(t, prev_at(t, from), big) == c { from = prev_at(t, from) }
+        let to = next_at(t, here)
+        while to < line_end(t, here) && class_of(t, to, big) == c { to = next_at(t, to) }
+        if around {
+            let end = to
+            while end < line_end(t, here) && class_of(t, end, big) == 0 { end = next_at(t, end) }
+            if end > to {
+                to = end
+            } else {
+                while from > line_start(t, here) && class_of(t, prev_at(t, from), big) == 0 { from = prev_at(t, from) }
+            }
+        }
+        return .Some((from, to))
+    }
+    if obj == "\"" || obj == "'" || obj == "`" {
+        let marks: Vec<u64> = []
+        let i = line_start(t, here)
+        while i < line_end(t, here) {
+            if char_at(t, i) == obj { marks.push(i) }
+            i = next_at(t, i)
+        }
+        let k: u64 = 0
+        while k + 1 < marks.len() {
+            if here <= marks[k + 1] {
+                return .Some(if around { (marks[k], marks[k + 1] + 1) } else { (marks[k] + 1, marks[k + 1]) })
+            }
+            k += 2
+        }
+        return .None
+    }
+    let (open, close) = match obj {
+        "(" | ")" | "b" => ("(", ")"),
+        "[" | "]" => ("[", "]"),
+        "{" | "}" | "B" => ("{", "}"),
+        "<" | ">" => ("<", ">"),
+        _ => return .None,
+    }
+    let depth: u64 = 0
+    let from = here
+    while true {
+        let c = char_at(t, from)
+        if c == open {
+            if depth == 0 { break }
+            depth -= 1
+        } else if c == close && from != here {
+            depth += 1
+        }
+        if from == 0 { return .None }
+        from = prev_at(t, from)
+    }
+    let to = next_at(t, from)
+    depth = 0
+    while to < t.len() {
+        let c = char_at(t, to)
+        if c == close {
+            if depth == 0 { return .Some(if around { (from, to + 1) } else { (from + 1, to) }) }
+            depth -= 1
+        } else if c == open {
+            depth += 1
+        }
+        to = next_at(t, to)
+    }
+    .None
+}
+
 // One typed character in Normal or Visual mode.
 fn normal_key(mut v: Vim, mut e: LineEditor, key: str) {
     let n = std.num.max(1, v.count) * std.num.max(1, v.op_count)
@@ -334,6 +407,21 @@ fn normal_key(mut v: Vim, mut e: LineEditor, key: str) {
             reset_pending(mut v)
             return
         }
+        if wait == "i" || wait == "a" {
+            if text_object(e.text, e.cursor, wait == "a", key) is .Some(found) {
+                let (from, to) = found
+                if !v.visual.is_empty() {
+                    v.visual = "v"
+                    v.anchor = from
+                    e.cursor = if to > from { prev_at(e.text, to) } else { from }
+                } else {
+                    let op = v.op.clone()
+                    apply(mut v, mut e, op, from, to, false)
+                }
+            }
+            reset_pending(mut v)
+            return
+        }
         if wait == "g" {
             if key == "g" && motion(mut v, e.text, e.cursor, "gg", n) is .Some(found) {
                 let (target, _, lines) = found
@@ -352,6 +440,10 @@ fn normal_key(mut v: Vim, mut e: LineEditor, key: str) {
     let digit = if key.len() == 1 && key.byte(0) >= 48 && key.byte(0) <= 57 { true } else { false }
     if digit && (key != "0" || v.count > 0) {
         v.count = v.count * 10 + (key.byte(0) - 48).to_u64()
+        return
+    }
+    if (key == "i" || key == "a") && (!v.op.is_empty() || !v.visual.is_empty()) {
+        v.wait = key.clone()
         return
     }
     if key == "f" || key == "t" || key == "F" || key == "T" || key == "g" || (key == "r" && v.op.is_empty()) {

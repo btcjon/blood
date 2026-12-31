@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vt
 
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "blood_grok")
-replies, failed = [], []
+replies, failed, suggest_replies = [], [], []
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -15,7 +15,16 @@ class Stub(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if b"You suggest the next prompt" in body:
+            # The prompt suggestion call: a plain JSON reply, not a stream.
+            text = suggest_replies.pop(0) if suggest_replies else ""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            doc = {"id": "s", "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+            self.wfile.write(json.dumps(doc).encode())
+            return
         reply = replies.pop(0) if replies else "ok"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -53,8 +62,12 @@ def main():
         os.makedirs(f"{home}/.grok")
         with open(f"{home}/.grok/pager.toml", "w") as f:
             f.write('[scrollback.blocks.tool]\nbullet = "circle"\n')
+        os.makedirs(f"{home}/bin")
+        with open(f"{home}/bin/pbcopy", "w") as f:
+            f.write("#!/bin/sh\ncat >/dev/null\n")
+        os.chmod(f"{home}/bin/pbcopy", 0o755)
         argv = [BIN, "--provider", "xai", "--api-key", "k", "--base-url", f"http://127.0.0.1:{server.server_port}/v1", "--approval", "allow"]
-        env = {"HOME": home, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
+        env = {"HOME": home, "PATH": f"{home}/bin:/usr/bin:/bin", "TERM": "xterm-256color"}
         t = vt.Term(argv, env, work)
 
         def see(keys, secs=1.0):

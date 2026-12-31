@@ -25,8 +25,7 @@ With the xAI sign-in, requests go to https://api.x.ai as for any blood-pi xAI us
 - The login is read from `~/.grok/auth.json`, never written or printed. It is sent only to xAI's
   proxy or a local test server.
 - blood-grok does not renew the login. When it expires, run `grok login` (or use `grok` once).
-- Like other blood-pi providers it hands headers to `curl` as arguments, so other processes on this
-  machine can see the token while a request runs.
+- Like other blood-pi providers it hands headers to `curl` on stdin, not on its command line.
 
 xAI's terms say nothing either way about other clients on a plan. That is the owner's risk, accepted.
 
@@ -47,6 +46,10 @@ See `PARITY.md` for what is done, what is not, and what is excluded.
   move the program alone.
 - `blood-grok mcp login <name>` signs in to a remote MCP server in your browser.
 - Memory: `GROK_MEMORY=1`, or `[memory] enabled = true` in `config.toml`.
+- Prompt suggestions: after each turn a short call proposes the next prompt as ghost text in the
+  empty prompt (`Tab` or `Right` takes it). `[ui] prompt_suggestions = false` or
+  `GROK_PROMPT_SUGGESTIONS=0` turns it off; `[prompt_suggestions]` sets `max_output_tokens`
+  (16-256, default 64) and `temperature` (default 0.2).
 
 ## Tests
 

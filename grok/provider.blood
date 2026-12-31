@@ -547,6 +547,8 @@ pub fn build_openai_payload(s: AppState, active: [Message], stream: bool = true)
     b.push_str(if stream { "true" } else { "false" })
     // xAI reports token counts on a stream only when asked.
     if stream && (s.provider == "xai" || s.provider == "grok") { b.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    if s.max_output_tokens > 0 { b.push_str(",\"max_tokens\":${s.max_output_tokens}") }
+    if !s.temperature.is_empty() { b.push_str(",\"temperature\":${s.temperature}") }
     let eff = ascii_lower(s.reasoning_effort.trim())
     if !eff.is_empty() && eff != "off" {
         b.push_str(",\"reasoning_effort\":")
@@ -1163,6 +1165,27 @@ pub fn stream_provider_with_cancel(
     stream_child_with_cancel(prov, cmd, cancel_flag, sink, tmp, secrets)
 }
 
+// The base URL for the OpenAI-compatible providers.
+pub fn openai_base_url(s: AppState) -> str {
+    if !s.base_url.is_empty() { return s.base_url.clone() }
+    let base = match s.provider {
+        "ollama" => "http://localhost:11434",
+        "grok" => GROK_PROXY,
+        "xai" => "https://api.x.ai",
+        "openrouter" => "https://openrouter.ai/api",
+        "deepseek" => "https://api.deepseek.com",
+        "groq" => "https://api.groq.com/openai",
+        "mistral" => "https://api.mistral.ai",
+        "together" => "https://api.together.xyz",
+        "fireworks" => "https://api.fireworks.ai/inference",
+        "cerebras" => "https://api.cerebras.ai",
+        "zai" => "https://api.z.ai/api/coding/paas/v4",
+        "zai-coding-cn" => "https://open.bigmodel.cn/api/coding/paas/v4",
+        _ => "https://api.openai.com",
+    }
+    base.clone()
+}
+
 pub fn call_live_provider(
     s: AppState,
     active: [Message],
@@ -1180,35 +1203,7 @@ pub fn call_live_provider(
             http_stream_post_json("anthropic", url, headers, payload, emit_stdout)
         }
         "openai" | "grok" | "ollama" | "xai" | "openrouter" | "deepseek" | "groq" | "mistral" | "together" | "fireworks" | "cerebras" | "zai" | "zai-coding-cn" => {
-            let base = if !s.base_url.is_empty() {
-                s.base_url
-            } else if s.provider == "ollama" {
-                "http://localhost:11434"
-            } else if s.provider == "grok" {
-                GROK_PROXY
-            } else if s.provider == "xai" {
-                "https://api.x.ai"
-            } else if s.provider == "openrouter" {
-                "https://openrouter.ai/api"
-            } else if s.provider == "deepseek" {
-                "https://api.deepseek.com"
-            } else if s.provider == "groq" {
-                "https://api.groq.com/openai"
-            } else if s.provider == "mistral" {
-                "https://api.mistral.ai"
-            } else if s.provider == "together" {
-                "https://api.together.xyz"
-            } else if s.provider == "fireworks" {
-                "https://api.fireworks.ai/inference"
-            } else if s.provider == "cerebras" {
-                "https://api.cerebras.ai"
-            } else if s.provider == "zai" {
-                "https://api.z.ai/api/coding/paas/v4"
-            } else if s.provider == "zai-coding-cn" {
-                "https://open.bigmodel.cn/api/coding/paas/v4"
-            } else {
-                "https://api.openai.com"
-            }
+            let base = openai_base_url(s)
             let url = chat_url(base)
             let headers: Vec<str> = ["Authorization: Bearer ${s.api_key}"]
             if s.provider == "grok" {

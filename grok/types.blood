@@ -383,6 +383,8 @@ pub struct AppState {
     pub compaction_reserve: u64 = 16384,
     pub compaction_keep: u64 = 20000,
     pub no_tools: bool = false,
+    pub max_output_tokens: u64 = 0,  // 0 keeps the provider default
+    pub temperature: str = "",       // "" keeps the provider default
     pub no_builtin_tools: bool = false,
     pub enabled_tools: Vec<str>,
     pub excluded_tools: Vec<str>,

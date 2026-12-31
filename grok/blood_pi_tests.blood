@@ -981,12 +981,46 @@ test "vim motions, operators, counts, undo and repeat" {
     assert vim_run("abc", 0, "Aend^") == "abcend"
     assert vim_run("x", 0, "ohi^") == "x\nhi"
     assert vim_run("é two", 0, "dw") == "two"
+    assert vim_run("one two three", 5, "diw") == "one  three"
+    assert vim_run("one two three", 5, "daw") == "one three"
+    assert vim_run("say \"hi there\" now", 7, "ci\"yo^") == "say \"yo\" now"
+    assert vim_run("f(a, (b)) x", 3, "di(") == "f() x"
+    assert vim_run("f(a) x", 2, "da(") == "f x"
+    assert vim_run("{x}", 1, "viBd") == "{}"
     assert vim_run("", 0, "xddpu") == ""
 }
 
-test "keybindings.toml moves a Ctrl key to an action" {
-    let remaps = key_remaps_from(["copy_last_reply=\"Ctrl+Y\"", "stash_prompt=[]", "toggle_tasks=\"F5\""])
-    assert remaps.len() == 1
-    let typed: Vec<u8> = [25]
-    assert remap_key_bytes(remaps.view_of(), typed.view_of())[0] == 15
+test "keybindings.toml moves keys to actions" {
+    let binds = binding_lines("agent_screen", "open_settings", "\"F6\"")
+    for l in binding_lines("agent_screen", "copy_last_reply", "[]") { binds.push(l.clone()) }
+    for l in binding_lines("scrollback_focused", "toggle_fold", "[\"z\"]") { binds.push(l.clone()) }
+    let typed: Vec<Key> = [.FKey { n: 6 }, .F2, .CtrlO, .Char { ch: "z" }, .AltChar { ch: "q" }]
+    let got = apply_binds(binds.view_of(), typed.view_of(), true)
+    assert got.len() == 4
+    assert got[0] == .F2
+    assert got[1] == .Char { ch: "e" }
+    assert got[2] == .Escape
+    let idle = apply_binds(binds.view_of(), typed.view_of(), false)
+    assert idle[1] == .Char { ch: "z" }
+}
+
+test "prompt suggestion cleaning and payload" {
+    assert clean_suggestion("run the tests\nmore") == "run the tests"
+    assert clean_suggestion("\"fix the bug\"") == "fix the bug"
+    assert clean_suggestion("❯ check the diff") == "check the diff"
+    assert clean_suggestion("`git status`") == "git status"
+    assert clean_suggestion("  \n\n") == ""
+    let s = AppState.new("/tmp", "xai", "grok-4.7")
+    s.view.suggest_max = 64
+    s.view.suggest_temp = "0.2"
+    let (ask, req) = build_suggestion(s)
+    assert ask.no_tools
+    assert ask.max_output_tokens == 64
+    assert ask.temperature == "0.2"
+    assert ask.system_prompt == SUGGEST_SYSTEM
+    let payload = build_openai_payload(ask, req.view_of(), false)
+    assert payload.contains("\"max_tokens\":64")
+    assert payload.contains("\"temperature\":0.2")
+    assert payload.contains("\"stream\":false")
+    assert ask.system_prompt.contains("next prompt")
 }

@@ -84,6 +84,12 @@ pub fn shortcut_key(mut s: AppState, mut editor: LineEditor, k: Key) -> Key need
     let armed = s.view.esc_armed
     s.view.esc_armed = false
     match k {
+        .Run { line } => {
+            editor.text = line.clone()
+            editor.cursor = editor.text.len()
+            s.slash_menu_dismissed = true
+            return shortcut_key(mut s, mut editor, .Enter)
+        }
         .CtrlR => {
             if s.view.vim_all && s.view.editing.normal { return k.clone() }
             editor.text = "/resume"
@@ -210,27 +216,142 @@ pub fn approval_rows(s: AppState) -> Vec<str> {
     ["1. [y] Allow once", "2. [s] Allow $tool for this session", "3. [n] Deny", "   [p] Always allow $call in this project"]
 }
 
-// Grok's keybindings.toml, for the Ctrl keys: the key a user picked is turned
-// into the action's own key. Off unless [features] keybindings = true.
-pub fn key_remaps_from(pairs: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    for p in pairs {
-        let eq = p.find("=") catch { NotFound { .. } => continue }
-        let code: u64 = match p[0..eq] {
-            "copy_last_reply" => 15,
-            "stash_prompt" => 19,
-            "open_sessions" => 18,
-            "toggle_tasks" => 2,
-            "model_picker" => 16,
-            _ => 0,
+// Grok's keybindings.toml. A binding is "key action table"; off unless
+// [features] keybindings = true.
+pub fn key_name_of(k: Key) -> str {
+    match k {
+        .CtrlA => "ctrl+a", .CtrlB => "ctrl+b", .CtrlC => "ctrl+c", .CtrlD => "ctrl+d", .CtrlE => "ctrl+e",
+        .CtrlF => "ctrl+f", .CtrlG => "ctrl+g", .CtrlK => "ctrl+k", .CtrlL => "ctrl+l", .CtrlO => "ctrl+o",
+        .CtrlP => "ctrl+p", .CtrlR => "ctrl+r", .CtrlS => "ctrl+s", .CtrlT => "ctrl+t", .CtrlU => "ctrl+u",
+        .CtrlV => "ctrl+v", .CtrlW => "ctrl+w", .CtrlX => "ctrl+x",
+        .F2 => "f2",
+        .FKey { n } => "f$n",
+        .AltChar { ch } => "alt+$ch",
+        .Up => "up", .Down => "down", .Left => "left", .Right => "right",
+        .Home => "home", .End => "end", .PageUp => "pageup", .PageDown => "pagedown",
+        .Tab => "tab", .Enter => "enter",
+        .Char { ch } => ch.clone(),
+        _ => "",
+    }
+}
+
+fn action_key(action: str) -> Option<Key> {
+    let k: Key = match action {
+        "copy_last_reply" => .CtrlO,
+        "stash_prompt" => .CtrlS,
+        "open_sessions" => .CtrlR,
+        "toggle_tasks" => .CtrlG,
+        "open_settings" => .F2,
+        "model_picker" => .Run { line: "/model" },
+        "history_tree" => .Run { line: "/tree" },
+        "edit_prompt_external" => .Run { line: "/edit-prompt" },
+        "collapse" => .Left,
+        "expand" => .Right,
+        "toggle_fold" => .Char { ch: "e" },
+        "toggle_expand_all" => .Char { ch: "E" },
+        "expand_all_thinking" => .CtrlE,
+        "copy_block_content" => .Char { ch: "y" },
+        "copy_block_meta" => .Char { ch: "Y" },
+        "toggle_raw" => .Char { ch: "r" },
+        "add_to_chat" => .CtrlL,
+        "open_block_viewer" => .Enter,
+        "prev_turn" => .ShiftLeft,
+        "next_turn" => .ShiftRight,
+        "goto_top" => .Home,
+        "goto_bottom" => .End,
+        "half_page_up" => .PageUp,
+        "half_page_down" => .PageDown,
+        "select_prev" => .Up,
+        "select_next" => .Down,
+        "scroll_up" => .WheelUp,
+        "scroll_down" => .WheelDown,
+        _ => return .None,
+    }
+    .Some(k)
+}
+
+// The names of the default keys a rebound action gives up.
+fn default_names(action: str) -> str {
+    match action {
+        "toggle_tasks" => " ctrl+g ctrl+b ",
+        "collapse" => " left ",
+        "expand" => " right ",
+        _ => {
+            if action_key(action) is .Some(k) { " ${key_name_of(k)} " } else { "" }
         }
-        let rest = p[(eq + 1)..p.len()].clone()
-        let key = ascii_lower(rest.replace("\"", "").replace("[", "").replace("]", "").split(",")[0].trim())
-        if code == 0 || key.len() != 6 || !key.starts_with("ctrl+") { continue }
-        let letter = key.byte(5)
-        if letter >= 97 && letter <= 122 { out.push("${letter - 96}=$code") }
+    }
+}
+
+fn capital(letter: str) -> str {
+    let b = letter.byte(0)
+    if b < 97 || b > 122 { return letter.clone() }
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(b - 32)
+    out.to_str() catch { std.Malformed { .. } => letter.clone() }
+}
+
+// `ctrl+x`, `F6`, `["F7", "Alt+K"]` or `[]` from the file, as binding lines.
+pub fn binding_lines(table: str, action: str, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if action_key(action).is_none() { return out }
+    let keys = ascii_lower(value.replace("\"", "").replace("'", "").replace("[", "").replace("]", "").trim())
+    let shifted = value.replace("\"", "")
+    for part in keys.split(",") {
+        let key = part.trim().replace("shift+", "")
+        if key.is_empty() { continue }
+        let upper = shifted.contains("Shift+") && key.len() == 1
+        out.push("${if upper { capital(key) } else { key.clone() }} $action $table")
+    }
+    // The old keys stop doing it.
+    out.push("- $action $table")
+    out
+}
+
+pub fn apply_binds(binds: [str], keys: [Key], scrollback: bool) -> Vec<Key> {
+    let out: Vec<Key> = []
+    for key in keys {
+        let name = key_name_of(key)
+        let found = false
+        for b in binds {
+            let parts = b.split(" ")
+            if parts.len() < 3 || parts[0] != name || (parts[2] == "scrollback_focused" && !scrollback) { continue }
+            if action_key(parts[1]) is .Some(target) { out.push(target); found = true; break }
+        }
+        if found { continue }
+        for b in binds {
+            let parts = b.split(" ")
+            if parts.len() < 3 || parts[0] != "-" || (parts[2] == "scrollback_focused" && !scrollback) { continue }
+            if !name.is_empty() && default_names(parts[1]).contains(" $name ") { found = true; break }
+        }
+        if found { continue }
+        // An Alt chord nobody took is Esc followed by the letter.
+        if key is .AltChar { .. } {
+            out.push(.Escape)
+            out.push(.Char { ch: name[4..name.len()].clone() })
+            continue
+        }
+        out.push(key.clone())
     }
     out
+}
+
+// `!command` runs in the shell and `#note` is remembered, without a model turn.
+pub fn direct_line(line: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.provider != "xai" && s.provider != "grok" { return .None }
+    if line.starts_with("!") && !line[1..line.len()].trim().is_empty() {
+        let command = line[1..line.len()].trim().clone()
+        let call = ToolCall { id: "shell", name: "bash", command: command.clone() }
+        let boxed = if s.sandbox.name.is_empty() || s.sandbox.name == "off" { command.clone() } else { sandboxed_command(s.sandbox, command) }
+        let done = if s.interactive { tool_bash_movable(s, call, boxed) } else { tool_bash(s.cwd, boxed) }
+        let _ = s.add_message(.User, "I ran this in the shell:\n$$ $command\n${done.output}")
+        return .Some(done.output.clone())
+    }
+    if line.starts_with("#") && !line[1..line.len()].trim().is_empty() && memory_enabled(s) {
+        let saved = remember(s.home, s.cwd, line[1..line.len()].trim().clone(), false)
+        let _ = s.add_message(.System, saved)
+        return .Some(saved)
+    }
+    .None
 }
 
 // The shell tool in the interactive screen: Ctrl+B leaves the command running as a

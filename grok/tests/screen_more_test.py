@@ -27,8 +27,15 @@ def main():
             f.write("def f():\n    return 1\n")
         with open(f"{work}/zebra.txt", "w") as f:
             f.write("z\n")
+        os.makedirs(f"{home}/.blood-grok")
+        with open(f"{home}/.blood-grok/pager.toml", "w") as f:
+            f.write("[scrollback.blocks.edit]\ndual_line_numbers = true\n")
+        os.makedirs(f"{home}/bin")
+        with open(f"{home}/bin/pbcopy", "w") as f:
+            f.write(f"#!/bin/sh\ncat > {home}/clipboard\n")
+        os.chmod(f"{home}/bin/pbcopy", 0o755)
         argv = [BIN, "--provider", "xai", "--api-key", "k", "--base-url", f"http://127.0.0.1:{server.server_port}/v1"]
-        env = {"HOME": home, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "COLORTERM": "truecolor"}
+        env = {"HOME": home, "PATH": f"{home}/bin:/usr/bin:/bin", "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         t = vt.Term(argv, env, work)
         raw = []
         feed = t.screen.feed
@@ -52,7 +59,7 @@ def main():
         check("the permission card lists the choices", all(w in s for w in ("Permission needed: edit", "1. [y] Allow once", "3. [n] Deny", "Always allow")), s)
         s = see("\r", 5)
         check("Enter takes the first choice", open(f"{work}/code.py").read() == "def f():\n    return 2\n", s)
-        check("an edit draws as a numbered diff", "2 -     return 1" in s and "2 +     return 2" in s, s)
+        check("an edit draws as a diff with two number columns", "2      -     return 1" in s and "     2 +     return 2" in s, s)
         data = "".join(raw)
         check("code is highlighted", "38;2;187;154;247mdef" in data and "38;2;158;206;106m\"x\"" in data and "38;2;81;89;125m# why" in data, "")
         check("Markdown headings, marks and tables are styled", "Title" in s and "# Title" not in s and "**" not in s and "a │ b" in s and "─┼─" in s, s)
@@ -122,6 +129,46 @@ def main():
         see("again\r", 1.5)
         s = see("\x03", 4)
         check("Ctrl+C stops a running command", "stopped it" in s or "cancel" in s.lower(), s)
+        # ! runs a shell command without the model
+        s = see("!echo shell-$((6*7))\r", 3)
+        check("! runs a command in the shell", "shell-42" in s, s)
+        # drag part of a line
+        y = row_of(s, "shell-42")
+        x = s.split("\n")[y - 1].index("shell-42") + 1
+        s = see(f"\x1b[<0;{x};{y}M\x1b[<32;{x + 4};{y}M\x1b[<0;{x + 4};{y}m", 1.2)
+        check("a drag within a line copies", "copied" in s.lower(), s)
+        check("and copies only the dragged part", open(f"{home}/clipboard").read() == "shell", s)
+        # Esc does not cancel a turn
+        replies[:] = [("bash", {"command": "sleep 3; echo slept"}), "finished anyway"]
+        see("wait\r", .5)
+        s = see("\x1b", 6)
+        check("Esc does not cancel a turn", "finished anyway" in s, s)
+        # prompt suggestions: ghost text after a turn, Tab or Right takes it
+        see("/vim-mode off\r", 1.2)
+        suggest_replies[:] = ['"run the tests again"']
+        replies[:] = ["All set."]
+        see("say hi\r", 4)
+        s = see("", 1.5)
+        check("a next-prompt suggestion shows as ghost text", "run the tests again" in s and "Build anything" not in s, s)
+        s = see("\t", .8)
+        check("Tab takes the suggestion into the prompt", "❯ run the tests again" in s, s)
+        see("\x15", .5)
+        suggest_replies[:] = ["check the diff"]
+        replies[:] = ["Done."]
+        see("say hi again\r", 4)
+        s = see("", 1.5)
+        check("a new suggestion replaces the old one", "check the diff" in s, s)
+        s = see("\x1b[C", .8)
+        check("Right takes the suggestion too", "❯ check the diff" in s, s)
+        see("\x15", .5)
+        suggest_replies[:] = ["try the server"]
+        replies[:] = ["Okay."]
+        see("one more\r", 4)
+        s = see("", 1.5)
+        check("a third suggestion shows", "try the server" in s, s)
+        s = see("x", .6)
+        check("typing dismisses the suggestion", "try the server" not in s and "❯ x" in s, s)
+        see("\x15", .5)
         see("/quit\r", 1.5)
         t.close()
     print(f"{len(failed)} failed")

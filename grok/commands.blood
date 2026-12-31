@@ -30,7 +30,7 @@ pub fn copy_to_clipboard(text: str) -> str needs { std.sys.Process } {
     let _ = child.write_all(std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => () }
     child.close_stdin()
     let exit = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
-    if exit is .Code(0) { "Copied the last reply." } else { "Could not copy to the clipboard." }
+    if exit is .Code(0) { "Copied to the clipboard." } else { "Could not copy to the clipboard." }
 }
 
 fn trust_path(agent_dir: str) -> str {

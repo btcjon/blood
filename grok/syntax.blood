@@ -279,7 +279,7 @@ pub fn markdown_lines(text: str, width: u64, look: Look, color: bool) -> Vec<str
 }
 
 // An edit as numbered removed and added lines, highlighted for the file's language.
-pub fn diff_lines(path: str, old: str, new: str, at: u64, width: u64, look: Look, color: bool) -> Vec<str> {
+pub fn diff_lines(path: str, old: str, new: str, at: u64, width: u64, look: Look, color: bool, dual: bool = false) -> Vec<str> {
     let out: Vec<str> = []
     let lang = lang_of(path)
     let a = old.lines()
@@ -288,17 +288,26 @@ pub fn diff_lines(path: str, old: str, new: str, at: u64, width: u64, look: Look
     while head < a.len() && head < b.len() && a[head] == b[head] { head += 1 }
     let tail: u64 = 0
     while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
-    for i in 0..head { out.push(diff_row(at + i, " ", a[i], lang, "", width, look, color)) }
-    for i in head..(a.len() - tail) { out.push(diff_row(at + i, "-", a[i], lang, look.del_bg, width, look, color)) }
-    for i in head..(b.len() - tail) { out.push(diff_row(at + i, "+", b[i], lang, look.add_bg, width, look, color)) }
-    for i in (b.len() - tail)..b.len() { out.push(diff_row(at + i, " ", b[i], lang, "", width, look, color)) }
+    for i in 0..head { out.push(diff_row(numbers(at + i, at + i, dual), " ", a[i], lang, "", width, look, color)) }
+    for i in head..(a.len() - tail) { out.push(diff_row(numbers(at + i, 0, dual), "-", a[i], lang, look.del_bg, width, look, color)) }
+    for i in head..(b.len() - tail) { out.push(diff_row(numbers(if dual { 0 } else { at + i }, at + i, dual), "+", b[i], lang, look.add_bg, width, look, color)) }
+    for i in (b.len() - tail)..b.len() { out.push(diff_row(numbers(a.len() + i - b.len() + at, at + i, dual), " ", b[i], lang, "", width, look, color)) }
     out
 }
 
-fn diff_row(number: u64, sign: str, line: str, lang: str, back: str, width: u64, look: Look, color: bool) -> str {
-    let num = "$number"
-    let gutter = "${repeat_str(" ", 4 - std.num.min(4, visible_len(num)))}$num $sign "
-    let room = if width > 12 { width - 8 } else { 8 }
+fn column(n: u64) -> str {
+    let num = if n == 0 { "" } else { "$n" }
+    "${repeat_str(" ", 4 - std.num.min(4, visible_len(num)))}$num"
+}
+
+// The old line number, and the new one too in two-column mode.
+fn numbers(old: u64, new: u64, dual: bool) -> str {
+    if dual { "${column(old)} ${column(new)}" } else { column(if old > 0 { old } else { new }) }
+}
+
+fn diff_row(num: str, sign: str, line: str, lang: str, back: str, width: u64, look: Look, color: bool) -> str {
+    let gutter = "$num $sign "
+    let room = if width > 12 + num.len() { width - 4 - num.len() } else { 8 }
     let cut = truncate_text(line, room)
     if !color { return "$gutter$cut" }
     let fill = repeat_str(" ", room - std.num.min(room, visible_len(cut)))

@@ -1132,6 +1132,8 @@ pub fn process_input(
         let reply = dispatch_slash(cmd, mut s)
         let _ = s.add_message(.System, reply)
         return reply
+    } else if !s.verbatim && direct_line(trimmed, mut s) is .Some(done) {
+        return done
     }
 
     prepare_turn(mut s)
@@ -1455,7 +1457,7 @@ pub fn stream_turn_in_tty(
                 if got_data {
                     let keys = decode_keys(read_bytes.view_of())
                     let key_dirty = false
-                    for raw_key in keys {
+                    for raw_key in apply_binds(s.view.binds.view_of(), keys.view_of(), s.view.focus) {
                         let k = pointer(mut s, mut editor, raw_key)
                         if k == .CtrlO {
                             // Send now: stop this turn and run what was typed next.
@@ -1533,7 +1535,11 @@ pub fn stream_turn_in_tty(
                                 }
                                 key_dirty = true
                             }
-                            .CtrlC | .Escape => {
+                            .Escape => {
+                                s.status_text = "● Press Ctrl+C to cancel the turn"
+                                key_dirty = true
+                            }
+                            .CtrlC => {
                                 cancel_flag.store(true, .Release)
                                 s.status_text = "● cancelling"
                                 key_dirty = true
@@ -1765,10 +1771,10 @@ pub fn run_tool_with_approval_tty(
         }
     }
     if !call_needs_approval(s, tc) || extra_allows(s, tc) {
-        return run_tool(s, tc)
+        return run_shown(tc, mut s, editor, use_color)
     }
     match s.approval_policy {
-        .AllowAll => run_tool(s, tc),
+        .AllowAll => run_shown(tc, mut s, editor, use_color),
         .DenyMutating => ToolResult {
             tool_call_id: tc.id.clone(),
             name: tc.name.clone(),
@@ -1777,13 +1783,13 @@ pub fn run_tool_with_approval_tty(
         },
         .Ask => {
             if is_session_approved(s, tc.name) {
-                return run_tool(s, tc)
+                return run_shown(tc, mut s, editor, use_color)
             }
             match prompt_tool_approval(tc, mut s, editor, use_color) {
-                .AllowOnce => run_tool(s, tc),
+                .AllowOnce => run_shown(tc, mut s, editor, use_color),
                 .AllowSession => {
                     approve_for_session(mut s, tc.name)
-                    run_tool(s, tc)
+                    run_shown(tc, mut s, editor, use_color)
                 }
                 .Deny => ToolResult {
                     tool_call_id: tc.id.clone(),
@@ -1794,6 +1800,21 @@ pub fn run_tool_with_approval_tty(
             }
         }
     }
+}
+
+// Draws what is about to run before running it: a long command must not leave the
+// permission card or a stale screen in front of the user.
+fn run_shown(
+    tc: ToolCall,
+    mut s: AppState,
+    editor: LineEditor,
+    use_color: bool,
+) -> ToolResult needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Process, std.os.Libc, StdioProcSys } {
+    s.status_text = if tc.name == "bash" { "● running · Ctrl+B background · Ctrl+C stop" } else { "● running ${tc.name}" }
+    let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+        std.sys.IoError { .. } => ()
+    }
+    run_tool(s, tc)
 }
 
 pub fn process_input_local_only(trimmed: str, mut s: AppState) -> str needs { std.sys.Stdio, std.os.Libc, std.sys.Env, StdioProcSys, std.sys.Fs, std.sys.Process } {
@@ -2593,7 +2614,19 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
     s.status_line = status_line_text(s)
     write_stdout(render_viewport_frame(s, editor, use_color))?
 
+    let suggest_gen: u64 = 0
+    let suggest_wait: u64 = 0
     while s.running {
+        // A finished prompt suggestion shows as ghost text in the empty prompt.
+        if suggest_wait > 0 && suggestion_done(s, suggest_wait) {
+            let gen = suggest_wait
+            suggest_wait = 0
+            let text = take_suggestion(s, gen)
+            if gen == suggest_gen && s.view.suggestions && editor.text.is_empty() && !s.view.focus && s.view.overlay.is_empty() {
+                s.view.suggestion = text
+                write_stdout(render_viewport_frame(s, editor, use_color))?
+            }
+        }
         let read_bytes: Vec<u8> = []
         let got_data = false
         match read_tty_poll(100i32) {
@@ -2622,7 +2655,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
             }
             continue
         }
-        let keys = decode_keys(remap_key_bytes(s.key_remaps.view_of(), read_bytes.view_of()).view_of())
+        let keys = apply_binds(s.view.binds.view_of(), decode_keys(remap_key_bytes(s.key_remaps.view_of(), read_bytes.view_of()).view_of()).view_of(), s.view.focus)
         for raw_key in keys {
             let pointed = pointer(mut s, mut editor, raw_key)
             let k = shortcut_key(mut s, mut editor, pointed)
@@ -2634,6 +2667,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                         s.thinking_picker_idx = 0
                     } else {
                         editor.insert(ch)
+                        s.view.suggestion = ""
                         s.slash_menu_dismissed = false
                         s.slash_menu_idx = 0
                     }
@@ -2660,7 +2694,15 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                     s.slash_menu_idx = 0
                 }
                 .Left => editor.move_left(),
-                .Right => editor.move_right(),
+                .Right => {
+                    if editor.text.is_empty() && !s.view.suggestion.is_empty() && s.view.overlay.is_empty() {
+                        editor.text = s.view.suggestion.clone()
+                        editor.cursor = editor.text.len()
+                        s.view.suggestion = ""
+                    } else {
+                        editor.move_right()
+                    }
+                }
                 .Home | .CtrlA => editor.move_home(),
                 .End | .CtrlE => editor.move_end(),
                 .CtrlU => {
@@ -2746,6 +2788,10 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                     } else if autocomplete_slash(editor.text) is .Some(comp) {
                         editor.text = comp
                         editor.cursor = editor.text.len()
+                    } else if editor.text.is_empty() && !s.view.suggestion.is_empty() && !s.view.vim_all && s.view.overlay.is_empty() {
+                        editor.text = s.view.suggestion.clone()
+                        editor.cursor = editor.text.len()
+                        s.view.suggestion = ""
                     }
                 }
                 .ShiftTab => cycle_mode(mut s),
@@ -2835,6 +2881,10 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                         s.picker_items.clear()
                         s.picker_idx = 0
                     } else {
+                        s.view.suggestion = ""
+                        suggest_gen += 1
+                        if suggest_wait > 0 { cleanup_suggestion(s, suggest_wait) }
+                        suggest_wait = 0
                         let submitted = editor.text.clone()
                         if slash_popup_active(s, editor) {
                             let items = filtered_slash_items(editor.text, s.skills.view_of(), s.prompt_templates.view_of())
@@ -2920,6 +2970,8 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                                     let _ = s.add_message(.System, em)
                                 }
                             }
+                        } else if direct_line(submitted.trim().clone(), mut s) is .Some(_) {
+                            s.status_text = "ready"
                         } else if !submitted.trim().is_empty() {
                             if pi_hosts_extensions(s) {
                                 run_pi_host_turn_in_tty(submitted, mut s, editor, use_color)?
@@ -2940,6 +2992,13 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                             if !s.no_session && !session_path.is_empty() {
                                 let cur_path = default_session_path(s.home, s.cwd, s.session_id, s.session_dir)
                                 let _ = save_session(cur_path, s) catch { std.sys.IoError { .. } => () }
+                            }
+                            // Ask for the next prompt in the background; the loop shows it when it lands.
+                            if s.view.suggestions && editor.text.is_empty() && s.has_api_key && !s.offline && s.stream_cmd.is_empty() && s.provider != "codex" && !pi_hosts_extensions(s) {
+                                if suggest_wait > 0 { cleanup_suggestion(s, suggest_wait) }
+                                suggest_gen += 1
+                                suggest_wait = 0
+                                if start_suggestion(s, suggest_gen) { suggest_wait = suggest_gen }
                             }
                         }
                     }
@@ -2963,6 +3022,8 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                         s.picker_idx = 0
                     } else if slash_popup_active(s, editor) {
                         s.slash_menu_dismissed = true
+                    } else if !s.view.suggestion.is_empty() {
+                        s.view.suggestion = ""
                     }
                 }
                 _ => ()

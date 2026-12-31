@@ -15,7 +15,24 @@ pub struct View {
     pub editing: Vim = Vim {},
     pub timestamps: bool = true,
     pub multiline: bool = false,   // Enter adds a line, Alt+Enter sends
+    pub suggestions: bool = true,  // next-prompt ghost text after a turn
+    pub suggest_max: u64 = 64,     // visible tokens for the suggestion call
+    pub suggest_temp: str = "0.2", // sampling temperature for it
+    pub suggestion: str = "",      // the ghost text shown in the empty prompt
     pub truecolor: bool = false,
+    pub binds: Vec<str> = [],      // from keybindings.toml
+    pub raw: Vec<u64> = [],        // replies shown as plain Markdown
+    pub press_col: u64 = 0,
+    pub drag_col: u64 = 0,
+    pub tab_width: u64 = 4,
+    pub vpad: u64 = 0,
+    pub hpad_right: u64 = 0,
+    pub follow_mark: bool = true,
+    pub expand_mark: str = "›",
+    pub last_line: bool = false,
+    pub dual_numbers: bool = false,
+    pub show_prefix: bool = true,
+    pub shell_header: bool = false,
     pub press_row: u64 = 0,        // mouse button held since this screen row (1-based)
     pub drag_row: u64 = 0,
     pub hover_row: u64 = 0,
@@ -67,16 +84,66 @@ fn time_of(v: View, id: u64) -> str {
     ""
 }
 
+pub fn has_id(ids: [u64], id: u64) -> bool {
+    for i in 0..ids.len() { if ids[i] == id { return true } }
+    false
+}
+
+// Display columns [from, to] of a plain line as (before, inside, after).
+pub fn split_columns(line: str, from: u64, to: u64) -> (str, str, str) {
+    let col: u64 = 1
+    let i: u64 = 0
+    let a: u64 = line.len()
+    let b: u64 = line.len()
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        if col >= from && a == line.len() { a = i }
+        if col > to && b == line.len() { b = i }
+        col += visible_len(line[i..(i + d.len)])
+        i += d.len
+    }
+    if a > b { a = b }
+    (line[0..a].clone(), line[a..b].clone(), line[b..line.len()].clone())
+}
+
+// The dragged span on one screen row, in columns; (0, 0) when the row is outside it.
+pub fn drag_span(v: View, row: u64, cols: u64) -> (u64, u64) {
+    if v.press_row == 0 || (v.press_row == v.drag_row && v.press_col == v.drag_col) { return (0, 0) }
+    let forward = v.drag_row > v.press_row || (v.drag_row == v.press_row && v.drag_col >= v.press_col)
+    let (r1, c1) = if forward { (v.press_row, v.press_col) } else { (v.drag_row, v.drag_col) }
+    let (r2, c2) = if forward { (v.drag_row, v.drag_col) } else { (v.press_row, v.press_col) }
+    if row < r1 || row > r2 { return (0, 0) }
+    (if row == r1 { c1 } else { 1 }, if row == r2 { c2 } else { cols })
+}
+
 fn first_line(s: str) -> str {
     for l in s.lines() { return l.trim().clone() }
     ""
 }
 
-fn call_label(tc: ToolCall) -> str {
+// The verb for a call that has no result yet.
+fn pending_label(label: str) -> str {
+    for (done, doing) in [("Ran ", "Running "), ("Read ", "Reading "), ("Created ", "Creating "), ("Edited ", "Editing "), ("Listed ", "Listing "), ("Searched ", "Searching "), ("Fetched ", "Fetching "), ("Used ", "Using "), ("Updated ", "Updating ")] {
+        if label.starts_with(done) { return "$doing${label[done.len()..label.len()]}" }
+    }
+    label.clone()
+}
+
+// Paths inside the working folder are shown from it.
+fn from_here(call: ToolCall, cwd: str) -> ToolCall {
+    let out = call.clone()
+    let root = "$cwd/"
+    if !cwd.is_empty() && out.path.starts_with(root) { out.path = out.path[root.len()..out.path.len()].clone() }
+    out
+}
+
+fn call_label(tc: ToolCall, shell: bool = false) -> str {
     let detail = ""
     if let_json(tc.args_json, "description") != "" { detail = let_json(tc.args_json, "description") }
     match tc.name {
-        "bash" | "background_bash" => "Ran ${if detail.is_empty() { first_line(tc.command) } else { detail }}",
+        "bash" | "background_bash" => {
+            if shell { "$$ ${first_line(tc.command)}" } else { "Ran ${if detail.is_empty() { first_line(tc.command) } else { detail }}" }
+        }
         "read" => "Read ${tc.path}",
         "write" => "Created ${tc.path}",
         "edit" => "Edited ${tc.path}",
@@ -164,7 +231,9 @@ fn call_lines(tc: ToolCall, result: str, failed: bool, s: AppState, color: bool,
     let pad = pad_of(s.view)
     let out: Vec<str> = []
     let mark = if s.view.bullet.is_empty() { "" } else { "${s.view.bullet} " }
-    out.push("$pad${style_text("$mark${truncate_text(call_label(tc), width)}", if failed { p.err } else { p.tool }, color)}")
+    let label = call_label(tc, s.view.shell_header)
+    if result.is_empty() && !failed { label = pending_label(label) }
+    out.push("$pad${style_text("$mark${truncate_text(label, width)}", if failed { p.err } else { p.tool }, color)}")
     if tc.name == "edit" && !failed && (!tc.old_text.is_empty() || !tc.new_text.is_empty()) {
         let at: u64 = 1
         let indent: u64 = 0
@@ -176,7 +245,7 @@ fn call_lines(tc: ToolCall, result: str, failed: bool, s: AppState, color: bool,
             indent = std.num.parse_u64(words[4]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
         }
         let lead = repeat_str(" ", indent)
-        for l in diff_lines(tc.path, "$lead${tc.old_text}", "$lead${tc.new_text}", at, width + 4, look_for(s.theme, s.view.truecolor), color) { out.push("$pad  $l") }
+        for l in diff_lines(tc.path, "$lead${tc.old_text}", "$lead${tc.new_text}", at, width + 4, look_for(s.theme, s.view.truecolor), color, s.view.dual_numbers) { out.push("$pad  $l") }
         return out
     }
     let lines = result.lines()
@@ -209,10 +278,14 @@ fn flush_group(mut out: Vec<Entry>, calls: [ToolCall], results: [str], failures:
         }
     } else if calls.len() == 1 {
         let mark = if s.view.bullet.is_empty() { "" } else { "${s.view.bullet} " }
-        lines.push("$pad${style_text("$mark${truncate_text(call_label(calls[0]), width)}", if failed { p.err } else { p.muted }, color)}")
+        let label = call_label(calls[0], s.view.shell_header)
+        if results[0].is_empty() && !failed { label = pending_label(label) }
+        lines.push("$pad${style_text("$mark${truncate_text(label, width)}", if failed { p.err } else { p.muted }, color)}")
         if failed { lines.push("$pad  ${style_text(truncate_text(first_line(results[0]), width), p.err, color)}") }
+        if !s.view.expand_mark.is_empty() { lines[0] = "${lines[0]} ${style_text(s.view.expand_mark, p.muted, color)}" }
     } else {
-        lines.push("$pad${style_text(truncate_text("◈ ${group_summary(calls)}${if failed { " (some failed)" } else { "" }}", width), if failed { p.err } else { p.muted }, color)}")
+        let more = if s.view.expand_mark.is_empty() { "" } else { " ${s.view.expand_mark}" }
+        lines.push("$pad${style_text(truncate_text("◈ ${group_summary(calls)}${if failed { " (some failed)" } else { "" }}$more", width), if failed { p.err } else { p.muted }, color)}")
     }
     out.push(Entry { id: group_id, kind: "tools", lines, copy: full.clone(), full: full.clone() })
 }
@@ -222,7 +295,7 @@ pub fn build_entries(s: AppState, color: bool, cols: u64) -> Vec<Entry> {
     let v = s.view
     let look = look_for(s.theme, s.view.truecolor)
     let pad = pad_of(v)
-    let width = if cols > 30 { cols - 2 * visible_len(pad) - 10 } else { 20 }
+    let width = if cols > 30 + v.hpad_right { cols - 2 * visible_len(pad) - 10 - v.hpad_right } else { 20 }
     let out: Vec<Entry> = []
     let calls: Vec<ToolCall> = []
     let results: Vec<str> = []
@@ -264,7 +337,7 @@ pub fn build_entries(s: AppState, color: bool, cols: u64) -> Vec<Entry> {
             let all = wrapped(m.content, width)
             let shown = if all.len() > 6 && !is_open(v, m.id) { 3 } else { all.len() }
             for i in 0..shown {
-                let head = if i == 0 { style_text("❯ ", "$BOLD${p.user}", color) } else { "  " }
+                let head = if i == 0 && v.show_prefix { style_text("❯ ", "$BOLD${p.user}", color) } else { "  " }
                 let line = "$pad$head${style_text(all[i], p.user, color)}"
                 lines.push(if i == 0 { with_time(line, time_of(v, m.id), cols, p, color) } else { line })
             }
@@ -282,7 +355,8 @@ pub fn build_entries(s: AppState, color: bool, cols: u64) -> Vec<Entry> {
             }
             if !m.content.is_empty() {
                 let lines: Vec<str> = []
-                for l in markdown_lines(m.content, width, look, color) {
+                let rendered = if has_id(v.raw.view_of(), m.id) { wrapped(m.content, width) } else { markdown_lines(m.content, width, look, color) }
+                for l in rendered {
                     let line = "$pad${style_text(l, look.text, color)}"
                     lines.push(if lines.is_empty() { with_time(line, time_of(v, m.id), cols, p, color) } else { line })
                 }
@@ -292,7 +366,7 @@ pub fn build_entries(s: AppState, color: bool, cols: u64) -> Vec<Entry> {
             if asked.is_empty() && m.tool_call is .Some(one) { asked.push(one.clone()) }
             for tc in asked {
                 if calls.is_empty() { group_id = m.id * 1000000 }
-                calls.push(tc.clone())
+                calls.push(from_here(tc, s.cwd))
                 results.push("")
                 failures.push(false)
             }
@@ -574,15 +648,18 @@ pub fn view_frame(s: AppState, editor: LineEditor, popup: [str], use_color: bool
     let first = if cur_row >= shown { cur_row + 1 - shown } else { 0 }
 
     let top: Vec<str> = [location_row(s, cols, use_color)]
+    for _ in 0..v.vpad { top.push("") }
     for l in pane_lines(s, cols, use_color) { top.push(l.clone()) }
     if !v.compact { top.push("") }
 
     let entries = build_entries(s, use_color, cols)
+    let tail_rule = ""
     let body: Vec<str> = []
     let sel_start: u64 = 0
     let sel_end: u64 = 0
     let owners: Vec<u64> = []
     let heads: Vec<(u64, str)> = [] // where each prompt starts, and its first line
+    if v.last_line && !entries.is_empty() { tail_rule = style_text(repeat_str("─", cols - 2), p.border, use_color) }
     if entries.is_empty() {
         for l in welcome_lines(s, cols, use_color) { body.push(l.clone()); owners.push(0) }
     }
@@ -611,6 +688,7 @@ pub fn view_frame(s: AppState, editor: LineEditor, popup: [str], use_color: bool
         }
     }
 
+    if !tail_rule.is_empty() { body.push(" $tail_rule"); owners.push(0) }
     let bottom: Vec<str> = []
     for q in s.steer_queue { bottom.push(style_text(truncate_text("  queued  $q", cols), p.muted, use_color)) }
     for q in s.follow_queue { bottom.push(style_text(truncate_text("  queued after  $q", cols), p.muted, use_color)) }
@@ -665,6 +743,10 @@ pub fn view_frame(s: AppState, editor: LineEditor, popup: [str], use_color: bool
                 let bar = if k >= thumb_at && k < thumb_at + thumb { "┃" } else { "│" }
                 line = "$line\x1b[0m\x1b[K\x1b[${cols}G${style_text(bar, p.border, use_color)}"
             }
+            if v.follow_mark && k + 1 == room && start + room < total {
+                line = "$line\x1b[0m\x1b[${cols / 2}G${style_text("▼", p.muted, use_color)}"
+                if v.scrollbar { line = "$line\x1b[${cols}G${style_text("│", p.border, use_color)}" }
+            }
             screen.push(line)
         }
     }
@@ -672,11 +754,14 @@ pub fn view_frame(s: AppState, editor: LineEditor, popup: [str], use_color: bool
     hits.prompt_row = screen.len() + 1
 
     let frame = "$CURSOR_HIDE\x1b[H"
-    let low = std.num.min(v.press_row, v.drag_row)
-    let high = std.num.max(v.press_row, v.drag_row)
     for k in 0..screen.len() {
         let plain = strip_ansi(screen[k])
-        let line = if low > 0 && low != high && k + 1 >= low && k + 1 <= high { "\x1b[7m$plain\x1b[27m" } else { screen[k].clone() }
+        let (from, to) = drag_span(v, k + 1, cols)
+        let line = screen[k].replace("\t", repeat_str(" ", v.tab_width))
+        if from > 0 {
+            let (before, inside, after) = split_columns(plain, from, to)
+            line = "$before\x1b[7m$inside\x1b[27m$after"
+        }
         hits.plain.push(plain)
         // A line with a scrollbar has already cleared its tail.
         frame.push(if line.contains("\x1b[${cols}G") { "$line\r\n" } else { "$line\x1b[K\r\n" })
@@ -696,8 +781,11 @@ pub fn view_frame(s: AppState, editor: LineEditor, popup: [str], use_color: bool
             if n >= skip && n < skip + text_cap { visible.push_scalar(ch) }
             n += 1
         }
-        let mark = if i == 0 { style_text("❯ ", "$BOLD${p.accent}", use_color) } else { style_text("· ", p.muted, use_color) }
-        let hint = if editor.text.is_empty() && i == 0 { style_text("Build anything", p.muted, use_color) } else { visible.clone() }
+        let mark = if i == 0 { style_text(if v.show_prefix { "❯ " } else { "  " }, "$BOLD${p.accent}", use_color) } else { style_text("· ", p.muted, use_color) }
+        let ghost = if editor.text.is_empty() && i == 0 && !v.suggestion.is_empty() && v.overlay.is_empty() {
+            style_text(truncate_text(v.suggestion, if text_cap > 1 { text_cap } else { 1 }), p.muted, use_color)
+        } else { "" }
+        let hint = if editor.text.is_empty() && i == 0 { if !ghost.is_empty() { ghost } else { style_text("Build anything", p.muted, use_color) } } else { visible.clone() }
         let fill = repeat_str(" ", if box_w > visible_len(hint) + 6 { box_w - visible_len(hint) - 6 } else { 0 })
         frame.push("$margin$edge $mark$hint$fill $edge\x1b[K\r\n")
         if i == cur_row {

@@ -161,14 +161,28 @@ fn vim_key(mut s: AppState, mut editor: LineEditor, k: Key) -> bool {
     }
 }
 
-// Rows of a drag, as text for the clipboard: borders and the scrollbar are left out.
-fn dragged_text(hits: Hits, low: u64, high: u64) -> str {
+// The dragged span as text for the clipboard: borders and the scrollbar are left out.
+fn dragged_text(hits: Hits, v: View, cols: u64) -> str {
     let out: Vec<str> = []
     for k in 0..hits.plain.len() {
-        if k + 1 < low || k + 1 > high { continue }
-        out.push(hits.plain[k].replace("│", "").replace("┃", "").trim_end().clone())
+        let (from, to) = drag_span(v, k + 1, cols)
+        if from == 0 { continue }
+        let (_, inside, _) = split_columns(hits.plain[k], from, to)
+        out.push(inside.replace("│", "").replace("┃", "").trim_end().clone())
     }
     std.text.join(out, "\n").trim().clone()
+}
+
+// What `Y` copies: the commands and paths behind an entry.
+fn entry_meta(s: AppState, id: u64) -> str {
+    let out: Vec<str> = []
+    for m in s.messages {
+        if m.id != id && m.id * 1000000 != id { continue }
+        for tc in m.tool_calls {
+            out.push(if tc.command.is_empty() { tc.path.clone() } else { tc.command.clone() })
+        }
+    }
+    std.text.join(out, "\n")
 }
 
 // Clicks, drags and hovering. A click on a window row becomes Enter on that row.
@@ -187,20 +201,25 @@ pub fn pointer(mut s: AppState, mut editor: LineEditor, k: Key) -> Key needs { s
         _ => return k.clone(),
     }
     if button == 35 { s.view.hover_row = y; return .Unknown }
-    if button == 32 { s.view.drag_row = y; return .Unknown }
+    if button == 32 { s.view.drag_row = y; s.view.drag_col = x; return .Unknown }
     if button != 0 { return .Unknown }
     if !release {
         s.view.press_row = y
         s.view.drag_row = y
+        s.view.press_col = x
+        s.view.drag_col = x
         return .Unknown
     }
     let from = s.view.press_row
+    if from == 0 { return .Unknown }
+    s.view.drag_row = y
+    s.view.drag_col = x
+    let held = s.view.clone()
     s.view.press_row = 0
     s.view.drag_row = 0
-    if from == 0 { return .Unknown }
     let (_, hits) = view_frame(s, editor, [], false)
-    if from != y {
-        let text = dragged_text(hits, std.num.min(from, y), std.num.max(from, y))
+    if from != y || held.press_col != x {
+        let text = dragged_text(hits, held, if s.term_width >= 20 { s.term_width } else { 80 })
         if !text.is_empty() { s.status_text = copy_to_clipboard(text) }
         return .Unknown
     }
@@ -354,6 +373,17 @@ pub fn view_key(mut s: AppState, mut editor: LineEditor, k: Key) -> bool needs {
                 s.view.all_open = !s.view.all_open
             } else if ch == "y" {
                 s.status_text = copy_to_clipboard(entries[s.view.selected].copy)
+            } else if ch == "Y" {
+                let meta = entry_meta(s, id)
+                s.status_text = if meta.is_empty() { "nothing to copy" } else { copy_to_clipboard(meta) }
+            } else if ch == "r" {
+                if has_id(s.view.raw.view_of(), id) {
+                    let kept: Vec<u64> = []
+                    for other in s.view.raw { if other != id { kept.push(other) } }
+                    s.view.raw = kept
+                } else {
+                    s.view.raw.push(id)
+                }
             } else if ch == " " || (s.view.vim && ch == "i") {
                 s.view.focus = false
             } else if s.view.vim && ch == "j" {
@@ -464,6 +494,9 @@ pub fn load_view_settings(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     let depth = std.sys.Env.var_non_empty("COLORTERM") ?? ""
     s.view.truecolor = depth == "truecolor" || depth == "24bit"
     let remaps_on = std.sys.Env.var_non_empty("GROK_KEYBINDINGS") is .Some(_)
+    let env_suggest = std.sys.Env.var_non_empty("GROK_PROMPT_SUGGESTIONS") ?? ""
+    let env_suggest_low = ascii_lower(env_suggest.trim())
+    if env_suggest_low == "0" || env_suggest_low == "false" || env_suggest_low == "off" || env_suggest_low == "no" { s.view.suggestions = false }
     for path in ["${grok_home(s.home)}/config.toml", "${state_dir(s.home)}/config.toml"] {
         for e in parse_toml(read_or_empty(path)) {
             if e.table == "features" && e.key == "keybindings" { remaps_on = e.value.trim() == "true" }
@@ -471,9 +504,9 @@ pub fn load_view_settings(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     }
     if remaps_on {
         for path in ["${grok_home(s.home)}/keybindings.toml", "${state_dir(s.home)}/keybindings.toml"] {
-            let pairs: Vec<str> = []
-            for e in parse_toml(read_or_empty(path)) { pairs.push("${e.key}=${e.value}") }
-            for r in key_remaps_from(pairs.view_of()) { s.key_remaps.push(r.clone()) }
+            for e in parse_toml(read_or_empty(path)) {
+                for line in binding_lines(e.table, e.key, e.value) { s.view.binds.push(line.clone()) }
+            }
         }
     }
     for path in ["${grok_home(s.home)}/config.toml", "${state_dir(s.home)}/config.toml", "${grok_home(s.home)}/pager.toml", "${state_dir(s.home)}/pager.toml"] {
@@ -489,8 +522,25 @@ pub fn load_view_settings(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
             }
             if e.table == "scrollback.scrollbar" && e.key == "enabled" { s.view.scrollbar = flag ?? s.view.scrollbar }
             if e.table == "scrollback.display" && e.key == "sticky_headers" { s.view.sticky = flag ?? s.view.sticky }
+            if e.table == "scrollback.display" && e.key == "tab_width" { s.view.tab_width = number ?? s.view.tab_width }
+            if e.table == "scrollback.display" && e.key == "line_under_last_entry" { s.view.last_line = flag ?? s.view.last_line }
+            if e.table == "scrollback.display" && e.key == "expandable_indicator" && flag == .Some(false) { s.view.expand_mark = "" }
+            if e.table == "scrollback.display" && e.key == "expandable_indicator_char" && !s.view.expand_mark.is_empty() { s.view.expand_mark = text.clone() }
+            if e.table == "scrollback.scroll" && e.key == "follow_indicator" { s.view.follow_mark = text != "none" }
+            if e.table == "scrollback.layout" && e.key == "outer_vpad" { s.view.vpad = std.num.min(number ?? 0, 4) }
+            if e.table == "scrollback.layout" && e.key == "outer_hpad_right" { s.view.hpad_right = std.num.min(number ?? 0, 20) }
+            if e.table == "scrollback.blocks.edit" && e.key == "dual_line_numbers" { s.view.dual_numbers = flag ?? s.view.dual_numbers }
+            if (e.table == "prompt" || e.table == "scrollback.blocks.prompt") && e.key == "show_prefix" { s.view.show_prefix = flag ?? s.view.show_prefix }
+            if e.table == "scrollback.blocks.execute" && e.key == "header_style" { s.view.shell_header = text == "shell" }
             if e.table == "ui" && e.key == "timestamps" { s.view.timestamps = text != "off" }
             if e.table == "ui" && e.key == "multiline_default" { s.view.multiline = flag ?? s.view.multiline }
+            if e.table == "ui" && e.key == "prompt_suggestions" { s.view.suggestions = flag ?? s.view.suggestions }
+            if e.table == "prompt_suggestions" && e.key == "max_output_tokens" && number is .Some(n) {
+                s.view.suggest_max = std.num.clamp(n, 16, 256)
+            }
+            if e.table == "prompt_suggestions" && e.key == "temperature" && value.as_f64() is .Some(t) {
+                s.view.suggest_temp = e.value.trim().clone()
+            }
             if e.table == "ui" && e.key == "tool_call_density" { s.view.all_open = text == "detailed" || text == "verbose" }
             if e.table == "scrollback.layout" && e.key == "outer_hpad_left" { s.view.hpad = (number ?? 2) + 3 }
             if e.table == "scrollback.blocks.execute" && e.key == "first_lines" { s.view.first_lines = number ?? s.view.first_lines }

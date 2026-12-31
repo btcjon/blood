@@ -51,22 +51,30 @@ Node.js is needed for workflows, and `/usr/bin/python3` for sign-in, kept MCP se
   draft stash, Esc Esc, prompt history, queued prompts shown and editable, send now (Ctrl+O)
 - Vim: Normal and Visual modes, counts, operators with motions, registers, undo, redo, repeat
 - Ctrl+B moves a running shell command to the background; Ctrl+C stops it
-- `keybindings.toml` for Ctrl+letter keys (off by default, as in Grok)
+- `keybindings.toml` (Ctrl, Alt and F keys; off by default, as in Grok)
+- Vim text objects; drag selection by column; `r` raw Markdown, `Y` copy command
+- `!command` runs in the shell and `#note` saves a memory (when memory is on); Esc never cancels
+  a turn, Ctrl+C does
+- Edit diffs with two line-number columns (`dual_line_numbers`)
 - Workflow modules have `host.agent`, `host.run` and `host.mcp`; `.rhai` scripts are converted by
   the model (`/migrate-workflow`)
 - MCP credentials from `bearer_token_file`, `bearer_token_env_var`, `headers_helper`, and
   pre-registered `oauth` clients
 - Keys and sign-in tokens go to `curl` on stdin, not on its command line
+- Prompt suggestions: after each turn a short background call proposes the next prompt, shown as
+  ghost text in the empty prompt; Tab or Right takes it, typing or Esc dismisses it;
+  `[ui] prompt_suggestions`, `GROK_PROMPT_SUGGESTIONS`, `[prompt_suggestions]` token limit and
+  temperature
 
-### Still different
+### Accepted differences
 
-| Difference | Effect |
+| Difference | Effect and why it stays |
 |---|---|
-| Diffs | Removed lines then added lines; no two-column view |
-| `keybindings.toml` | Only Ctrl+letter keys for copy reply, stash, sessions, tasks and model picker |
-| `pager.toml` | Animation and most layout keys are ignored |
+| Permission card | The "always allow" pattern is saved as shown and cannot be widened or edited on the card; `/permissions` rules cover wider grants |
+| Model questions | `ask_user_question` asks one question at a prompt line with numbered choices, not a multi-question card with multi-select and free text |
+| `pager.toml` look | Animation, block padding, scrollbar gaps and colors, selection buttons, fold dimming and `alt_screen` are ignored; layout and the other keys are honored |
+| `keybindings.toml` | Dashboard and queue-pane actions have no counterpart here, so their entries are ignored |
 | `/context-window`, `/usage`, `/marketplace`, `/privacy` | Short local answers; plan limits and the marketplace live on xAI's site |
-| Drag selection | Copies whole lines, not part of a line (use Option-drag for that) |
 | The `lsp` and memory features are off until switched on | Same default as Grok |
 | `/workflow pause` and `save` | Grok's daemon route dropped them too |
 

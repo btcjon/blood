@@ -1,0 +1,117 @@
+namespace blood_pi
+
+// Prompt suggestions: after a turn, a short model call proposes the next prompt the
+// user is likely to type, and it shows as ghost text in the empty prompt. The call
+// runs as a detached curl that writes its reply to a file, so the prompt never waits.
+
+pub const SUGGEST_SYSTEM: str = "You suggest the next prompt the user is most likely to type in a coding chat. Reply with only that prompt, one short line, no quotes and no explanation. If there is nothing sensible to suggest, reply with nothing."
+
+// One clean line from the model's reply, or "" when it gave nothing usable.
+pub fn clean_suggestion(raw: str) -> str {
+    for line in raw.split("\n") {
+        let t = line.trim().clone()
+        if t.is_empty() { continue }
+        let cut: u64 = 0
+        for mark in ["❯ ", "> ", "- ", "* "] {
+            if t.starts_with(mark) { cut = mark.len() }
+        }
+        if cut > 0 { t = t[cut..t.len()].trim().clone() }
+        for q in ["\"", "'", "`"] {
+            if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+                t = t[q.len()..t.len() - q.len()].trim().clone()
+            }
+        }
+        if t.is_empty() { continue }
+        return truncate_text(t, 200)
+    }
+    ""
+}
+
+// The ask state and the request for one suggestion call.
+pub fn build_suggestion(s: AppState) -> (AppState, Vec<Message>) {
+    let ask = AppState.new(s.cwd.clone(), s.provider.clone(), s.model.clone())
+    ask.api_key = s.api_key.clone()
+    ask.base_url = s.base_url.clone()
+    ask.has_api_key = s.has_api_key
+    ask.retry_max = s.retry_max
+    ask.retry_delay_ms = s.retry_delay_ms
+    ask.home = s.home.clone()
+    ask.no_tools = true
+    ask.max_output_tokens = s.view.suggest_max
+    ask.temperature = s.view.suggest_temp.clone()
+    ask.system_prompt = SUGGEST_SYSTEM
+    let msgs = branch_path(s.messages.view_of(), s.branch_head)
+    let from = if msgs.len() > 8 { msgs.len() - 8 } else { 0 }
+    let digest = ""
+    for i in from..msgs.len() {
+        match msgs[i].role {
+            .User => digest.push("User: ${truncate_text(msgs[i].content, 600)}\n")
+            .Assistant => {
+                if !msgs[i].content.is_empty() { digest.push("Assistant: ${truncate_text(msgs[i].content, 600)}\n") }
+            }
+            _ => ()
+        }
+    }
+    let _ = ask.add_message(.User, "Folder: ${s.cwd}\n\nRecent conversation:\n$digest\nSuggest the user's next prompt.")
+    let req = branch_path(ask.messages.view_of(), ask.branch_head)
+    (ask, req)
+}
+
+fn openai_like(provider: str) -> bool {
+    match provider {
+        "openai" | "grok" | "ollama" | "xai" | "openrouter" | "deepseek" | "groq" | "mistral" | "together" | "fireworks" | "cerebras" | "zai" | "zai-coding-cn" => true,
+        _ => false,
+    }
+}
+
+pub fn suggestion_dir(s: AppState) -> str needs { std.sys.Env } {
+    "${state_dir(s.home)}/suggest"
+}
+
+// Start one suggestion call for generation `gen`; true when it started.
+pub fn start_suggestion(s: AppState, gen: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !openai_like(s.provider) { return false }
+    let (ask, req) = build_suggestion(s)
+    let payload = build_openai_payload(ask, req.view_of(), false)
+    let url = chat_url(openai_base_url(ask))
+    let headers: Vec<str> = ["Authorization: Bearer ${ask.api_key}"]
+    if ask.provider == "grok" {
+        for h in grok_headers(ask.model, grok_version(ask.home)) { headers.push(h.clone()) }
+    }
+    let dir = suggestion_dir(s)
+    ensure_dir(dir)
+    let _ = shell_out("find \"$$1\" -type f -mmin +5 -delete 2>/dev/null; true", [dir.clone()])
+    let base = "$dir/$gen"
+    std.sys.write_text("$base.json", payload) catch { std.sys.IoError { .. } => return false }
+    // The curl config holds the key, so create it private before writing.
+    let cmd = std.sys.command("sh")
+    for a in ["-c", "umask 077 && : > \"$$1\" && chmod 600 \"$$1\"", "sh", "$base.cfg"] { std.sys.arg(mut cmd, a) }
+    let made = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    if !(made.status is .Code(0)) { return false }
+    std.sys.write_text("$base.cfg", curl_config(url, headers)) catch { std.sys.IoError { .. } => return false }
+    let script = "( /usr/bin/curl -sS --max-time 20 -X POST -H 'Content-Type: application/json' --data-binary @\"$$1\" -K \"$$2\" > \"$$3\" 2>/dev/null; printf '%s' \"$$?\" > \"$$4\" ) </dev/null >/dev/null 2>&1 & echo started"
+    let _ = shell_out(script, ["$base.json", "$base.cfg", "$base.out", "$base.exit"])
+    true
+}
+
+pub fn suggestion_done(s: AppState, gen: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    file_exists("${suggestion_dir(s)}/$gen.exit")
+}
+
+// The suggestion once the call has finished, or "" when it failed or had none.
+pub fn take_suggestion(s: AppState, gen: u64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = "${suggestion_dir(s)}/$gen"
+    let raw = read_or_empty("$base.out")
+    cleanup_suggestion(s, gen)
+    if raw.trim().is_empty() { return "" }
+    let reply = parse_openai_response(raw)
+    if reply.is_error { return "" }
+    clean_suggestion(reply.text)
+}
+
+pub fn cleanup_suggestion(s: AppState, gen: u64) needs { std.sys.Fs, std.sys.Env } {
+    let base = "${suggestion_dir(s)}/$gen"
+    for ext in ["json", "cfg", "out", "exit"] {
+        let _ = std.sys.Fs.remove("$base.$ext") catch { std.sys.IoError { .. } => () }
+    }
+}

@@ -66,7 +66,7 @@ fn tool_todo_write(s: AppState, args: str) -> (str, bool) needs { std.sys.Fs, st
 
 pub fn tool_ask_user(s: AppState, question: str, options: str) -> (str, bool) needs { std.sys.Process } {
     if !s.interactive { return ("no user is available in this run; choose the most reasonable option and say which", false) }
-    let script = "exec </dev/tty; old=$$(stty -g); stty sane; trap 'stty \"$$old\"' EXIT INT TERM; printf '\\n? %s\\n' \"$$1\" >/dev/tty; [ -n \"$$2\" ] && printf '  (%s)\\n' \"$$2\" >/dev/tty; printf '> ' >/dev/tty; IFS= read -r a; printf %s \"$$a\""
+    let script = "exec </dev/tty; old=$$(stty -g); stty sane; trap 'stty \"$$old\"' EXIT INT TERM; printf '\\n? %s\\n' \"$$1\" >/dev/tty; [ -n \"$$2\" ] && printf '%s\\n' \"$$2\" | awk -F' / ' '{ for (i = 1; i <= NF; i++) printf \"  %d. %s\\n\", i, $$i }' >/dev/tty; printf '> ' >/dev/tty; IFS= read -r a; case \"$$a\" in [1-9]) p=$$(printf '%s\\n' \"$$2\" | awk -F' / ' -v n=\"$$a\" '{ print $$n }'); [ -n \"$$p\" ] && a=\"$$p\";; esac; printf %s \"$$a\""
     let answer = shell_out(script, [question.clone(), options.clone()])
     if answer.trim().is_empty() { return ("the user gave no answer", false) }
     ("the user answered: $answer", false)

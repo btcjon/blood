@@ -4,7 +4,7 @@ import base64, hashlib, json, os, subprocess, sys, tempfile, textwrap, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "blood_grok")
-replies, seen, failures = [], [], []
+replies, seen, failures, suggest_replies = [], [], [], []
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -19,6 +19,14 @@ class Stub(BaseHTTPRequestHandler):
             self.wfile.write(b'{"data":[{"b64_json":"SU1BR0VfQllURVM="}]}')
             return
         seen.append(body)
+        if "You suggest the next prompt" in body["messages"][0]["content"]:
+            text = suggest_replies.pop(0) if suggest_replies else ""
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            doc = {"id": "s", "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+            self.wfile.write(json.dumps(doc).encode())
+            return
         reply = replies.pop(0) if replies else "done"
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
