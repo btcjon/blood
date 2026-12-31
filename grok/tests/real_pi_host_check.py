@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host-side verification script for Blood Pi against the real official Pi runtime.
 
-Run this outside the sandbox (where /Users/you/.local/bin/pi is accessible).
+Run this outside the sandbox (where ~/.local/bin/pi is accessible).
 Uses an isolated PI_CODING_AGENT_DIR in a temp directory so it never modifies
 your real ~/.pi/agent settings or touches any running interactive blood-pi.
 """

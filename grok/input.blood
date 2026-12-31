@@ -30,6 +30,19 @@ pub enum Key {
     CtrlJ,
     CtrlU,
     CtrlW,
+    CtrlB,
+    CtrlF,
+    CtrlX,
+    ShiftLeft,
+    ShiftRight,
+    WheelUp,
+    F2,
+    CtrlR,
+    CtrlO,
+    CtrlS,
+    CtrlV,
+    WheelDown,
+    Mouse { button: u64, x: u64, y: u64, release: bool },
     Unknown,
 }
 
@@ -50,6 +63,27 @@ pub fn decode_keys(bytes: [u8]) -> Vec<Key> {
             i += 1
         } else if b == 9 {
             out.push(.Tab)
+            i += 1
+        } else if b == 15 {
+            out.push(.CtrlO)
+            i += 1
+        } else if b == 19 {
+            out.push(.CtrlS)
+            i += 1
+        } else if b == 22 {
+            out.push(.CtrlV)
+            i += 1
+        } else if b == 18 {
+            out.push(.CtrlR)
+            i += 1
+        } else if b == 2 {
+            out.push(.CtrlB)
+            i += 1
+        } else if b == 6 {
+            out.push(.CtrlF)
+            i += 1
+        } else if b == 24 {
+            out.push(.CtrlX)
             i += 1
         } else if b == 1 {
             out.push(.CtrlA)
@@ -103,6 +137,29 @@ pub fn decode_keys(bytes: [u8]) -> Vec<Key> {
                     else if c == 72 { out.push(.Home); i = j + 1 }
                     else if c == 70 { out.push(.End); i = j + 1 }
                     else if c == 90 { out.push(.ShiftTab); i = j + 1 }
+                    else if c == 60 {
+                        // SGR mouse report ESC [ < button ; x ; y M (press) or m (release).
+                        let k = j + 1
+                        let nums: Vec<u64> = [0, 0, 0]
+                        let at: u64 = 0
+                        while k < n && ((bytes[k] >= 48 && bytes[k] <= 57) || bytes[k] == 59) {
+                            if bytes[k] == 59 { at = std.num.min(at + 1, 2) } else { nums[at] = nums[at] * 10 + (bytes[k] - 48).to_u64() }
+                            k += 1
+                        }
+                        let release = k < n && bytes[k] == 109
+                        if nums[0] == 64 {
+                            out.push(.WheelUp)
+                        } else if nums[0] == 65 {
+                            out.push(.WheelDown)
+                        } else {
+                            out.push(.Mouse { button: nums[0], x: nums[1], y: nums[2], release })
+                        }
+                        i = if k < n { k + 1 } else { n }
+                    }
+                    else if c == 49 && j + 3 < n && bytes[j + 1] == 59 && bytes[j + 2] == 50 && (bytes[j + 3] == 67 || bytes[j + 3] == 68) {
+                        out.push(if bytes[j + 3] == 67 { .ShiftRight } else { .ShiftLeft })
+                        i = j + 4
+                    }
                     else if c == 51 && j + 1 < n && bytes[j + 1] == 126 {
                         out.push(.Delete)
                         i = j + 2
@@ -126,6 +183,7 @@ pub fn decode_keys(bytes: [u8]) -> Vec<Key> {
                 let c = bytes[i + 2]
                 if c == 72 { out.push(.Home) }
                 else if c == 70 { out.push(.End) }
+                else if c == 81 { out.push(.F2) }
                 else { out.push(.Unknown) }
                 i += 3
             } else if bytes[i + 1] == 13 {

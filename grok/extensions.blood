@@ -391,7 +391,7 @@ fn host_argv(s: AppState, files: [str]) -> Result<Vec<str>, str> needs { std.sys
     .Ok(argv)
 }
 
-fn host_result(argv: [str], cwd: str, method: str, params: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+fn host_result(argv: [str], cwd: str, method: str, params: str) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
     let request = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"$method\",\"params\":$params}"
     let headers: Vec<str> = []
     let raw = match mcp_request(argv, cwd, "", headers.view_of(), request) {
@@ -468,7 +468,7 @@ pub fn is_added_tool(s: AppState, name: str) -> bool {
 }
 
 // An extension's tool_call handler can refuse any tool; if asking fails, refuse.
-pub fn extension_block_reason(s: AppState, call: ToolCall) -> str needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+pub fn extension_block_reason(s: AppState, call: ToolCall) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
     if !s.ext_gate { return "" }
     let params = "{\"name\":${json_string(call.name)},\"arguments\":${tool_args_json_str(call)}}"
     match host_result(s.ext_argv.view_of(), s.cwd, "x/tool_call", params) {

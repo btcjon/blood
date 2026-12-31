@@ -18,14 +18,25 @@ if (mode === "sandbox") {
     if (m.error) take.reject(new Error(m.error));
     else take.resolve(m.outcome);
   });
+  const ask = (message) => {
+    const id = ++next;
+    const outcome = new Promise((resolve, reject) => waiting.set(id, { resolve, reject }));
+    outcome.catch(() => {});
+    process.send({ id, ...message });
+    return outcome;
+  };
+  const tool = (name, args = {}) => ask({ tool: String(name), args });
   globalThis.host = Object.freeze({
     agent(prompt, options = {}) {
-      const id = ++next;
-      const outcome = new Promise((resolve, reject) => waiting.set(id, { resolve, reject }));
-      outcome.catch(() => {});
-      process.send({ id, prompt: String(prompt), options });
+      const outcome = ask({ prompt: String(prompt), options });
       return { wait: () => outcome };
     },
+    run: (command) => tool("bash", { command: String(command) }),
+    mcp: Object.freeze({
+      listServers: async () => (await tool("__mcp_servers")).text.split("\n").filter(Boolean),
+      listTools: async (server) => (await tool("__mcp_tools", { server })).text.split("\n").filter(Boolean),
+      call: (server, name, args = {}) => tool(`mcp__${server}__${name}`, args),
+    }),
   });
   try {
     const module = await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
@@ -101,9 +112,29 @@ if (mode === "sandbox") {
     process.stdout.write(message + "\n");
     process.exit(state === "finished" ? 0 : 1);
   };
+  // One tool call, under the same rules, hooks and approvals as the model's own calls.
+  const runTool = (m) => {
+    const args = [...agent.slice(1), "--approval", policy, "--tool-call", m.tool, "--tool-args", JSON.stringify(m.args)];
+    const child = spawn(agent[0], args, { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", () => {
+      let outcome;
+      try {
+        outcome = JSON.parse(out.trim().split("\n").pop());
+      } catch {
+        outcome = { ok: false, text: (out + err).trim() };
+      }
+      if (sandbox.connected) sandbox.send({ id: m.id, outcome });
+    });
+  };
+
   sandbox.on("message", (m) => {
     if (m.done !== undefined) return finish("finished", m.done);
     if (m.failed !== undefined) return finish("failed", m.failed);
+    if (m.tool !== undefined) return runTool(m);
     if (spent >= budget) return sandbox.send({ id: m.id, error: `agent budget of ${budget} is spent` });
     spent++;
     const entry = { label: String(m.options.label ?? `agent-${spent}`), state: "queued" };

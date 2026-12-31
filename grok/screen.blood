@@ -1,0 +1,718 @@
+namespace blood_pi
+
+// The full-screen view, laid out like Grok Build: a location row, the conversation
+// as foldable entries, side panes, overlays, a boxed prompt and a key hint row.
+
+@derive(Eq, Show)
+pub struct View {
+    pub focus: bool = false,       // the conversation has the keyboard
+    pub selected: u64 = 0,         // selected entry
+    pub open: Vec<u64> = [],       // entries the user has unfolded, by message id
+    pub all_open: bool = false,
+    pub compact: bool = false,
+    pub vim: bool = false,
+    pub vim_all: bool = false,     // vim editing in the prompt too
+    pub editing: Vim = Vim {},
+    pub timestamps: bool = true,
+    pub multiline: bool = false,   // Enter adds a line, Alt+Enter sends
+    pub truecolor: bool = false,
+    pub press_row: u64 = 0,        // mouse button held since this screen row (1-based)
+    pub drag_row: u64 = 0,
+    pub hover_row: u64 = 0,
+    pub scrollbar: bool = true,
+    pub sticky: bool = true,
+    pub tick: u64 = 0,             // advances while a reply streams
+    pub window: u64 = 0,           // /context-window override
+    pub stash: str = "",
+    pub esc_armed: bool = false,
+    pub send_now: bool = false,
+    pub files: Vec<str> = [],      // for @ completion
+    pub asking: str = "",          // what the permission card is about
+    pub asking_tool: str = "",
+    pub asking_detail: str = "",
+    pub asking_full: bool = false,
+    pub pane: str = "",            // "", "todo" or "tasks"
+    pub pane_text: str = "",
+    pub overlay: str = "",         // "", "palette", "keys", "find", "viewer"
+    pub cursor: u64 = 0,           // row in the overlay
+    pub query: str = "",
+    pub now: str = "",             // local time, stamped on new messages
+    pub times: Vec<(u64, str)> = [],
+    pub worked: Vec<(u64, u64)> = [], // (message id, milliseconds the turn took)
+    pub hpad: u64 = 5,
+    pub bullet: str = "◆",
+    pub first_lines: u64 = 2,
+    pub last_lines: u64 = 3,
+    pub thinking_lines: u64 = 3,
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: u64,
+    pub kind: str,          // "user", "text", "thought", "tools", "note", "worked"
+    pub lines: Vec<str>,    // already wrapped and coloured
+    pub copy: str,          // what `y` copies
+    pub full: str,          // what the fullscreen viewer shows
+}
+
+fn is_open(v: View, id: u64) -> bool {
+    if v.all_open { return true }
+    for o in v.open { if o == id { return true } }
+    false
+}
+
+fn time_of(v: View, id: u64) -> str {
+    if !v.timestamps { return "" }
+    for (m, t) in v.times { if m == id { return t.clone() } }
+    ""
+}
+
+fn first_line(s: str) -> str {
+    for l in s.lines() { return l.trim().clone() }
+    ""
+}
+
+fn call_label(tc: ToolCall) -> str {
+    let detail = ""
+    if let_json(tc.args_json, "description") != "" { detail = let_json(tc.args_json, "description") }
+    match tc.name {
+        "bash" | "background_bash" => "Ran ${if detail.is_empty() { first_line(tc.command) } else { detail }}",
+        "read" => "Read ${tc.path}",
+        "write" => "Created ${tc.path}",
+        "edit" => "Edited ${tc.path}",
+        "ls" => "Listed ${if tc.path.is_empty() { "." } else { tc.path.clone() }}",
+        "find" | "grep" => "Searched ${tc.pattern}",
+        "web_search" => "Searched the web for ${let_json(tc.args_json, "query")}",
+        "web_fetch" => "Fetched ${let_json(tc.args_json, "url")}",
+        "task" => "Ran subagent ${detail}",
+        "todo_write" => "Updated the task list",
+        _ => "Used ${tc.name}",
+    }
+}
+
+fn let_json(raw: str, key: str) -> str {
+    if try_json(raw) is .Some(doc) { return json_str_field(doc, key) }
+    ""
+}
+
+fn count_word(n: u64, verb: str, one: str, many: str) -> str {
+    "$verb $n ${if n == 1 { one } else { many }}"
+}
+
+// "Created a.txt, explored 1 file, ran 2 commands"
+fn group_summary(calls: [ToolCall]) -> str {
+    let made: Vec<str> = []
+    let edited: Vec<str> = []
+    let read: u64 = 0
+    let ran: u64 = 0
+    let searched: u64 = 0
+    let other: u64 = 0
+    for tc in calls {
+        match tc.name {
+            "write" => made.push(tc.path.clone()),
+            "edit" => edited.push(tc.path.clone()),
+            "read" | "ls" => read += 1,
+            "bash" | "background_bash" => ran += 1,
+            "grep" | "find" | "web_search" => searched += 1,
+            _ => other += 1,
+        }
+    }
+    let parts: Vec<str> = []
+    if made.len() == 1 { parts.push("Created ${made[0]}") }
+    if made.len() > 1 { parts.push(count_word(made.len(), "created", "file", "files")) }
+    if edited.len() == 1 { parts.push("edited ${edited[0]}") }
+    if edited.len() > 1 { parts.push(count_word(edited.len(), "edited", "file", "files")) }
+    if read > 0 { parts.push(count_word(read, "explored", "file", "files")) }
+    if searched > 0 { parts.push(count_word(searched, "ran", "search", "searches")) }
+    if ran > 0 { parts.push(count_word(ran, "ran", "command", "commands")) }
+    if other > 0 { parts.push(count_word(other, "used", "tool", "tools")) }
+    let text = std.text.join(parts, ", ")
+    if text.is_empty() { return text }
+    let head = text.byte(0)
+    if head >= 97 && head <= 122 {
+        let up = std.bytes.Bytes.with_capacity(text.len())
+        up.push_byte(head - 32)
+        for i in 1..text.len() { up.push_byte(text.byte(i)) }
+        return up.to_str() catch { std.Malformed { .. } => text.clone() }
+    }
+    text
+}
+
+fn with_time(line: str, time: str, width: u64, p: Palette, color: bool) -> str {
+    let used = visible_len(line)
+    let tl = visible_len(time)
+    if time.is_empty() || used + tl + 4 > width { return line.clone() }
+    "$line${repeat_str(" ", width - used - tl - 2)}${style_text(time, p.muted, color)}"
+}
+
+fn pad_of(v: View) -> str {
+    repeat_str(" ", if v.compact { 3 } else { v.hpad })
+}
+
+fn wrapped(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.is_empty() { out.push(""); continue }
+        for w in wrap_text(line, width) { out.push(w.clone()) }
+    }
+    out
+}
+
+// One tool call inside an unfolded group.
+fn call_lines(tc: ToolCall, result: str, failed: bool, s: AppState, color: bool, width: u64) -> Vec<str> {
+    let p = active_palette(s)
+    let pad = pad_of(s.view)
+    let out: Vec<str> = []
+    let mark = if s.view.bullet.is_empty() { "" } else { "${s.view.bullet} " }
+    out.push("$pad${style_text("$mark${truncate_text(call_label(tc), width)}", if failed { p.err } else { p.tool }, color)}")
+    if tc.name == "edit" && !failed && (!tc.old_text.is_empty() || !tc.new_text.is_empty()) {
+        let at: u64 = 1
+        let indent: u64 = 0
+        for l in result.lines() {
+            if !l.starts_with("@@ line ") { continue }
+            let words = l.split(" ")
+            if words.len() < 5 { continue }
+            at = std.num.parse_u64(words[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 1u64 }
+            indent = std.num.parse_u64(words[4]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        }
+        let lead = repeat_str(" ", indent)
+        for l in diff_lines(tc.path, "$lead${tc.old_text}", "$lead${tc.new_text}", at, width + 4, look_for(s.theme, s.view.truecolor), color) { out.push("$pad  $l") }
+        return out
+    }
+    let lines = result.lines()
+    let n = lines.len()
+    for i in 0..n {
+        if n > s.view.first_lines + s.view.last_lines && i == s.view.first_lines {
+            out.push("$pad  ${style_text("… ${n - s.view.first_lines - s.view.last_lines} more lines", p.muted, color)}")
+        }
+        if n > s.view.first_lines + s.view.last_lines && i >= s.view.first_lines && i + s.view.last_lines < n { continue }
+        let tone = if failed { p.err } else if tc.name == "edit" && lines[i].starts_with("+ ") { p.ok } else if tc.name == "edit" && lines[i].starts_with("- ") { p.err } else { p.muted }
+        out.push("$pad  ${style_text(truncate_text(lines[i], width), tone, color)}")
+    }
+    out
+}
+
+fn flush_group(mut out: Vec<Entry>, calls: [ToolCall], results: [str], failures: [bool], group_id: u64, s: AppState, color: bool, width: u64) {
+    if calls.is_empty() { return }
+    let p = active_palette(s)
+    let pad = pad_of(s.view)
+    let lines: Vec<str> = []
+    let full = ""
+    let failed = false
+    for i in 0..calls.len() {
+        full.push("${call_label(calls[i])}\n${results[i]}\n\n")
+        if failures[i] { failed = true }
+    }
+    if is_open(s.view, group_id) || (calls.len() == 1 && calls[0].name == "edit" && !failed) {
+        for i in 0..calls.len() {
+            for l in call_lines(calls[i], results[i], failures[i], s, color, width) { lines.push(l.clone()) }
+        }
+    } else if calls.len() == 1 {
+        let mark = if s.view.bullet.is_empty() { "" } else { "${s.view.bullet} " }
+        lines.push("$pad${style_text("$mark${truncate_text(call_label(calls[0]), width)}", if failed { p.err } else { p.muted }, color)}")
+        if failed { lines.push("$pad  ${style_text(truncate_text(first_line(results[0]), width), p.err, color)}") }
+    } else {
+        lines.push("$pad${style_text(truncate_text("◈ ${group_summary(calls)}${if failed { " (some failed)" } else { "" }}", width), if failed { p.err } else { p.muted }, color)}")
+    }
+    out.push(Entry { id: group_id, kind: "tools", lines, copy: full.clone(), full: full.clone() })
+}
+
+pub fn build_entries(s: AppState, color: bool, cols: u64) -> Vec<Entry> {
+    let p = active_palette(s)
+    let v = s.view
+    let look = look_for(s.theme, s.view.truecolor)
+    let pad = pad_of(v)
+    let width = if cols > 30 { cols - 2 * visible_len(pad) - 10 } else { 20 }
+    let out: Vec<Entry> = []
+    let calls: Vec<ToolCall> = []
+    let results: Vec<str> = []
+    let failures: Vec<bool> = []
+    let group_id: u64 = 0
+    let path = branch_path(s.messages.view_of(), s.branch_head)
+    for m in path {
+        if m.role == .Tool {
+            if m.tool_result is .Some(tr) {
+                let found = false
+                for i in 0..calls.len() {
+                    if calls[i].id == tr.tool_call_id && results[i].is_empty() {
+                        results[i] = tr.output.clone()
+                        failures[i] = tr.is_error
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    if calls.is_empty() { group_id = m.id }
+                    calls.push(ToolCall { id: tr.tool_call_id.clone(), name: tr.name.clone() })
+                    results.push(tr.output.clone())
+                    failures.push(tr.is_error)
+                }
+            } else {
+                out.push(Entry { id: m.id, kind: "note", lines: ["$pad${style_text(m.content, p.muted, color)}"], copy: m.content.clone(), full: m.content.clone() })
+            }
+            continue
+        }
+        let speaks = m.role != .Assistant || !m.content.is_empty() || (s.show_thinking && !m.thinking.is_empty())
+        if speaks {
+            flush_group(mut out, calls.view_of(), results.view_of(), failures.view_of(), group_id, s, color, width)
+            calls.clear()
+            results.clear()
+            failures.clear()
+        }
+        if m.role == .User {
+            let lines: Vec<str> = []
+            let all = wrapped(m.content, width)
+            let shown = if all.len() > 6 && !is_open(v, m.id) { 3 } else { all.len() }
+            for i in 0..shown {
+                let head = if i == 0 { style_text("❯ ", "$BOLD${p.user}", color) } else { "  " }
+                let line = "$pad$head${style_text(all[i], p.user, color)}"
+                lines.push(if i == 0 { with_time(line, time_of(v, m.id), cols, p, color) } else { line })
+            }
+            if shown < all.len() { lines.push("$pad  ${style_text("› ${all.len() - shown} more lines", p.muted, color)}") }
+            out.push(Entry { id: m.id, kind: "user", lines, copy: m.content.clone(), full: m.content.clone() })
+        } else if m.role == .Assistant {
+            if s.show_thinking && !m.thinking.is_empty() {
+                let lines: Vec<str> = []
+                let mark = if v.bullet.is_empty() { "" } else { "${v.bullet} " }
+                lines.push("$pad${style_text("${mark}Thought", p.muted, color)}")
+                let all = wrapped(m.thinking, width)
+                let shown = if is_open(v, m.id) || all.len() < v.thinking_lines { all.len() } else { v.thinking_lines }
+                for i in 0..shown { lines.push("$pad  ${style_text(all[i], "$DIM$ITALIC${p.muted}", color)}") }
+                out.push(Entry { id: m.id, kind: "thought", lines, copy: m.thinking.clone(), full: m.thinking.clone() })
+            }
+            if !m.content.is_empty() {
+                let lines: Vec<str> = []
+                for l in markdown_lines(m.content, width, look, color) {
+                    let line = "$pad${style_text(l, look.text, color)}"
+                    lines.push(if lines.is_empty() { with_time(line, time_of(v, m.id), cols, p, color) } else { line })
+                }
+                out.push(Entry { id: m.id, kind: "text", lines, copy: m.content.clone(), full: m.content.clone() })
+            }
+            let asked: Vec<ToolCall> = m.tool_calls.clone()
+            if asked.is_empty() && m.tool_call is .Some(one) { asked.push(one.clone()) }
+            for tc in asked {
+                if calls.is_empty() { group_id = m.id * 1000000 }
+                calls.push(tc.clone())
+                results.push("")
+                failures.push(false)
+            }
+        } else {
+            let lines: Vec<str> = []
+            for l in wrapped(m.content, width) { lines.push("$pad${style_text(l, p.warn, color)}") }
+            out.push(Entry { id: m.id, kind: "note", lines, copy: m.content.clone(), full: m.content.clone() })
+        }
+        for (done_id, ms) in v.worked {
+            if done_id == m.id {
+                flush_group(mut out, calls.view_of(), results.view_of(), failures.view_of(), group_id, s, color, width)
+                calls.clear()
+                results.clear()
+                failures.clear()
+                out.push(Entry { id: m.id, kind: "worked", lines: ["$pad${style_text("Worked for ${ms / 1000}s", p.muted, color)}"], copy: "", full: "" })
+            }
+        }
+    }
+    flush_group(mut out, calls.view_of(), results.view_of(), failures.view_of(), group_id, s, color, width)
+    out
+}
+
+fn boxed_top(left: str, right: str, width: u64) -> str {
+    "$left${repeat_str("─", if width > 2 { width - 2 } else { 0 })}$right"
+}
+
+// A centred window with a title, drawn over the conversation.
+fn window_lines(title: str, rows: [str], cursor: u64, height: u64, cols: u64, s: AppState, color: bool) -> Vec<str> {
+    let p = active_palette(s)
+    let w = std.num.min(if cols > 12 { cols - 8 } else { cols }, 100)
+    let side = repeat_str(" ", (cols - w) / 2)
+    let out: Vec<str> = []
+    let head = "┌─ $title "
+    let used = visible_len(head) + 1
+    out.push("$side${style_text("$head${repeat_str("─", if w > used { w - used } else { 0 })}┐", p.border, color)}")
+    let room = if height > 3 { height - 2 } else { 1 }
+    let start = if cursor >= room { cursor + 1 - room } else { 0 }
+    let inner = if w > 4 { w - 4 } else { 1 }
+    for k in 0..room {
+        let i = start + k
+        let text = if i < rows.len() { truncate_text(rows[i], inner) } else { "" }
+        let fill = repeat_str(" ", inner - std.num.min(inner, visible_len(text)))
+        let body = if i == cursor && i < rows.len() { style_text(text, "$BOLD${p.accent}", color) } else { text.clone() }
+        let edge = style_text("│", p.border, color)
+        out.push("$side$edge $body$fill $edge")
+    }
+    out.push("$side${style_text(boxed_top("└", "┘", w), p.border, color)}")
+    out
+}
+
+// Command palette rows: (shown, command to run).
+pub fn palette_rows(query: str) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [
+        ("New session", "/new"), ("Resume session", "/resume"), ("Rename session", "/rename"), ("Session info", "/session-info"),
+        ("Compact history", "/compact"), ("Context usage", "/context"), ("View plan", "/view-plan"), ("Memory", "/memory"),
+        ("Switch model", "/model"), ("Reasoning effort", "/thinking"), ("Always approve", "/always-approve"), ("Edit prompt in editor", "/edit-prompt"),
+        ("Theme", "/theme"), ("Compact mode", "/compact-mode"), ("Timeline: jump to a turn", "/jump"), ("Find in conversation", "/find"),
+        ("Fork", "/fork"), ("Rewind", "/rewind"), ("Hooks", "/hooks"), ("Plugins", "/plugins"), ("Skills", "/skills"), ("Workflows", "/workflows"),
+        ("Keyboard shortcuts", "/shortcuts"), ("Prompt history", "/history"), ("Settings", "/settings"), ("Agents", "/config-agents"), ("Guide", "/docs"), ("Quit", "/quit"),
+    ]
+    let q = ascii_lower(query)
+    let out: Vec<(str, str)> = []
+    for (name, cmd) in all {
+        if q.is_empty() || ascii_lower(name).contains(q) || cmd.contains(q) { out.push((name.clone(), cmd.clone())) }
+    }
+    out
+}
+
+fn shortcut_rows() -> Vec<str> {
+    [
+        "Enter                send",
+        "Ctrl+J / Alt+Enter   new line",
+        "Ctrl+C               cancel the turn",
+        "Shift+Tab            normal / plan / auto / always-approve",
+        "Tab                  switch between prompt and conversation",
+        "Ctrl+P               command palette",
+        "Ctrl+X               this list",
+        "Ctrl+F               find in the conversation",
+        "Ctrl+T               task list pane",
+        "Ctrl+B               background work pane",
+        "Ctrl+G               background work pane",
+        "Ctrl+R               resume a session",
+        "Ctrl+S               stash / restore the draft",
+        "Ctrl+O               copy the last reply (during a turn: send queued now)",
+        "Ctrl+V               paste an image",
+        "F2                   settings",
+        "@                    attach a file",
+        "? (empty prompt)     command palette",
+        "Esc Esc              clear the draft, or go back to an earlier prompt",
+        "Ctrl+E               unfold thinking (in the conversation)",
+        "PageUp / PageDown    scroll",
+        "",
+        "In the conversation",
+        "↑ ↓ (j k in vim)     select an entry",
+        "← → (h l)            fold / unfold",
+        "e / E                toggle this entry / all",
+        "Shift+← / Shift+→    previous / next turn",
+        "g / G                first / last (vim)",
+        "Enter                open full screen",
+        "y                    copy",
+        "Ctrl+L               quote into the prompt",
+        "Space                back to the prompt",
+    ]
+}
+
+// Indexes of entries that match the find query.
+pub fn find_rows(entries: [Entry], query: str) -> Vec<u64> {
+    let q = ascii_lower(query)
+    let out: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].kind == "worked" { continue }
+        if q.is_empty() || ascii_lower(entries[i].full).contains(q) { out.push(i) }
+    }
+    out
+}
+
+fn overlay_lines(s: AppState, entries: [Entry], height: u64, cols: u64, color: bool) -> Vec<str> {
+    let v = s.view
+    let rows: Vec<str> = []
+    if v.overlay == "palette" {
+        for (name, cmd) in palette_rows(v.query) { rows.push("$name${repeat_str(" ", if visible_len(name) < 34 { 34 - visible_len(name) } else { 1 })}$cmd") }
+        return window_lines("Commands  search: ${v.query}", rows.view_of(), v.cursor, height, cols, s, color)
+    }
+    if v.overlay == "keys" {
+        return window_lines("Keyboard Shortcuts  (Esc closes)", shortcut_rows().view_of(), v.cursor, height, cols, s, color)
+    }
+    if v.overlay == "settings" {
+        for (name, value) in setting_rows(s) { rows.push("$name${repeat_str(" ", if visible_len(name) < 30 { 30 - visible_len(name) } else { 1 })}$value") }
+        return window_lines("Settings  (Enter or ←→ changes, Esc closes)", rows.view_of(), v.cursor, height, cols, s, color)
+    }
+    if v.overlay == "files" {
+        for f in file_matches(v.files.view_of(), v.query) { rows.push(f.clone()) }
+        return window_lines("Files: @${v.query}", rows.view_of(), v.cursor, height, cols, s, color)
+    }
+    if v.overlay == "history" {
+        for h in history_matches(s.history.view_of(), v.query) { rows.push(h.replace("\n", " ")) }
+        return window_lines("Prompt history: ${v.query}", rows.view_of(), v.cursor, height, cols, s, color)
+    }
+    if v.overlay == "find" || v.overlay == "jump" {
+        for i in overlay_matches(s, entries) { rows.push("${entries[i].kind}: ${first_line(entries[i].full)}") }
+        return window_lines("${if v.overlay == "jump" { "Timeline" } else { "Find" }}: ${v.query}", rows.view_of(), v.cursor, height, cols, s, color)
+    }
+    if v.selected < entries.len() {
+        for l in wrapped(entries[v.selected].full, if cols > 16 { cols - 14 } else { 20 }) { rows.push(l.clone()) }
+    }
+    window_lines("View  (↑↓ scroll, Esc closes)", rows.view_of(), v.cursor, height, cols, s, color)
+}
+
+fn location_row(s: AppState, cols: u64, color: bool) -> str {
+    let p = active_palette(s)
+    let lead = if s.view.compact { " " } else { "  " }
+    let cwd = if !s.home.is_empty() && s.home != "." && s.cwd.starts_with(s.home) { "~${s.cwd[s.home.len()..s.cwd.len()]}" } else { s.cwd.clone() }
+    let branch = if s.git_branch.is_empty() { "" } else { "${s.git_branch} " }
+    let used: u64 = 0
+    for m in s.messages { if m.tokens_in > 0 { used = m.tokens_in + m.tokens_out } }
+    let window = window_of(s)
+    let right = "${if used >= 1000 { "${used / 1000}k" } else { "$used" }} / ${window / 1000}k"
+    let left = truncate_text("$lead$branch$cwd", if cols > 24 { cols - 20 } else { cols })
+    let gap = if cols > visible_len(left) + visible_len(right) + 2 { cols - visible_len(left) - visible_len(right) - 2 } else { 1 }
+    "${style_text(left, p.muted, color)}${repeat_str(" ", gap)}${style_text(right, p.muted, color)}"
+}
+
+pub fn mode_name(s: AppState) -> str {
+    if s.plan_mode { "plan" } else if s.auto_mode { "auto" } else if s.approval_policy == .AllowAll { "always-approve" } else if s.approval_policy == .DenyMutating { "read-only" } else { "normal" }
+}
+
+fn hint_row(s: AppState, cols: u64, color: bool) -> str {
+    let p = active_palette(s)
+    let lead = if s.view.compact { " " } else { "  " }
+    let keys = if s.status_text.starts_with("approval") {
+        s.status_text.clone()
+    } else if s.view.focus {
+        "Ctrl+e:thinking  │  Space:prompt  │  Ctrl+l:add to chat  │  Ctrl+x:shortcuts"
+    } else if s.view.vim_all && s.view.editing.normal {
+        let mode = if s.view.editing.visual == "v" { "VISUAL" } else if s.view.editing.visual == "V" { "VISUAL LINE" } else { "NORMAL" }
+        "$mode  │  i:insert  │  d c y p u . v  │  Enter:send"
+    } else if s.view.pane != "" {
+        "Ctrl+t:tasks  │  Ctrl+b:background  │  Ctrl+x:shortcuts"
+    } else if s.view.compact {
+        "Ctrl+x:shortcuts"
+    } else {
+        "Enter:send  │  Shift+Tab:mode  │  Ctrl+p:commands  │  Ctrl+x:shortcuts"
+    }
+    let note = if s.status_text == "ready" || s.status_text.starts_with("approval") { "" } else { s.status_text.clone() }
+    if note.starts_with("●") {
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        note = "${frames[s.view.tick % 10]} ${note[3..note.len()].trim()}"
+    }
+    let right = if s.status_line.is_empty() { note } else if note.is_empty() { s.status_line.clone() } else { "${s.status_line}  $note" }
+    if right.is_empty() { return style_text(truncate_text("$lead$keys", cols), p.muted, color) }
+    let tail = truncate_text(right, if cols > 8 { cols - 4 } else { cols })
+    let room = if cols > visible_len(tail) + 6 { cols - visible_len(tail) - 4 } else { 0 }
+    let head = if room < 16 { "" } else { truncate_text("$lead$keys", room) }
+    let gap = if cols > visible_len(head) + visible_len(tail) + 1 { cols - visible_len(head) - visible_len(tail) - 1 } else { 0 }
+    style_text("$head${repeat_str(" ", gap)}$tail", p.muted, color)
+}
+
+fn welcome_row(text: str, tone: str, w: u64, p: Palette, color: bool) -> str {
+    let inner = if w > 4 { w - 4 } else { 1 }
+    let t = truncate_text(text, inner)
+    "   ${style_text("│", p.border, color)} ${style_text(t, tone, color)}${repeat_str(" ", inner - std.num.min(inner, visible_len(t)))} ${style_text("│", p.border, color)}"
+}
+
+fn welcome_lines(s: AppState, cols: u64, color: bool) -> Vec<str> {
+    let p = active_palette(s)
+    let w = if cols > 8 { cols - 6 } else { cols }
+    let out: Vec<str> = [""]
+    out.push("   ${style_text(boxed_top("╭", "╮", w), p.border, color)}")
+    out.push(welcome_row("blood-grok  $PI_VERSION", "$BOLD${p.accent}", w, p, color))
+    out.push(welcome_row("", p.muted, w, p, color))
+    out.push(welcome_row("Resume session                    /resume", p.assistant, w, p, color))
+    out.push(welcome_row("Command palette                   Ctrl+P", p.assistant, w, p, color))
+    out.push(welcome_row("Keyboard shortcuts                Ctrl+X", p.assistant, w, p, color))
+    out.push(welcome_row("Quit                              /quit", p.assistant, w, p, color))
+    if !s.context_files.is_empty() { out.push(welcome_row("Context: ${std.text.join(s.context_files, ", ")}", p.muted, w, p, color)) }
+    out.push("   ${style_text(boxed_top("╰", "╯", w), p.border, color)}")
+    out
+}
+
+fn pane_lines(s: AppState, cols: u64, color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.view.pane.is_empty() { return out }
+    let p = active_palette(s)
+    let w = if cols > 4 { cols - 2 } else { cols }
+    let title = if s.view.pane == "todo" { "Tasks" } else { "Background work" }
+    out.push(" ${style_text("┌─ $title ${repeat_str("─", if w > visible_len(title) + 5 { w - visible_len(title) - 5 } else { 0 })}┐", p.border, color)}")
+    let shown: u64 = 0
+    for line in s.view.pane_text.lines() {
+        if shown == 8 { break }
+        let inner = if w > 4 { w - 4 } else { 1 }
+        let text = truncate_text(line.replace("[x]", "✓").replace("[>]", "▶").replace("[ ]", "□").replace("[-]", "✗"), inner)
+        out.push(" ${style_text("│", p.border, color)} $text${repeat_str(" ", inner - std.num.min(inner, visible_len(text)))} ${style_text("│", p.border, color)}")
+        shown += 1
+    }
+    out.push(" ${style_text(boxed_top("└", "┘", w), p.border, color)}")
+    out
+}
+
+// The whole screen for the current state.
+// Where things landed on screen, for the mouse.
+@derive(Eq, Show)
+pub struct Hits {
+    pub owner: Vec<u64> = [],   // per screen row: entry index + 1, or 0
+    pub plain: Vec<str> = [],   // per screen row: the text, without colors
+    pub body_top: u64 = 0,
+    pub body_rows: u64 = 0,
+    pub total: u64 = 0,
+    pub prompt_row: u64 = 0,
+    pub window_row: u64 = 0,    // first content row of an open window
+    pub window_rows: u64 = 0,
+}
+
+pub fn render_view(s: AppState, editor: LineEditor, popup: [str], use_color: bool) -> str {
+    let (frame, _) = view_frame(s, editor, popup, use_color)
+    let back = look_for(s.theme, s.view.truecolor).bg
+    if !use_color || back.is_empty() || s.custom_palette is .Some(_) { return frame }
+    // Every reset falls back to the theme's background, not the terminal's.
+    "$back${frame.replace("\x1b[0m", "\x1b[0m$back")}\x1b[0m"
+}
+
+pub fn view_frame(s: AppState, editor: LineEditor, popup: [str], use_color: bool) -> (str, Hits) {
+    let p = active_palette(s)
+    let v = s.view
+    let cols = if s.term_width >= 20 { s.term_width } else { 80 }
+    let rows = if s.term_height >= 10 { s.term_height } else { 24 }
+    let margin = if v.compact { " " } else { "  " }
+    let box_w = if cols > 2 * visible_len(margin) + 4 { cols - 2 * visible_len(margin) } else { cols }
+    let text_cap = if box_w > 8 { box_w - 7 } else { 4 }
+
+    // Prompt draft, scrolled so the cursor stays visible.
+    let draft = editor.text.split("\n")
+    let count = if draft.is_empty() { 1 } else { draft.len() }
+    let cur_byte = editor.text.floor_char_boundary(std.num.min(editor.cursor, editor.text.len()))
+    let before = editor.text[0..cur_byte].clone()
+    let parts = before.split("\n")
+    let cur_row = if parts.len() > 0 { parts.len() - 1 } else { 0 }
+    let cur_col = if parts.len() > 0 { visible_len(parts[parts.len() - 1]) } else { 0 }
+    let shown = std.num.min(count, 4)
+    let first = if cur_row >= shown { cur_row + 1 - shown } else { 0 }
+
+    let top: Vec<str> = [location_row(s, cols, use_color)]
+    for l in pane_lines(s, cols, use_color) { top.push(l.clone()) }
+    if !v.compact { top.push("") }
+
+    let entries = build_entries(s, use_color, cols)
+    let body: Vec<str> = []
+    let sel_start: u64 = 0
+    let sel_end: u64 = 0
+    let owners: Vec<u64> = []
+    let heads: Vec<(u64, str)> = [] // where each prompt starts, and its first line
+    if entries.is_empty() {
+        for l in welcome_lines(s, cols, use_color) { body.push(l.clone()); owners.push(0) }
+    }
+    for i in 0..entries.len() {
+        let chosen = v.focus && i == v.selected
+        if !v.compact || chosen {
+            body.push(if chosen { " ${style_text(boxed_top("┌", "┐", cols - 2), p.accent, use_color)}" } else { "" })
+            owners.push(i + 1)
+        }
+        if entries[i].kind == "user" && !entries[i].lines.is_empty() { heads.push((body.len(), entries[i].lines[0].clone())) }
+        if chosen { sel_start = body.len() - 1 }
+        for line in entries[i].lines {
+            if chosen && line.starts_with("  ") {
+                let used = visible_len(line)
+                let fill = repeat_str(" ", if cols > used + 2 { cols - used - 1 } else { 0 })
+                body.push(" ${style_text("│", p.accent, use_color)}${line[2..line.len()]}$fill${style_text("│", p.accent, use_color)}")
+            } else {
+                body.push(line.clone())
+            }
+            owners.push(i + 1)
+        }
+        if chosen {
+            body.push(" ${style_text(boxed_top("└", "┘", cols - 2), p.accent, use_color)}")
+            owners.push(i + 1)
+            sel_end = body.len()
+        }
+    }
+
+    let bottom: Vec<str> = []
+    for q in s.steer_queue { bottom.push(style_text(truncate_text("  queued  $q", cols), p.muted, use_color)) }
+    for q in s.follow_queue { bottom.push(style_text(truncate_text("  queued after  $q", cols), p.muted, use_color)) }
+    if v.overlay == "approve" {
+        let detail: Vec<str> = []
+        let wide = if cols > 16 { cols - 12 } else { 20 }
+        for l in wrapped(v.asking_detail, wide) { detail.push(l.clone()) }
+        let most = if v.asking_full { rows / 2 } else { 3 }
+        let lines: Vec<str> = []
+        for i in 0..std.num.min(most, detail.len()) { lines.push(detail[i].clone()) }
+        if detail.len() > most { lines.push("… Ctrl+F shows all") }
+        let skip = lines.len()
+        for r in approval_rows(s) { lines.push(r.clone()) }
+        for l in window_lines("Permission needed: ${v.asking_tool}", lines.view_of(), skip + v.cursor, lines.len() + 2, cols, s, use_color) { bottom.push(l.clone()) }
+    }
+    for l in popup { bottom.push(l.clone()) }
+    let prompt_rows = shown + 2
+    let chrome = top.len() + bottom.len() + prompt_rows + 1
+    let room = if rows > chrome { rows - chrome } else { 3 }
+    let total = body.len()
+    let max_scroll = if total > room { total - room } else { 0 }
+    let scroll = std.num.min(s.scroll_offset, max_scroll)
+    let start = if total - scroll > room { total - scroll - room } else { 0 }
+    if v.focus && sel_end > 0 {
+        if sel_start < start { start = sel_start }
+        if sel_end > start + room { start = if sel_end - sel_start > room { sel_start } else { sel_end - room } }
+    }
+
+    let hits = Hits { body_top: top.len() + 1, body_rows: room, total }
+    let screen: Vec<str> = []
+    for l in top { screen.push(l.clone()); hits.owner.push(0) }
+    if !v.overlay.is_empty() && v.overlay != "approve" {
+        for l in overlay_lines(s, entries.view_of(), room, cols, use_color) { screen.push(l.clone()); hits.owner.push(0) }
+        hits.window_row = top.len() + 2
+        hits.window_rows = if room > 2 { room - 2 } else { 1 }
+    } else {
+        // The prompt that started what is on screen stays pinned above it.
+        let pinned = ""
+        if v.sticky && !v.focus {
+            for (at, line) in heads { if at < start { pinned = line.clone() } }
+        }
+        let thumb = if total > room { std.num.max(1, room * room / total) } else { 0 }
+        let thumb_at = if total > room { start * (room - thumb) / (total - room) } else { 0 }
+        for k in 0..room {
+            let i = start + k
+            let line = if k == 0 && !pinned.is_empty() { pinned.clone() } else if i < total { body[i].clone() } else { "" }
+            hits.owner.push(if i < total { owners[i] } else { 0 })
+            if v.hover_row == top.len() + k + 1 && i < total && owners[i] > 0 && line.starts_with("  ") && !v.focus {
+                line = "${style_text("▏", p.accent, use_color)}${line[1..line.len()]}"
+            }
+            if v.scrollbar && thumb > 0 {
+                let bar = if k >= thumb_at && k < thumb_at + thumb { "┃" } else { "│" }
+                line = "$line\x1b[0m\x1b[K\x1b[${cols}G${style_text(bar, p.border, use_color)}"
+            }
+            screen.push(line)
+        }
+    }
+    for l in bottom { screen.push(l.clone()); hits.owner.push(0) }
+    hits.prompt_row = screen.len() + 1
+
+    let frame = "$CURSOR_HIDE\x1b[H"
+    let low = std.num.min(v.press_row, v.drag_row)
+    let high = std.num.max(v.press_row, v.drag_row)
+    for k in 0..screen.len() {
+        let plain = strip_ansi(screen[k])
+        let line = if low > 0 && low != high && k + 1 >= low && k + 1 <= high { "\x1b[7m$plain\x1b[27m" } else { screen[k].clone() }
+        hits.plain.push(plain)
+        // A line with a scrollbar has already cleared its tail.
+        frame.push(if line.contains("\x1b[${cols}G") { "$line\r\n" } else { "$line\x1b[K\r\n" })
+    }
+
+    let edge = style_text("│", p.border, use_color)
+    frame.push("$margin${style_text(boxed_top("╭", "╮", box_w), p.border, use_color)}\x1b[K\r\n")
+    let cursor_row = rows
+    let cursor_col: u64 = 1
+    for k in 0..shown {
+        let i = first + k
+        let line = if i < draft.len() { draft[i].clone() } else { "" }
+        let skip: u64 = if i == cur_row && cur_col >= text_cap { cur_col + 1 - text_cap } else { 0 }
+        let visible = ""
+        let n: u64 = 0
+        for ch in line.chars() {
+            if n >= skip && n < skip + text_cap { visible.push_scalar(ch) }
+            n += 1
+        }
+        let mark = if i == 0 { style_text("❯ ", "$BOLD${p.accent}", use_color) } else { style_text("· ", p.muted, use_color) }
+        let hint = if editor.text.is_empty() && i == 0 { style_text("Build anything", p.muted, use_color) } else { visible.clone() }
+        let fill = repeat_str(" ", if box_w > visible_len(hint) + 6 { box_w - visible_len(hint) - 6 } else { 0 })
+        frame.push("$margin$edge $mark$hint$fill $edge\x1b[K\r\n")
+        if i == cur_row {
+            cursor_row = rows - 2 - (shown - 1 - k)
+            cursor_col = std.num.min(visible_len(margin) + 5 + cur_col - skip, cols)
+        }
+    }
+    let label = truncate_text(" ${s.provider}/${codex_display_model(s.provider, s.model)} · ${mode_name(s)} ", if box_w > 6 { box_w - 4 } else { 1 })
+    let run = if box_w > visible_len(label) + 3 { box_w - visible_len(label) - 3 } else { 0 }
+    frame.push("$margin${style_text("╰${repeat_str("─", run)}", p.border, use_color)}${style_text(label, p.muted, use_color)}${style_text("─╯", p.border, use_color)}\x1b[K\r\n")
+    frame.push("${hint_row(s, cols, use_color)}\x1b[K")
+    if v.focus || !v.overlay.is_empty() {
+        frame.push("$CURSOR_HIDE")
+    } else {
+        frame.push("\x1b[${cursor_row};${cursor_col}H$CURSOR_SHOW")
+    }
+    (frame, hits)
+}

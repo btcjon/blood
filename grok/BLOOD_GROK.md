@@ -41,9 +41,23 @@ See `PARITY.md` for what is done, what is not, and what is excluded.
 - In the interactive screen, writes and commands ask first. In `-p` runs they are refused unless
   you pass `--approval allow` or an allow rule.
 
+## Setup notes
+
+- `blood-grok` finds its scripts in `helpers/` next to the program. Set `BLOOD_GROK_HELPERS` if you
+  move the program alone.
+- `blood-grok mcp login <name>` signs in to a remote MCP server in your browser.
+- Memory: `GROK_MEMORY=1`, or `[memory] enabled = true` in `config.toml`.
+
 ## Tests
 
     blood test                                      # unit tests
     python3 tests/parity_test.py                    # end to end, stand-in model server
     python3 tests/grok_plan_test.py                 # --provider grok
     python3 tests/side_by_side.py --runs 3          # real grok-4.7, blood-grok against grok
+
+## Screen
+
+Laid out like Grok Build's. `Tab` moves to the conversation, `Ctrl+P` opens the command palette,
+`Ctrl+X` lists every key. The mouse selects, folds, scrolls and drags to copy. `/settings` opens
+the settings window, `/vim-mode all` turns on vim editing, and `Ctrl+B` moves a running command to
+the background. `tests/screen_test.py` and `tests/screen_more_test.py` drive it in a terminal.

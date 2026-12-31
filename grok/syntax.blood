@@ -1,0 +1,306 @@
+namespace blood_pi
+
+// Colors for code and Markdown, with the values Grok Build's themes use.
+
+@derive(Eq, Show)
+pub struct Look {
+    pub bg: str = "",        // screen background (empty: the terminal's own)
+    pub user_bg: str = "",
+    pub code_bg: str = "",
+    pub add_bg: str = "",
+    pub del_bg: str = "",
+    pub head: str = "",
+    pub code: str = "",
+    pub kw: str = "",
+    pub comment: str = "",
+    pub string: str = "",
+    pub number: str = "",
+    pub border: str = "",
+    pub text: str = "",
+    pub muted: str = "",
+    pub accent: str = "",
+}
+
+fn hex_of(h: str) -> (u64, u64, u64) {
+    let v: Vec<u64> = []
+    for i in 0..6 {
+        let c = h.byte(i).to_u64()
+        v.push(if c >= 97 { c - 87 } else { c - 48 })
+    }
+    (v[0] * 16 + v[1], v[2] * 16 + v[3], v[4] * 16 + v[5])
+}
+
+// The nearest of the 256 terminal colors.
+fn index_of(r: u64, g: u64, b: u64) -> u64 {
+    let step = color_step(r) * 36 + color_step(g) * 6 + color_step(b) + 16
+    if r == g && g == b && r > 8 && r < 238 { return 232 + (r - 8) / 10 }
+    step
+}
+
+fn color_step(v: u64) -> u64 {
+    if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 }
+}
+
+fn fg(hex: str, truecolor: bool) -> str {
+    let (r, g, b) = hex_of(hex)
+    if truecolor { "\x1b[38;2;$r;$g;${b}m" } else { "\x1b[38;5;${index_of(r, g, b)}m" }
+}
+
+fn bg(hex: str, truecolor: bool) -> str {
+    let (r, g, b) = hex_of(hex)
+    if truecolor { "\x1b[48;2;$r;$g;${b}m" } else { "\x1b[48;5;${index_of(r, g, b)}m" }
+}
+
+// bg, user bg, code bg, border, text, muted, accent, heading, code, keyword, comment, string, number, added bg, removed bg
+fn theme_colors(theme: ThemeKind) -> Vec<str> {
+    match theme {
+        .Dark => ["141414", "242424", "1c1c1c", "333333", "c8c8c8", "808080", "c8c8c8", "1abc9c", "3a95ab", "bb9af7", "51597d", "9ece6a", "ff9e64", "14261a", "2d1618"],
+        .Light => ["eeeeee", "dedede", "e4e4e4", "cdcdcd", "444444", "767676", "444444", "0a8e70", "0f87a2", "7d4bc6", "909090", "3c7a2a", "c3691e", "d4ead4", "f0d4d4"],
+        .TokyoNight => ["24283b", "292e42", "292e42", "2e344c", "c0caf5", "747a98", "7aa2f7", "1abc9c", "73daca", "bb9af7", "51597d", "9ece6a", "ff9e64", "243a38", "3b2a3b"],
+        .Gruvbox => ["1d2021", "3c3836", "282828", "48443f", "ebdbb2", "928374", "fe8019", "b8bb26", "fabd2f", "fb4934", "928374", "b8bb26", "d3869b", "2a301c", "3a2020"],
+        .RosePine => ["232136", "393552", "2a273f", "322f46", "e0def4", "6e6a86", "c4a7e7", "e0def4", "9ccfd8", "bb9af7", "51597d", "9ece6a", "ff9e64", "26383f", "3f2638"],
+        .Oscura => ["030304", "0f1216", "26292f", "2c2f33", "e4e4e4", "81868f", "c4a7e7", "e4e4e4", "7dcfdf", "bb9af7", "51597d", "9ece6a", "ff9e64", "0d1d14", "221012"],
+        _ => [],
+    }
+}
+
+pub fn look_for(theme: ThemeKind, truecolor: bool) -> Look {
+    let c = theme_colors(theme)
+    if c.len() < 15 {
+        // Nord and the terminal's own colors: no backgrounds.
+        return Look { head: "\x1b[1m", code: "\x1b[36m", kw: "\x1b[35m", comment: "\x1b[90m", string: "\x1b[32m", number: "\x1b[33m", border: "\x1b[90m", muted: "\x1b[90m", accent: "\x1b[35m" }
+    }
+    Look {
+        bg: bg(c[0], truecolor), user_bg: bg(c[1], truecolor), code_bg: bg(c[2], truecolor),
+        border: fg(c[3], truecolor), text: fg(c[4], truecolor), muted: fg(c[5], truecolor),
+        accent: fg(c[6], truecolor), head: fg(c[7], truecolor), code: fg(c[8], truecolor),
+        kw: fg(c[9], truecolor), comment: fg(c[10], truecolor), string: fg(c[11], truecolor),
+        number: fg(c[12], truecolor), add_bg: bg(c[13], truecolor), del_bg: bg(c[14], truecolor),
+    }
+}
+
+const KEYWORDS: str = " and as assert async await bool break case catch class const continue def defer del do elif else enum except export extends false finally fn for from func function if impl import in int interface is lambda let local loop match mod mut new nil none not null or pass priv provide pub raise return self static str struct super switch then this throw trait true try type typeof use var void while with yield echo fi done esac select where Some None Ok Err True False None "
+
+fn is_word(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+fn hash_comments(lang: str) -> bool {
+    lang == "py" || lang == "python" || lang == "sh" || lang == "bash" || lang == "zsh" || lang == "toml" || lang == "yaml" || lang == "yml" || lang == "ruby" || lang == "rb" || lang == "make"
+}
+
+// One line of code with keywords, strings, numbers and comments colored.
+pub fn highlight(line: str, lang: str, look: Look, color: bool) -> str {
+    if !color { return line.clone() }
+    let out = ""
+    let base = "\x1b[39m${look.text}"
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if (b == 35 && hash_comments(lang)) || (b == 47 && i + 1 < n && line.byte(i + 1) == 47) || (b == 45 && i + 1 < n && line.byte(i + 1) == 45 && (lang == "sql" || lang == "lua" || lang == "hs")) {
+            out.push("${look.comment}${line[i..n]}$base")
+            break
+        }
+        if b == 34 || b == 39 || b == 96 {
+            let k = i + 1
+            while k < n && line.byte(k) != b {
+                if line.byte(k) == 92 { k += 1 }
+                k += 1
+            }
+            let end = std.num.min(k + 1, n)
+            out.push("${look.string}${line[i..line.floor_char_boundary(end)]}$base")
+            i = line.floor_char_boundary(end)
+            continue
+        }
+        if is_word(b) {
+            let k = i
+            while k < n && is_word(line.byte(k)) { k += 1 }
+            let word = line[i..k].clone()
+            if b >= 48 && b <= 57 {
+                out.push("${look.number}$word$base")
+            } else if KEYWORDS.contains(" $word ") {
+                out.push("${look.kw}$word$base")
+            } else {
+                out.push(word)
+            }
+            i = k
+            continue
+        }
+        let d = std.text.decode_char(line, i)
+        out.push(line[i..(i + d.len)])
+        i += d.len
+    }
+    out
+}
+
+pub fn lang_of(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() < 2 { return "" }
+    ascii_lower(parts[parts.len() - 1])
+}
+
+// Bold and inline code inside one line of prose.
+fn inline_marks(line: str, look: Look, color: bool) -> str {
+    let out = ""
+    let n = line.len()
+    let i: u64 = 0
+    let bold = false
+    let code = false
+    while i < n {
+        if !code && i + 1 < n && line.byte(i) == 42 && line.byte(i + 1) == 42 {
+            bold = !bold
+            if color { out.push(if bold { "\x1b[1m" } else { "\x1b[22m" }) }
+            i += 2
+            continue
+        }
+        if line.byte(i) == 96 {
+            code = !code
+            if color { out.push(if code { look.code.clone() } else { "\x1b[39m${look.text}" }) }
+            i += 1
+            continue
+        }
+        let d = std.text.decode_char(line, i)
+        out.push(line[i..(i + d.len)])
+        i += d.len
+    }
+    if color && (bold || code) { out.push("\x1b[22m\x1b[39m${look.text}") }
+    out
+}
+
+fn table_cells(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = line.trim()
+    let parts = t.split("|")
+    for i in 0..parts.len() {
+        if (i == 0 || i + 1 == parts.len()) && parts[i].trim().is_empty() { continue }
+        out.push(parts[i].trim().clone())
+    }
+    out
+}
+
+fn table_lines(rows: [str], look: Look, color: bool) -> Vec<str> {
+    let grid: Vec<Vec<str>> = []
+    for r in rows {
+        let cells = table_cells(r)
+        let rule = true
+        for c in cells { for i in 0..c.len() { if c.byte(i) != 45 && c.byte(i) != 58 { rule = false } } }
+        if !rule { grid.push(cells) }
+    }
+    let widths: Vec<u64> = []
+    for row in grid {
+        for i in 0..row.len() {
+            let w = visible_len(inline_marks(row[i], look, false))
+            if i >= widths.len() { widths.push(w) } else if w > widths[i] { widths[i] = w }
+        }
+    }
+    let out: Vec<str> = []
+    for r in 0..grid.len() {
+        let line = ""
+        for i in 0..grid[r].len() {
+            let cell = grid[r][i].clone()
+            let fill = widths[i] - std.num.min(widths[i], visible_len(inline_marks(cell, look, false)))
+            if i > 0 { line.push(" │ ") }
+            line.push(inline_marks(cell, look, color))
+            line.push(repeat_str(" ", fill))
+        }
+        out.push(line)
+        if r == 0 && grid.len() > 1 {
+            let rule = ""
+            for i in 0..widths.len() {
+                if i > 0 { rule.push("─┼─") }
+                rule.push(repeat_str("─", widths[i]))
+            }
+            out.push(rule)
+        }
+    }
+    out
+}
+
+// Markdown as wrapped, colored lines.
+pub fn markdown_lines(text: str, width: u64, look: Look, color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let fenced = false
+    let lang = ""
+    let table: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !fenced && t.starts_with("|") {
+            table.push(t.clone())
+            continue
+        }
+        if !table.is_empty() {
+            for l in table_lines(table.view_of(), look, color) { out.push(l.clone()) }
+            table.clear()
+        }
+        if t.starts_with("```") {
+            fenced = !fenced
+            lang = if fenced { ascii_lower(t[3..t.len()].trim()) } else { "" }
+            continue
+        }
+        if fenced {
+            let cut = truncate_text(line, width)
+            let fill = repeat_str(" ", width - std.num.min(width, visible_len(cut)))
+            out.push(if color { "${look.code_bg} ${highlight(cut, lang, look, true)}$fill \x1b[0m" } else { "  $cut" })
+            continue
+        }
+        if t.is_empty() { out.push(""); continue }
+        let lead = ""
+        let body = line.clone()
+        let style = ""
+        if t.starts_with("- ") || t.starts_with("* ") {
+            let indent = line.len() - line.trim_start().len()
+            lead = "${repeat_str(" ", indent)}• "
+            body = t[2..t.len()].clone()
+        } else if t.starts_with("#") {
+            let i: u64 = 0
+            while i < t.len() && t.byte(i) == 35 { i += 1 }
+            body = t[i..t.len()].trim().clone()
+            style = "\x1b[1m${look.head}"
+        } else if t.starts_with("> ") {
+            lead = "▏ "
+            body = t[2..t.len()].clone()
+            style = look.muted.clone()
+        } else if t == "---" || t == "***" {
+            out.push(repeat_str("─", width))
+            continue
+        }
+        let painted = inline_marks(body, look, color)
+        let room = if width > visible_len(lead) + 4 { width - visible_len(lead) } else { width }
+        let first = true
+        for w in wrap_text(painted, room) {
+            let prefix = if first { lead.clone() } else { repeat_str(" ", visible_len(lead)) }
+            first = false
+            out.push(if color && !style.is_empty() { "$style$prefix$w\x1b[0m" } else { "$prefix$w" })
+        }
+    }
+    for l in table_lines(table.view_of(), look, color) { out.push(l.clone()) }
+    out
+}
+
+// An edit as numbered removed and added lines, highlighted for the file's language.
+pub fn diff_lines(path: str, old: str, new: str, at: u64, width: u64, look: Look, color: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let lang = lang_of(path)
+    let a = old.lines()
+    let b = new.lines()
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    for i in 0..head { out.push(diff_row(at + i, " ", a[i], lang, "", width, look, color)) }
+    for i in head..(a.len() - tail) { out.push(diff_row(at + i, "-", a[i], lang, look.del_bg, width, look, color)) }
+    for i in head..(b.len() - tail) { out.push(diff_row(at + i, "+", b[i], lang, look.add_bg, width, look, color)) }
+    for i in (b.len() - tail)..b.len() { out.push(diff_row(at + i, " ", b[i], lang, "", width, look, color)) }
+    out
+}
+
+fn diff_row(number: u64, sign: str, line: str, lang: str, back: str, width: u64, look: Look, color: bool) -> str {
+    let num = "$number"
+    let gutter = "${repeat_str(" ", 4 - std.num.min(4, visible_len(num)))}$num $sign "
+    let room = if width > 12 { width - 8 } else { 8 }
+    let cut = truncate_text(line, room)
+    if !color { return "$gutter$cut" }
+    let fill = repeat_str(" ", room - std.num.min(room, visible_len(cut)))
+    "$back${look.muted}$gutter${look.text}${highlight(cut, lang, look, true)}$fill\x1b[0m"
+}

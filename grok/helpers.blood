@@ -34,7 +34,7 @@ pub fn signed_headers(home: str, url: str, headers: [str]) -> Vec<str> needs { s
     let has = false
     for h in headers {
         out.push(h.clone())
-        if ascii_lower(h).starts_with("authorization:") { has = true }
+        if ascii_lower(h).starts_with("authorization:") || h.starts_with("@bearer") { has = true }
     }
     if has || url.is_empty() || !file_exists(mcp_credentials(home)) { return out }
     let (ok, token) = run_helper(["/usr/bin/python3", helper_path("mcp_oauth.py"), "token", mcp_credentials(home), url.clone()], "")

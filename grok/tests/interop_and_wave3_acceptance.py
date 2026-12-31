@@ -6,7 +6,7 @@
    - Delegates exact argv and exit code when BLOOD_PI_HOST_BIN is set (fixture forwarding test).
 3. Fixture MCP stdio server: initialize -> notifications/initialized -> tools/list & tools/call.
 4. Fixture Pi RPC host bridge forwarding test (-e extension and prompt).
-   Note: real /Users/you/.local/bin/pi runtime execution must be verified on host
+   Note: real ~/.local/bin/pi runtime execution must be verified on host
    if sandbox blocks access to ~/.local/bin/pi.
 5. Wave 3 flags: -- end-of-options with dash prompt, --use-theme, --no-themes, /share HTML snapshot,
    and truthful Codex tool-restriction note in /tools.

@@ -476,6 +476,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             state.extra_tools = settings.extra_tools
         }
         if !cfg.no_themes {
+            if configured_theme(home) is .Some(th) { state.theme = th }
             if !cfg.use_theme.is_empty() {
                 let first_seg = match cfg.use_theme.split("/") {
                     parts => if !parts.is_empty() { parts[0].clone() } else { cfg.use_theme.clone() },
@@ -507,15 +508,17 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
         state.home = home.clone()
+        load_view_settings(mut state)
         state.session_dir = session_dir.clone()
         state.agent_dir = agent_dir.clone()
-        state.key_remaps = load_key_remaps(agent_dir)
+        for r in load_key_remaps(agent_dir) { state.key_remaps.push(r.clone()) }
         refresh_clock(mut state)
         state.session_name = cfg.session_name.clone()
         state.no_skills = cfg.no_skills
         state.no_prompt_templates = cfg.no_prompt_templates
         state.extra_skill_paths = cfg.skill_paths.clone()
         state.extra_prompt_paths = cfg.prompt_template_paths.clone()
+        if !cfg.api_key_file.is_empty() { cfg.api_key = read_or_empty(cfg.api_key_file).trim().clone() }
         state.api_key = if !cfg.api_key.is_empty() { cfg.api_key.clone() } else { pstatus.api_key }
         if !cfg.api_key.is_empty() {
             state.has_api_key = true
@@ -556,8 +559,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         state.git_branch = detect_git_branch(cwd)
         if !cfg.system_prompt.is_empty() {
             state.base_instructions = cfg.system_prompt.trim()
-            state.system_prompt = cfg.system_prompt
+            state.system_prompt = cfg.system_prompt.clone()
         }
+        // Without this the model guesses folder paths.
+        if cfg.system_prompt.is_empty() { state.system_prompt.push("\n\nWorking directory: $cwd\nRelative paths are resolved from it.") }
         let appended_sys = resolve_append_system_prompt(cwd, cfg.append_system_prompts.view_of())
         if !appended_sys.is_empty() {
             state.developer_instructions = appended_sys.trim()
@@ -765,7 +770,16 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
         state.hooks = load_hooks(home, cwd, !cfg.no_approve_project, state.plugin_dirs.view_of())
-        defer { session_end_hooks(state) }
+        write_key_file(state)
+        defer {
+            session_end_hooks(state)
+            if state.cli_key { let _ = std.sys.Fs.remove(key_file(state)) catch { std.sys.IoError { .. } => () } }
+        }
+
+        if !cfg.tool_call.is_empty() {
+            write_stdout("${run_single_tool(mut state, cfg.tool_call, cfg.tool_args)}\n")?
+            return 0
+        }
 
         match cfg.mode {
             .Print => {

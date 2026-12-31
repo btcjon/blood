@@ -176,6 +176,9 @@ pub fn dispatch_slash(cmd: SlashCmd, mut s: AppState) -> str needs { StdioProcSy
             return "Could not sign out of $provider."
         }
     }
+    if cmd is .Settings { spec } && spec.trim().is_empty() && s.interactive {
+        if grok_slash("settings", "", mut s) is .Some(reply) { return reply }
+    }
     if cmd is .Unknown { name, args } {
         if run_extension_command(mut s, name, args) is .Some(reply) { return reply }
         if grok_slash(name, args, mut s) is .Some(reply) { return reply }
@@ -197,7 +200,7 @@ pub fn dispatch_slash(cmd: SlashCmd, mut s: AppState) -> str needs { StdioProcSy
 pub fn maybe_auto_compact(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !s.compaction_enabled || !can_summarize_with_model(s) { return }
     let path = branch_path(s.messages.view_of(), s.branch_head)
-    let window = context_window_for(s.provider, s.model)
+    let window = window_of(s)
     if window <= s.compaction_reserve { return }
     if estimate_context_tokens(s, path.view_of()) <= window - s.compaction_reserve { return }
     match compact_with_model(mut s, false) {

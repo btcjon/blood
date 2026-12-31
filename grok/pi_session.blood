@@ -36,6 +36,10 @@ pub fn refresh_clock(mut s: AppState) needs { std.sys.Process } {
     let parts = res.stdout.trim().split(" ")
     if parts.len() != 2 { return }
     s.clock_iso = parts[0].clone()
+    let local = std.sys.command("date")
+    std.sys.arg(mut local, "+%-I:%M %p")
+    let shown = std.sys.Process.run_status(local) catch { std.sys.IoError { .. } => return }
+    s.view.now = shown.stdout.trim().clone()
     let secs = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
     s.clock_ms = secs * 1000
     if s.entry_nonce == "bp" {

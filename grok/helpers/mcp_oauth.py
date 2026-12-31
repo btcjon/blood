@@ -77,7 +77,7 @@ def remember(creds, url, entry, tokens):
     creds[url] = entry
 
 
-def login(path, url):
+def login(path, url, pinned):
     resource, meta = discover(url)
     got = {}
 
@@ -94,11 +94,14 @@ def login(path, url):
             self.end_headers()
             self.wfile.write(b"Sign-in received. You can close this tab.")
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), Callback)
-    redirect = f"http://127.0.0.1:{server.server_port}/callback"
-    if "registration_endpoint" not in meta:
-        raise SystemExit("this server does not allow new clients to register")
-    client = fetch(safe(meta["registration_endpoint"]), json.dumps({
+    host = pinned.get("redirectHost") or "127.0.0.1"
+    if host not in ("127.0.0.1", "localhost"):
+        raise SystemExit("redirectHost must be 127.0.0.1 or localhost")
+    server = http.server.HTTPServer(("127.0.0.1", int(pinned.get("callbackPort") or 0)), Callback)
+    redirect = f"http://{host}:{server.server_port}/callback"
+    if not pinned.get("clientId") and "registration_endpoint" not in meta:
+        raise SystemExit("this server does not allow new clients to register; set oauth.clientId")
+    client = {"client_id": pinned["clientId"]} if pinned.get("clientId") else fetch(safe(meta["registration_endpoint"]), json.dumps({
         "client_name": "blood-grok", "redirect_uris": [redirect], "token_endpoint_auth_method": "none",
         "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
     }).encode(), {"Content-Type": "application/json"})
@@ -149,7 +152,7 @@ def token(path, url):
 def main():
     command, path, url = sys.argv[1], sys.argv[2], sys.argv[3]
     if command == "login":
-        login(path, safe(url))
+        login(path, safe(url), json.loads(sys.argv[4]) if len(sys.argv) > 4 else {})
     elif command == "token":
         token(path, url)
     elif command == "logout":

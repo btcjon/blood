@@ -1,0 +1,531 @@
+namespace blood_pi
+
+// Vim editing of the prompt: counts, motions, operators, Visual mode, registers,
+// undo and repeat. Positions are byte offsets on character boundaries.
+
+@derive(Eq, Show)
+pub struct Vim {
+    pub normal: bool = false,
+    pub visual: str = "",            // "", "v" or "V"
+    pub anchor: u64 = 0,
+    pub count: u64 = 0,
+    pub op: str = "",                // pending d, c or y
+    pub op_count: u64 = 0,
+    pub wait: str = "",              // pending f, t, F, T, r or g
+    pub find_kind: str = "",
+    pub find_ch: str = "",
+    pub reg: str = "",
+    pub reg_line: bool = false,
+    pub undo: Vec<(str, u64)> = [],
+    pub redo: Vec<(str, u64)> = [],
+    pub keys: Vec<str> = [],         // the change being typed
+    pub last: Vec<str> = [],         // the last finished change, for `.`
+    pub replaying: bool = false,
+}
+
+fn line_start(t: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && t.byte(i - 1) != 10 { i -= 1 }
+    i
+}
+
+fn line_end(t: str, at: u64) -> u64 {
+    let i = at
+    while i < t.len() && t.byte(i) != 10 { i += 1 }
+    i
+}
+
+fn next_at(t: str, at: u64) -> u64 {
+    if at >= t.len() { return t.len() }
+    at + std.text.decode_char(t, at).len
+}
+
+fn prev_at(t: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    t.floor_char_boundary(at - 1)
+}
+
+// 0 space, 1 word, 2 punctuation; with `big` everything non-space is one word.
+fn class_of(t: str, at: u64, big: bool) -> u64 {
+    let b = t.byte(at)
+    if b == 32 || b == 9 || b == 10 { return 0 }
+    if big || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128 { return 1 }
+    2
+}
+
+fn word_next(t: str, at: u64, big: bool) -> u64 {
+    let i = at
+    if i >= t.len() { return i }
+    let c = class_of(t, i, big)
+    while i < t.len() && c != 0 && class_of(t, i, big) == c { i = next_at(t, i) }
+    while i < t.len() && class_of(t, i, big) == 0 { i = next_at(t, i) }
+    i
+}
+
+fn word_back(t: str, at: u64, big: bool) -> u64 {
+    let i = prev_at(t, at)
+    while i > 0 && class_of(t, i, big) == 0 { i = prev_at(t, i) }
+    if i >= t.len() { return i }
+    let c = class_of(t, i, big)
+    while i > 0 && class_of(t, prev_at(t, i), big) == c { i = prev_at(t, i) }
+    i
+}
+
+fn word_end(t: str, at: u64, big: bool) -> u64 {
+    let i = next_at(t, at)
+    while i < t.len() && class_of(t, i, big) == 0 { i = next_at(t, i) }
+    if i >= t.len() { return prev_at(t, t.len()) }
+    let c = class_of(t, i, big)
+    while next_at(t, i) < t.len() && class_of(t, next_at(t, i), big) == c { i = next_at(t, i) }
+    i
+}
+
+fn char_at(t: str, at: u64) -> str {
+    if at >= t.len() { return "" }
+    t[at..next_at(t, at)].clone()
+}
+
+// Where f/t/F/T lands on the current line, or `at` when there is no match.
+fn find_in_line(t: str, at: u64, kind: str, ch: str) -> u64 {
+    if kind == "f" || kind == "t" {
+        let i = next_at(t, at)
+        if kind == "t" { i = next_at(t, i) }
+        while i < line_end(t, at) {
+            if char_at(t, i) == ch { return if kind == "f" { i } else { prev_at(t, i) } }
+            i = next_at(t, i)
+        }
+        return at
+    }
+    let low = line_start(t, at)
+    let i = at
+    if kind == "T" { i = prev_at(t, i) }
+    while i > low {
+        i = prev_at(t, i)
+        if char_at(t, i) == ch { return if kind == "F" { i } else { next_at(t, i) } }
+    }
+    at
+}
+
+fn nth_line(t: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < t.len() && line < n {
+        if t.byte(i) == 10 { line += 1 }
+        i += 1
+    }
+    i
+}
+
+fn move_lines(t: str, at: u64, down: bool) -> u64 {
+    let col = at - line_start(t, at)
+    if down {
+        let e = line_end(t, at)
+        if e >= t.len() { return at }
+        let s = e + 1
+        return t.floor_char_boundary(std.num.min(s + col, line_end(t, s)))
+    }
+    let s = line_start(t, at)
+    if s == 0 { return at }
+    let p = line_start(t, s - 1)
+    t.floor_char_boundary(std.num.min(p + col, s - 1))
+}
+
+fn first_text(t: str, at: u64) -> u64 {
+    let i = line_start(t, at)
+    while i < t.len() && (t.byte(i) == 32 || t.byte(i) == 9) { i += 1 }
+    i
+}
+
+// A motion: (target, whether it takes the landing character, whole lines).
+fn motion(mut v: Vim, t: str, at: u64, key: str, n: u64) -> Option<(u64, bool, bool)> {
+    let p = at
+    for _ in 0..n {
+        match key {
+            "h" => { if p > line_start(t, p) { p = prev_at(t, p) } }
+            "l" | " " => { if p < line_end(t, p) { p = next_at(t, p) } }
+            "j" => p = move_lines(t, p, true),
+            "k" => p = move_lines(t, p, false),
+            "w" => p = word_next(t, p, false),
+            "W" => p = word_next(t, p, true),
+            "b" => p = word_back(t, p, false),
+            "B" => p = word_back(t, p, true),
+            "e" => p = word_end(t, p, false),
+            "E" => p = word_end(t, p, true),
+            ";" => p = find_in_line(t, p, v.find_kind, v.find_ch),
+            "," => {
+                let back = match v.find_kind { "f" => "F", "F" => "f", "t" => "T", _ => "t" }
+                p = find_in_line(t, p, back, v.find_ch)
+            }
+            _ => break,
+        }
+    }
+    match key {
+        "h" | "l" | " " | "w" | "W" | "b" | "B" => .Some((p, false, false)),
+        "j" | "k" => .Some((p, false, true)),
+        "e" | "E" | ";" | "," => .Some((p, true, false)),
+        "0" => .Some((line_start(t, at), false, false)),
+        "^" => .Some((first_text(t, at), false, false)),
+        "$$" => .Some((line_end(t, at), false, false)),
+        "G" => .Some((if v.count > 0 || v.op_count > 0 { nth_line(t, n) } else { line_start(t, t.len()) }, false, true)),
+        "gg" => .Some((nth_line(t, n), false, true)),
+        _ => .None,
+    }
+}
+
+fn vim_save(mut v: Vim, e: LineEditor) {
+    v.undo.push((e.text.clone(), e.cursor))
+    v.redo.clear()
+}
+
+fn splice(mut e: LineEditor, from: u64, to: u64, with: str) {
+    let next = "${e.text[0..from]}$with${e.text[to..e.text.len()]}"
+    e.text = next
+    e.cursor = from
+}
+
+// The span an operator or selection covers, widened to whole lines when asked.
+fn span(t: str, a: u64, b: u64, takes_end: bool, lines: bool) -> (u64, u64) {
+    let from = std.num.min(a, b)
+    let to = std.num.max(a, b)
+    if lines {
+        let s = line_start(t, from)
+        let e = line_end(t, to)
+        if e < t.len() { return (s, e + 1) }
+        return (if s > 0 { s - 1 } else { 0 }, e)
+    }
+    (from, if takes_end { next_at(t, to) } else { to })
+}
+
+fn apply(mut v: Vim, mut e: LineEditor, op: str, from: u64, to: u64, lines: bool) {
+    v.reg = e.text[from..to].clone()
+    v.reg_line = lines
+    if op == "y" {
+        e.cursor = from
+        return
+    }
+    vim_save(mut v, e)
+    if op == "c" && lines {
+        // Changing lines keeps an empty line to type on.
+        let keep = if v.reg.ends_with("\n") { "\n" } else { "" }
+        splice(mut e, from, to, keep)
+    } else {
+        splice(mut e, from, to, "")
+    }
+    if op == "c" { v.normal = false }
+}
+
+fn put(mut v: Vim, mut e: LineEditor, after: bool, n: u64) {
+    if v.reg.is_empty() { return }
+    vim_save(mut v, e)
+    let text = ""
+    for _ in 0..n { text.push(v.reg) }
+    if v.reg_line {
+        let line = text.trim_end().clone()
+        if after {
+            let at = line_end(e.text, e.cursor)
+            splice(mut e, at, at, "\n$line")
+            e.cursor = at + 1
+        } else {
+            let at = line_start(e.text, e.cursor)
+            splice(mut e, at, at, "$line\n")
+        }
+    } else {
+        let at = if after && e.cursor < line_end(e.text, e.cursor) { next_at(e.text, e.cursor) } else { e.cursor }
+        splice(mut e, at, at, text)
+        e.cursor = prev_at(e.text, at + text.len())
+    }
+}
+
+fn change_case(part: str, how: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(part.len())
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let upper = b >= 65 && b <= 90
+        let lower = b >= 97 && b <= 122
+        let next = if upper && (how == "u" || how == "~") { b + 32 } else if lower && (how == "U" || how == "~") { b - 32 } else { b }
+        out.push_byte(next)
+    }
+    out.to_str() catch { std.Malformed { .. } => part.clone() }
+}
+
+fn join_lines(mut v: Vim, mut e: LineEditor) {
+    let at = line_end(e.text, e.cursor)
+    if at >= e.text.len() { return }
+    vim_save(mut v, e)
+    let k = at + 1
+    while k < e.text.len() && (e.text.byte(k) == 32 || e.text.byte(k) == 9) { k += 1 }
+    let gap = if char_at(e.text, k) == ")" { "" } else { " " }
+    splice(mut e, at, k, gap)
+}
+
+fn reset_pending(mut v: Vim) {
+    v.count = 0
+    v.op = ""
+    v.op_count = 0
+    v.wait = ""
+}
+
+fn visual_key(mut v: Vim, mut e: LineEditor, key: str) {
+    let lines = v.visual == "V" || key == "X" || key == "D" || key == "Y" || key == "C" || key == "S" || key == "R"
+    let (from, to) = span(e.text, v.anchor, e.cursor, true, lines)
+    if key == "d" || key == "x" || key == "X" || key == "D" {
+        v.visual = ""
+        apply(mut v, mut e, "d", from, to, lines)
+    } else if key == "c" || key == "s" || key == "C" || key == "S" || key == "R" {
+        v.visual = ""
+        apply(mut v, mut e, "c", from, to, lines)
+    } else if key == "y" || key == "Y" {
+        v.visual = ""
+        apply(mut v, mut e, "y", from, to, lines)
+    } else if key == "p" || key == "P" {
+        let with = v.reg.clone()
+        let kept = e.text[from..to].clone()
+        v.visual = ""
+        vim_save(mut v, e)
+        splice(mut e, from, to, with)
+        if key == "p" { v.reg = kept }
+    } else if key == "~" || key == "u" || key == "U" {
+        v.visual = ""
+        vim_save(mut v, e)
+        let part = change_case(e.text[from..to].clone(), key)
+        splice(mut e, from, to, part)
+    } else if key == "J" {
+        v.visual = ""
+        e.cursor = from
+        join_lines(mut v, mut e)
+    } else if key == "o" || key == "O" {
+        let other = v.anchor
+        v.anchor = e.cursor
+        e.cursor = other
+    } else if key == "v" || key == "V" {
+        v.visual = if v.visual == key { "" } else { key.clone() }
+    } else if key == "r" {
+        v.wait = "r"
+    } else if motion(mut v, e.text, e.cursor, key, std.num.max(1, v.count)) is .Some(found) {
+        let (target, _, _) = found
+        e.cursor = target
+        v.count = 0
+    }
+}
+
+// One typed character in Normal or Visual mode.
+fn normal_key(mut v: Vim, mut e: LineEditor, key: str) {
+    let n = std.num.max(1, v.count) * std.num.max(1, v.op_count)
+    if !v.wait.is_empty() {
+        let wait = v.wait.clone()
+        v.wait = ""
+        if wait == "r" {
+            if !v.visual.is_empty() {
+                let (from, to) = span(e.text, v.anchor, e.cursor, true, v.visual == "V")
+                v.visual = ""
+                vim_save(mut v, e)
+                let out = ""
+                let i = from
+                while i < to {
+                    out.push(if e.text.byte(i) == 10 { "\n" } else { key.clone() })
+                    i = next_at(e.text, i)
+                }
+                splice(mut e, from, to, out)
+            } else if e.cursor < line_end(e.text, e.cursor) {
+                vim_save(mut v, e)
+                let at = e.cursor
+                splice(mut e, at, next_at(e.text, at), key)
+            }
+            reset_pending(mut v)
+            return
+        }
+        if wait == "g" {
+            if key == "g" && motion(mut v, e.text, e.cursor, "gg", n) is .Some(found) {
+                let (target, _, lines) = found
+                finish_motion(mut v, mut e, target, false, lines)
+            }
+            reset_pending(mut v)
+            return
+        }
+        v.find_kind = wait.clone()
+        v.find_ch = key.clone()
+        let target = find_in_line(e.text, e.cursor, wait, key)
+        if target != e.cursor { finish_motion(mut v, mut e, target, wait == "f" || wait == "t", false) }
+        reset_pending(mut v)
+        return
+    }
+    let digit = if key.len() == 1 && key.byte(0) >= 48 && key.byte(0) <= 57 { true } else { false }
+    if digit && (key != "0" || v.count > 0) {
+        v.count = v.count * 10 + (key.byte(0) - 48).to_u64()
+        return
+    }
+    if key == "f" || key == "t" || key == "F" || key == "T" || key == "g" || (key == "r" && v.op.is_empty()) {
+        v.wait = key.clone()
+        return
+    }
+    if !v.visual.is_empty() {
+        visual_key(mut v, mut e, key)
+        return
+    }
+    if !v.op.is_empty() {
+        let op = v.op.clone()
+        if key == op {
+            let to = e.cursor
+            let last = to
+            for _ in 1..n { last = move_lines(e.text, last, true) }
+            let (from, end) = span(e.text, e.cursor, last, false, true)
+            reset_pending(mut v)
+            apply(mut v, mut e, op, from, end, true)
+            return
+        }
+        // `cw` changes to the end of the word, not up to the next one.
+        let wanted = if op == "c" && key == "w" { "e" } else if op == "c" && key == "W" { "E" } else { key.clone() }
+        if motion(mut v, e.text, e.cursor, wanted, n) is .Some(found) {
+            let (target, takes_end, lines) = found
+            finish_motion(mut v, mut e, target, takes_end, lines)
+        }
+        reset_pending(mut v)
+        return
+    }
+    if key == "d" || key == "c" || key == "y" {
+        v.op = key.clone()
+        v.op_count = v.count
+        v.count = 0
+        return
+    }
+    let at = e.cursor
+    if key == "i" {
+        vim_save(mut v, e); v.normal = false
+    } else if key == "a" {
+        vim_save(mut v, e); if at < line_end(e.text, at) { e.cursor = next_at(e.text, at) }; v.normal = false
+    } else if key == "I" {
+        vim_save(mut v, e); e.cursor = first_text(e.text, at); v.normal = false
+    } else if key == "A" {
+        vim_save(mut v, e); e.cursor = line_end(e.text, at); v.normal = false
+    } else if key == "o" || key == "O" {
+        vim_save(mut v, e)
+        let indent = e.text[line_start(e.text, at)..first_text(e.text, at)].clone()
+        if key == "o" {
+            let end = line_end(e.text, at)
+            splice(mut e, end, end, "\n$indent")
+            e.cursor = end + 1 + indent.len()
+        } else {
+            let start = line_start(e.text, at)
+            splice(mut e, start, start, "$indent\n")
+            e.cursor = start + indent.len()
+        }
+        v.normal = false
+    } else if key == "x" || key == "s" {
+        let to = at
+        for _ in 0..n { if to < line_end(e.text, to) { to = next_at(e.text, to) } }
+        if to > at { apply(mut v, mut e, if key == "s" { "c" } else { "d" }, at, to, false) } else if key == "s" { v.normal = false }
+    } else if key == "X" {
+        let from = at
+        for _ in 0..n { if from > line_start(e.text, at) { from = prev_at(e.text, from) } }
+        if from < at { apply(mut v, mut e, "d", from, at, false) }
+    } else if key == "D" || key == "C" {
+        apply(mut v, mut e, if key == "C" { "c" } else { "d" }, at, line_end(e.text, at), false)
+    } else if key == "S" {
+        let (from, to) = span(e.text, at, at, false, true)
+        apply(mut v, mut e, "c", from, to, true)
+    } else if key == "Y" {
+        let (from, to) = span(e.text, at, at, false, true)
+        apply(mut v, mut e, "y", from, to, true)
+        e.cursor = at
+    } else if key == "p" || key == "P" {
+        put(mut v, mut e, key == "p", n)
+    } else if key == "J" {
+        join_lines(mut v, mut e)
+    } else if key == "~" {
+        if at < line_end(e.text, at) {
+            vim_save(mut v, e)
+            let to = next_at(e.text, at)
+            let part = change_case(e.text[at..to].clone(), "~")
+            splice(mut e, at, to, part)
+            e.cursor = to
+        }
+    } else if key == "u" {
+        if !v.undo.is_empty() {
+            let state = v.undo[v.undo.len() - 1].clone()
+            v.undo.truncate(v.undo.len() - 1)
+            let (text, cursor) = state
+            v.redo.push((e.text.clone(), e.cursor))
+            e.text = text.clone()
+            e.cursor = cursor
+        }
+    } else if key == "v" || key == "V" {
+        v.visual = key.clone()
+        v.anchor = at
+    } else if motion(mut v, e.text, at, key, n) is .Some(found) {
+        let (target, _, _) = found
+        e.cursor = target
+    }
+    reset_pending(mut v)
+}
+
+fn finish_motion(mut v: Vim, mut e: LineEditor, target: u64, takes_end: bool, lines: bool) {
+    if v.op.is_empty() {
+        e.cursor = target
+        return
+    }
+    let op = v.op.clone()
+    let (from, to) = span(e.text, e.cursor, target, takes_end, lines)
+    apply(mut v, mut e, op, from, to, lines)
+}
+
+// Ctrl+R.
+pub fn vim_redo(mut v: Vim, mut e: LineEditor) {
+    if !v.redo.is_empty() {
+            let state = v.redo[v.redo.len() - 1].clone()
+            v.redo.truncate(v.redo.len() - 1)
+        let (text, cursor) = state
+        v.undo.push((e.text.clone(), e.cursor))
+        e.text = text.clone()
+        e.cursor = cursor
+    }
+}
+
+// Esc: back to Normal mode, or drop what is pending. False when there was nothing to do.
+pub fn vim_escape(mut v: Vim, mut e: LineEditor) -> bool {
+    if !v.normal {
+        v.normal = true
+        if e.cursor > line_start(e.text, e.cursor) { e.cursor = prev_at(e.text, e.cursor) }
+        if !v.replaying && !v.keys.is_empty() {
+            v.keys.push("\x1b")
+            v.last = v.keys.clone()
+            v.keys.clear()
+        }
+        return true
+    }
+    let busy = !v.visual.is_empty() || !v.op.is_empty() || !v.wait.is_empty() || v.count > 0
+    v.visual = ""
+    reset_pending(mut v)
+    v.keys.clear()
+    busy
+}
+
+// A typed character. True when vim used it (Normal or Visual mode).
+pub fn vim_char(mut v: Vim, mut e: LineEditor, ch: str) -> bool {
+    if !v.normal {
+        if !v.replaying && !v.keys.is_empty() { v.keys.push(ch.clone()) }
+        return false
+    }
+    if ch == "." && v.op.is_empty() && v.wait.is_empty() && v.visual.is_empty() {
+        v.count = 0
+        let again = v.last.clone()
+        v.replaying = true
+        for k in again {
+            if k == "\x1b" {
+                let _ = vim_escape(mut v, mut e)
+            } else if !vim_char(mut v, mut e, k.clone()) {
+                e.insert(k.clone())
+            }
+        }
+        v.replaying = false
+        return true
+    }
+    let before = e.text.clone()
+    if !v.replaying { v.keys.push(ch.clone()) }
+    normal_key(mut v, mut e, ch)
+    if !v.replaying && v.op.is_empty() && v.wait.is_empty() && v.visual.is_empty() && v.count == 0 && v.normal {
+        // A finished command: keep it for `.` only if it changed the text.
+        if e.text != before && ch != "u" { v.last = v.keys.clone() }
+        v.keys.clear()
+    }
+    true
+}

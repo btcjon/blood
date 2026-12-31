@@ -261,6 +261,8 @@ pub fn format_settings_summary(s: AppState) -> str {
     if !s.mcp_servers.is_empty() {
         out.push("  mcpServers:    ${std.text.join(s.mcp_servers, ", ")}\n")
     }
+    out.push("\nScreen: compact ${s.view.compact} (/compact-mode), timestamps ${s.view.timestamps} (/timestamps), tool calls ${if s.view.all_open { "detailed" } else { "compact" }} (/density),\n")
+    out.push("        vim keys ${if s.view.vim_all { "all" } else if s.view.vim { "nav" } else { "off" }} (/vim-mode), multiline ${s.view.multiline} (/multiline)")
     out.push("\nUpdate live with: /settings <key> <value>  (theme, approval, thinking, effort, model, provider, default)")
     out
 }

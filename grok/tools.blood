@@ -164,10 +164,22 @@ pub fn tool_edit_args(cwd: str, args: EditArgs) -> ToolResult needs { std.sys.Fs
         }
     }
     let diff = format_edit_diff(args.old_text, args.new_text)
+    let at: u64 = 1
+    let indent: u64 = 0
+    let before = current.split(args.old_text)
+    if !before.is_empty() {
+        let head = before[0].clone()
+        let start: u64 = 0
+        for i in 0..head.len() { if head.byte(i) == 10 { at += 1; start = i + 1 } }
+        // What the line holds before the replaced text, when it is only indentation.
+        let blank = true
+        for i in start..head.len() { if head.byte(i) != 32 && head.byte(i) != 9 { blank = false } }
+        if blank { indent = head.len() - start }
+    }
     ToolResult {
         tool_call_id: "",
         name: "edit",
-        output: "edited ${args.path}\n$diff",
+        output: "edited ${args.path}\n@@ line $at indent $indent\n$diff",
         is_error: false,
     }
 }

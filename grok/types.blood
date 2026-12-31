@@ -21,6 +21,11 @@ pub enum ThemeKind {
     Dark,
     Light,
     Nord,
+    TokyoNight,
+    Gruvbox,
+    RosePine,
+    Oscura,
+    Terminal,
 }
 
 @derive(Eq, Show, std.Json)
@@ -144,6 +149,9 @@ pub struct CliConfig {
     pub cwd: str = "",
     pub permission_mode: str = "",
     pub no_memory: bool = false,
+    pub api_key_file: str = "",
+    pub tool_call: str = "",
+    pub tool_args: str = "",
     pub memory_flush: bool = false,
     pub no_web: bool = false,
     pub no_subagents: bool = false,
@@ -333,6 +341,7 @@ pub struct AppState {
     pub hooks: Vec<Hook> = [],
     pub agents: Vec<AgentDef> = [],
     pub auto_mode: bool = false,
+    pub status_line: str = "",
     pub memory_flush: bool = false,
     pub loop_note: str = "",
     pub interactive: bool = false,
@@ -404,6 +413,7 @@ pub struct AppState {
     pub slash_menu_dismissed: bool = false,
     pub status_text: str = "ready",
     pub term_width: u64 = 80,
+    pub view: View = View {},
     pub term_height: u64 = 24,
     pub scroll_offset: u64 = 0,
     pub running: bool = true,
@@ -493,6 +503,7 @@ pub fn AppState.add_message(
     }
     let id = s.next_id
     let parent = s.branch_head
+    if !s.view.now.is_empty() && (role == .User || role == .Assistant) { s.view.times.push((id, s.view.now.clone())) }
     s.next_id = id + 1
     s.branch_head = id
     s.tokens_in += tokens_in
@@ -528,9 +539,14 @@ pub fn parse_mode(s: str) -> Option<Mode> {
 pub fn parse_theme(s: str) -> Option<ThemeKind> {
     let low = ascii_lower(s.trim())
     match low {
-        "dark" => .Some(.Dark),
-        "light" => .Some(.Light),
+        "dark" | "groknight" | "grok-night" => .Some(.Dark),
+        "light" | "grokday" | "grok-day" | "day" => .Some(.Light),
         "nord" => .Some(.Nord),
+        "tokyonight" | "tokyo-night" | "tokyo" => .Some(.TokyoNight),
+        "gruvbox-dark-hard" => .Some(.Gruvbox),
+        "rosepine" | "rose-pine" | "rosepine-moon" | "rose-pine-moon" => .Some(.RosePine),
+        "oscura" | "oscura-midnight" => .Some(.Oscura),
+        "terminal" | "terminal-default" | "transparent" | "native" => .Some(.Terminal),
         _ => .None,
     }
 }
@@ -857,6 +873,24 @@ pub fn parse_cli_args(args: [str]) -> CliConfig {
                     i += 1
                 }
             }
+            "--tool-call" | "--tool-args" => {
+                if i + 1 < args.len() {
+                    if a == "--tool-call" { cfg.tool_call = args[i + 1].clone() } else { cfg.tool_args = args[i + 1].clone() }
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "$a needs a value"
+                    i += 1
+                }
+            }
+            "--api-key-file" => {
+                if i + 1 < args.len() {
+                    cfg.api_key_file = args[i + 1].clone()
+                    i += 2
+                } else {
+                    cfg.unknown_flag = "--api-key-file needs a path"
+                    i += 1
+                }
+            }
             "--api-key" => {
                 if i + 1 < args.len() {
                     cfg.api_key = args[i + 1].clone()
@@ -1158,8 +1192,8 @@ pub fn parse_slash_command(input: str) -> Option<SlashCmd> {
     }
     match cmd {
         "help" | "?" => .Some(.Help),
-        "model" | "m" => .Some(.Model { spec: arg }),
-        "clear" | "new" => .Some(.Clear),
+        "model" | "m" | "models" => .Some(.Model { spec: arg }),
+        "clear" | "new" | "home" => .Some(.Clear),
         "compact" => .Some(.Compact),
         "session" | "status" => .Some(.Session),
         "sessions" => .Some(.Sessions),
@@ -1167,7 +1201,7 @@ pub fn parse_slash_command(input: str) -> Option<SlashCmd> {
         "name" | "rename" => .Some(.Rename { name: arg }),
         "clone" => .Some(.Clone),
         "export" => .Some(.Export { path: arg }),
-        "tree" | "history" => .Some(.Tree),
+        "tree" => .Some(.Tree),
         "fork" => {
             let id = std.num.parse_u64(arg) catch {
                 std.Malformed { .. } | std.Overflow { .. } => 0u64
@@ -1213,7 +1247,7 @@ pub fn split_first_word(s: str) -> (str, str) {
     (t, "")
 }
 
-pub fn all_slash_commands() -> [str; 59] {
+pub fn all_slash_commands() -> [str; 84] {
     [
         "/help", "/model", "/scoped-models", "/settings",
         "/tools", "/approval", "/plan", "/context", "/skills",
@@ -1226,6 +1260,7 @@ pub fn all_slash_commands() -> [str; 59] {
         "/rewind", "/delete", "/effort", "/always-approve", "/auto-review", "/workflow", "/workflows", "/deep-research", "/dream", "/view-plan", "/memory",
         "/remember", "/forget", "/flush", "/hooks", "/plugins", "/mcps",
         "/todos", "/loop", "/goal", "/btw", "/doctor", "/session-info",
+        "/history", "/home", "/find", "/jump", "/timeline", "/shortcuts", "/compact-mode", "/vim-mode", "/timestamps", "/multiline", "/density", "/expand-all", "/tasks", "/usage", "/context-window", "/config-agents", "/personas", "/docs", "/tutorial", "/release-notes", "/imagine", "/edit-prompt", "/import-claude", "/marketplace", "/privacy",
     ]
 }
 
@@ -1264,9 +1299,34 @@ pub fn builtin_slash_items() -> Vec<SlashItem> {
         SlashItem { cmd: "/thinking", desc: "show or set reasoning effort" },
         SlashItem { cmd: "/show-thinking", desc: "toggle thinking block display" },
         SlashItem { cmd: "/cd", desc: "change working directory" },
-        SlashItem { cmd: "/theme", desc: "switch theme (dark/light/nord)" },
+        SlashItem { cmd: "/theme", desc: "switch theme" },
         SlashItem { cmd: "/login", desc: "show Codex & API key auth info" },
         SlashItem { cmd: "/quit", desc: "exit Pi" },
+        SlashItem { cmd: "/history", desc: "search earlier prompts" },
+        SlashItem { cmd: "/home", desc: "start a fresh session" },
+        SlashItem { cmd: "/find", desc: "search the conversation" },
+        SlashItem { cmd: "/jump", desc: "go to an earlier turn" },
+        SlashItem { cmd: "/timeline", desc: "list the turns" },
+        SlashItem { cmd: "/shortcuts", desc: "show every key" },
+        SlashItem { cmd: "/compact-mode", desc: "toggle compact spacing" },
+        SlashItem { cmd: "/vim-mode", desc: "vim keys: nav, all or off" },
+        SlashItem { cmd: "/timestamps", desc: "toggle times" },
+        SlashItem { cmd: "/multiline", desc: "Enter adds a line" },
+        SlashItem { cmd: "/density", desc: "fold or open tool calls" },
+        SlashItem { cmd: "/expand-all", desc: "open every entry" },
+        SlashItem { cmd: "/tasks", desc: "background work pane" },
+        SlashItem { cmd: "/usage", desc: "tokens used this session" },
+        SlashItem { cmd: "/context-window", desc: "show or set the context window" },
+        SlashItem { cmd: "/config-agents", desc: "list agent definitions" },
+        SlashItem { cmd: "/personas", desc: "list agent definitions" },
+        SlashItem { cmd: "/docs", desc: "read the guide" },
+        SlashItem { cmd: "/tutorial", desc: "how to get started" },
+        SlashItem { cmd: "/release-notes", desc: "show what changed" },
+        SlashItem { cmd: "/imagine", desc: "generate an image" },
+        SlashItem { cmd: "/edit-prompt", desc: "write the prompt in your editor" },
+        SlashItem { cmd: "/import-claude", desc: "about Claude settings" },
+        SlashItem { cmd: "/marketplace", desc: "about plugins" },
+        SlashItem { cmd: "/privacy", desc: "what is sent where" },
     ]
 }
 

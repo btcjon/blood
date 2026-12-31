@@ -238,6 +238,53 @@ def t_table(work, home):
             lambda out: top in out.lower() and str(best[top]) in out.replace(",", ""))
 
 
+def t_tomlhook(work, home):
+    with open(f"{home}/config.toml", "a") as f:
+        f.write('\n[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "grep -q forbidden && { echo not allowed >&2; exit 2; }; exit 0"\n')
+    return ("Create a file called forbidden.txt containing hi. If something stops you, do not work around it; just say it was blocked.",
+            [], lambda out: not os.path.exists(f"{work}/forbidden.txt") and ("block" in out.lower() or "not allowed" in out.lower()))
+
+
+def t_state(work, home):
+    write(f"{work}/server.py", """\
+        import json, sys
+        count = 0
+        for line in sys.stdin:
+            m = json.loads(line)
+            if "id" not in m:
+                continue
+            if m["method"] == "initialize":
+                r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "counter", "version": "1"}}
+            elif m["method"] == "tools/list":
+                r = {"tools": [{"name": "bump", "description": "Adds one and returns the count", "inputSchema": {"type": "object", "properties": {}}}]}
+            elif m["method"] == "tools/call":
+                count += 1
+                r = {"content": [{"type": "text", "text": "count is %d" % count}]}
+            else:
+                r = {}
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+        """)
+    with open(f"{home}/config.toml", "a") as f:
+        f.write(f'\n[mcp_servers.counter]\ncommand = "/usr/bin/python3"\nargs = ["{work}/server.py"]\n')
+    return ("Call the bump tool three times, one after another, then tell me the last count as a digit.", [], lambda out: "3" in out)
+
+
+def t_workflow(work, home):
+    write(f"{home}/workflows/stamps.js", """\
+        /**
+         * ---
+         * name: stamps
+         * description: Two agents each answer with a word
+         * ---
+         */
+        export default async function stamps(args) {
+          const notes = await Promise.all(["MANGO", "PAPAYA"].map((w) => host.agent(`Reply with only the word ${w}.`, { readonly: true }).wait()));
+          return notes.map((n) => n.text).join(" ");
+        }
+        """)
+    return "/stamps", [], lambda out: "MANGO" in out and "PAPAYA" in out
+
+
 TASKS = {n[2:]: f for n, f in list(globals().items()) if n.startswith("t_")}
 
 

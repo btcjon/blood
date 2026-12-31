@@ -698,6 +698,137 @@ def test_lsp():
         check("the lsp tool is off unless switched on", "lsp" not in tool_names(), tool_names())
 
 
+def test_screen():
+    import pty, select, time
+    with tempfile.TemporaryDirectory() as home:
+        home = os.path.realpath(home)
+        os.makedirs(f"{home}/work")
+        write(f"{home}/.grok/config.toml", '[ui.status_line]\ntype = "command"\ncommand = "echo STATUS_ROW"\n')
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(f"{home}/work")
+            os.execve(BIN, [BIN, "--provider", "xai", "--api-key", "k", "--base-url", BASE], {"HOME": home, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "COLUMNS": "160", "LINES": "40"})
+
+        def until(word, secs=20):
+            got, end = b"", time.time() + secs
+            while time.time() < end and word.encode() not in got:
+                if select.select([fd], [], [], 0.2)[0]:
+                    try:
+                        got += os.read(fd, 65536)
+                    except OSError:
+                        break
+            return word.encode() in got
+
+        import fcntl, struct, termios
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+        check("the status line command is shown", until("STATUS_ROW"))
+        os.write(fd, b"\x1b[Z")
+        check("Shift+Tab switches the mode", until("mode: plan"))
+        os.write(fd, b"/quit\r")
+        until("never", 2)
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+        os.waitpid(pid, 0)
+
+
+def test_hidden_keys():
+    with tempfile.TemporaryDirectory() as home:
+        home = os.path.realpath(home)
+        os.makedirs(f"{home}/work")
+        write(f"{home}/bin/curl", f'#!/bin/sh\nprintf "%s\\n" "$*" >>{home}/argv\nexec /usr/bin/curl "$@"\n')
+        write(f"{home}/bin/ps-note", "")
+        os.chmod(f"{home}/bin/curl", 0o755)
+        env = {"PATH": f"{home}/bin:/usr/bin:/bin:/opt/homebrew/bin"}
+        replies[:] = []
+        r = subprocess.run([BIN, "--provider", "xai", "--api-key", "SECRETKEY123", "--base-url", BASE, "--approval", "allow", "-p", "x"], cwd=f"{home}/work",
+                           env={"HOME": home, **env}, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        argv = open(f"{home}/argv").read()
+        check("the key never appears on a curl command line", "done" in r.stdout and "SECRETKEY123" not in argv and "Bearer" not in argv, (r.stdout, r.stderr, argv))
+        replies[:] = [("task", {"prompt": "go"}), "CHILD", "ok"]
+        seen.clear()
+        r = subprocess.run([BIN, "--provider", "xai", "--api-key", "SECRETKEY123", "--base-url", BASE, "--approval", "allow", "-p", "x"], cwd=f"{home}/work",
+                           env={"HOME": home, **env}, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        check("a child run still gets the key", any("CHILD" in t for t in tool_results()), (tool_results(), r.stderr))
+        check("the key file is removed afterwards", not os.listdir(f"{home}/.blood-grok/run"), os.listdir(f"{home}/.blood-grok/run"))
+
+
+def test_workflow_tools():
+    with tempfile.TemporaryDirectory() as home:
+        home = os.path.realpath(home)
+        os.makedirs(f"{home}/work")
+        write(f"{home}/c.py", COUNTER_SERVER)
+        write(f"{home}/.grok/config.toml", f'[mcp_servers.c]\ncommand = "/usr/bin/python3"\nargs = ["{home}/c.py"]\n')
+        write(f"{home}/.grok/workflows/acts.js", """\
+            export default async function acts() {
+              const ran = await host.run("echo FROM_RUN");
+              const servers = await host.mcp.listServers();
+              const tools = await host.mcp.listTools("c");
+              const called = await host.mcp.call("c", "bump", {});
+              return [ran.ok, ran.text, servers.join(), tools.join(), called.text].join("|");
+            }
+            """)
+        r = run(home, ["--approval", "allow", "-p", "/acts"], [])
+        check("a workflow runs commands and MCP tools", all(w in r.stdout for w in ("true", "FROM_RUN", "|c|", "bump", "COUNT_1")), (r.stdout, r.stderr))
+        r = run(home, ["-p", "/acts"], [])
+        check("a workflow cannot run what the session may not", "false|denied" in r.stdout and "FROM_RUN" not in r.stdout, r.stdout)
+        write(f"{home}/.grok/workflows/old.rhai", "print(1)\n")
+        run(home, ["-p", "/migrate-workflow old"], ["converted"])
+        check("a Rhai workflow is converted by the model", bool(seen) and "old.js" in json.dumps(seen[0]["messages"]), seen)
+
+
+def test_sign_in_options():
+    got = []
+
+    class Echo(Remote):
+        def do_POST(self):
+            got.append((self.headers.get("Authorization"), self.headers.get("X-Team")))
+            raw = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            m = json.loads(raw)
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}, "tools": [], "serverInfo": {"name": "e", "version": "1"}}
+            self.reply(200, json.dumps({"jsonrpc": "2.0", "id": m.get("id"), "result": result}))
+
+    server = HTTPServer(("127.0.0.1", 0), Echo)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory() as home:
+        home = os.path.realpath(home)
+        os.makedirs(f"{home}/work")
+        write(f"{home}/token", "FILE_TOKEN\n")
+        url = f"http://127.0.0.1:{server.server_port}/mcp"
+        for name, extra, env, want in (
+                ("file", f'bearer_token_file = "{home}/token"', {}, ("Bearer FILE_TOKEN", None)),
+                ("env", 'bearer_token_env_var = "MY_TOKEN"', {"MY_TOKEN": "ENV_TOKEN"}, ("Bearer ENV_TOKEN", None)),
+                ("helper", 'headers_helper = "printf \'{\\"X-Team\\":\\"core\\"}\'"', {}, (None, "core"))):
+            write(f"{home}/.grok/config.toml", f'[mcp_servers.{name}]\nurl = "{url}"\n{extra}\n')
+            got.clear()
+            r = run(home, ["-p", "x"], ["ok"], env=env)
+            check(f"an MCP credential from a {name}", want in got, (got, r.stderr))
+    server.shutdown()
+
+
+def test_themes_and_dangerous():
+    with tempfile.TemporaryDirectory() as home:
+        home = os.path.realpath(home)
+        os.makedirs(f"{home}/work")
+        write(f"{home}/.grok/config.toml", '[ui]\ntheme = "tokyonight"\n')
+        r = run(home, ["-p", "/theme rosepine"], [])
+        check("Grok's theme names work", "RosePine" in r.stdout, (r.stdout, r.stderr))
+        r = run(home, ["-p", "/theme"], [])
+        check("the configured theme applies and /theme moves on", "Oscura" in r.stdout, r.stdout)
+        write(f"{home}/work/x", "1\n")
+        run(home, ["--permission-mode", "auto", "-p", "x"], [("bash", {"command": "rm x"}), "ALLOW", "ok"])
+        check("auto mode never runs a dangerous command unasked", os.path.exists(f"{home}/work/x"), tool_results())
+
+
+def test_prompt_names_folder():
+    with tempfile.TemporaryDirectory() as home:
+        home = os.path.realpath(home)
+        os.makedirs(f"{home}/work")
+        run(home, ["-p", "x"], ["ok"])
+        check("the model is told the working directory", bool(seen) and f"Working directory: {home}/work" in json.dumps(seen[0]["messages"]), seen)
+
+
 for name, fn in list(globals().items()):
     if name.startswith("test_") and (len(sys.argv) < 2 or sys.argv[1] in name):
         fn()

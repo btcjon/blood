@@ -67,7 +67,7 @@ pub fn start_workflow(s: AppState, name: str, raw_args: str) -> str needs { std.
     let file = ""
     for (n, f) in workflow_list(s) { if n == name { file = f.clone() } }
     if file.is_empty() { return "No workflow named $name. /workflow list shows them." }
-    if file.ends_with(".rhai") { return "$file is a Rhai script. Ask me to convert it into $name.js beside it, then start it again." }
+    if file.ends_with(".rhai") { return "$file is a Rhai script. /migrate-workflow $name converts it." }
 
     let budget: u64 = 128
     let rest = raw_args.trim().clone()
@@ -87,9 +87,15 @@ pub fn start_workflow(s: AppState, name: str, raw_args: str) -> str needs { std.
     let id = "wf_${std.sys.Process.pid()}_${sorted_names(runs_dir(s)).len()}"
     let background = s.interactive || s.output_format == "acp"
     let policy = if s.approval_policy == .AllowAll && !s.plan_mode { "allow" } else { "deny" }
-    let argv: Vec<str> = ["node", helper_path("workflow.mjs"), "run", file, args, "${runs_dir(s)}/$id", name.clone(), "$budget", policy.clone(), if background { deliveries_dir(s) } else { "" }, "--"]
+    let argv: Vec<str> = ["node", helper_path("workflow.mjs"), "run", file.clone(), args, "${runs_dir(s)}/$id", name.clone(), "$budget", policy.clone(), if background { deliveries_dir(s) } else { "" }, "--"]
     argv.push(own_program())
     for a in child_flags(s) { argv.push(a.clone()) }
+    if s.auto_mode && !s.plan_mode { argv.push("--permission-mode"); argv.push("auto") }
+    // Research has to open its sources. Deny rules still apply.
+    if file == helper_path("workflows/deep-research.js") {
+        argv.push("--allow")
+        argv.push("WebFetch")
+    }
     if background {
         let line: Vec<str> = []
         for a in argv { line.push(shell_quote(a)) }
@@ -119,4 +125,31 @@ pub fn workflow_command(s: AppState, args: str) -> str needs { std.sys.Fs, std.s
         return text
     }
     start_workflow(s, word, rest)
+}
+
+// One tool call on behalf of a workflow module, printed as JSON.
+pub fn run_single_tool(mut s: AppState, name: str, raw_args: str) -> str needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
+    ensure_mcp(mut s)
+    if name == "__mcp_servers" || name == "__mcp_tools" {
+        let server = if try_json(raw_args) is .Some(doc) { json_str_field(doc, "server") } else { "" }
+        let found: Vec<str> = []
+        for t in s.mcp_tools {
+            let parts = t.full.split("__")
+            if parts.len() < 3 || parts[0] != "mcp" { continue }
+            if name == "__mcp_servers" {
+                let owner = parts[1].clone()
+                if !found.contains(owner) { found.push(owner) }
+            } else if parts[1] == server {
+                found.push(t.tool.clone())
+            }
+        }
+        return "{\"ok\":true,\"text\":${json_string(std.text.join(found, "\n"))}}"
+    }
+    let parsed: Option<std.json.Value> = try_json(raw_args)
+    let .Some(args) = parsed else { return "{\"ok\":false,\"text\":\"bad arguments\"}" }
+    let call = tool_call_from_json("wf-${std.sys.Process.pid()}", name, args)
+    let allowed = is_tool_enabled(s, call.name) && (!call_needs_approval(s, call) || extra_allows(s, call) || s.approval_policy == .AllowAll)
+    if !allowed { return "{\"ok\":false,\"text\":${json_string("denied by approval policy: $name")}}" }
+    let result = run_tool(s, call)
+    "{\"ok\":${!result.is_error},\"text\":${json_string(result.output)}}"
 }

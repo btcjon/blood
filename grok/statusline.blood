@@ -1,0 +1,48 @@
+namespace blood_pi
+
+// Grok Build's optional status line, from [ui.status_line]. It takes the place of the
+// left half of the footer.
+
+pub fn status_line_text(s: AppState) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let entries: Vec<TomlEntry> = parse_toml(read_or_empty("${grok_home(s.home)}/config.toml"))
+    let own = parse_toml(read_or_empty("${state_dir(s.home)}/config.toml"))
+    for e in own { entries.push(e.clone()) }
+    let kind = ""
+    let command = ""
+    for e in entries {
+        if e.table != "ui.status_line" { continue }
+        if e.key == "type" { kind = toml_text(e.value) }
+        if e.key == "command" { command = toml_text(e.value) }
+    }
+    if kind == "builtin" {
+        let items = toml_string_list(entries.view_of(), "ui.status_line", "items")
+        if items.is_empty() { items = ["cwd", "model", "context"] }
+        let parts: Vec<str> = []
+        for item in items {
+            if item == "cwd" {
+                let names = s.cwd.split("/")
+                parts.push(names[names.len() - 1].clone())
+            } else if item == "model" {
+                parts.push(s.model.clone())
+            } else if item == "context" {
+                let window = context_window_for(s.provider, s.model)
+                let path = branch_path(s.messages.view_of(), s.branch_head)
+                if window > 0 { parts.push("${estimate_context_tokens(s, path.view_of()) * 100 / window}% ctx") }
+            } else if item == "session-name" && !s.session_name.is_empty() {
+                parts.push(s.session_name.clone())
+            }
+        }
+        return std.text.join(parts, " | ")
+    }
+    if kind != "command" || command.is_empty() { return "" }
+    if command.starts_with("~/") { command = "${s.home}/${command[2..command.len()]}" }
+    let payload = "{\"cwd\":${json_string(s.cwd)},\"session_id\":${json_string(s.session_id)},\"model\":{\"id\":${json_string(s.model)},\"display_name\":${json_string(s.model)}},\"workspace\":{\"current_dir\":${json_string(s.cwd)}}}\n"
+    let (ok, out) = run_helper(["/usr/bin/perl", "-e", "alarm 10; exec @ARGV", "/bin/sh", "-c", command.clone()], payload)
+    if !ok { return "status line failed" }
+    out.split("\n")[0].clone()
+}
+
+fn toml_text(value: str) -> str {
+    let doc = std.json.Value.parse(value) catch { std.json.Bad { .. } => return value.clone() }
+    doc.as_str() ?? value.clone()
+}

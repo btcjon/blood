@@ -223,10 +223,11 @@ test "tui renders viewport frame, header, messages, diff output, and footer" {
     let ed = LineEditor.new()
     ed.insert("/he")
     let frame = render_viewport_frame(s, ed, false)
-    assert frame.contains("pi")
+    assert frame.contains("❯ ")
     assert frame.contains("fix the bug")
     assert frame.contains("Updated the file.")
-    assert frame.contains("edit")
+    assert frame.contains("Edited")
+    assert frame.contains("+ new")
     assert frame.contains("anthropic/claude-sonnet-4-5")
     assert frame.contains("/he")
 }
@@ -337,7 +338,7 @@ test "live slash popup filters built-ins, skills, and prompt templates" {
     assert sk_items.len() == 1
     assert sk_items[0].cmd == "/skill:audit"
 
-    let tpl_items = filtered_slash_items("/fi", skills.view_of(), templates.view_of())
+    let tpl_items = filtered_slash_items("/fix", skills.view_of(), templates.view_of())
     assert tpl_items.len() == 1
     assert tpl_items[0].cmd == "/fix"
 
@@ -938,4 +939,54 @@ test "xAI sessions offer search and subagent tools unless turned off" {
             assert off.mcp_tools.len() == 5u64
         }
     }
+}
+
+test "image references survive text outside ASCII" {
+    assert image_refs("héllo — “quotes” ✓ @a.png ünd").len() == 1u64
+    assert image_refs("日本語のテキストだけ").is_empty()
+}
+
+fn vim_run(text: str, at: u64, keys: str) -> str {
+    let v = Vim { normal: true }
+    let e = LineEditor.new()
+    e.text = text.clone()
+    e.cursor = at
+    for i in 0..keys.len() {
+        let ch = keys[i..i + 1].clone()
+        if ch == "^" {
+            let _ = vim_escape(mut v, mut e)
+        } else if !vim_char(mut v, mut e, ch) {
+            e.insert(ch)
+        }
+    }
+    e.text.clone()
+}
+
+test "vim motions, operators, counts, undo and repeat" {
+    assert vim_run("one two three", 0, "dw") == "two three"
+    assert vim_run("one two three", 0, "2dw") == "three"
+    assert vim_run("one two three", 0, "cwuno^") == "uno two three"
+    assert vim_run("one two three", 0, "dwu") == "one two three"
+    assert vim_run("one two three", 0, "dw.") == "three"
+    assert vim_run("abc", 0, "x.") == "c"
+    assert vim_run("abc def", 0, "fdD") == "abc "
+    assert vim_run("abc def", 0, "dtd") == "def"
+    assert vim_run("a\nb\nc", 0, "dd") == "b\nc"
+    assert vim_run("a\nb\nc", 0, "yyp") == "a\na\nb\nc"
+    assert vim_run("a\nb", 0, "J") == "a b"
+    assert vim_run("abc def", 0, "vllU") == "ABC def"
+    assert vim_run("abc def", 0, "vllyf P") != "abc def"
+    assert vim_run("a\nb\nc", 0, "Vjd") == "c"
+    assert vim_run("abc", 0, "rz") == "zbc"
+    assert vim_run("abc", 0, "Aend^") == "abcend"
+    assert vim_run("x", 0, "ohi^") == "x\nhi"
+    assert vim_run("é two", 0, "dw") == "two"
+    assert vim_run("", 0, "xddpu") == ""
+}
+
+test "keybindings.toml moves a Ctrl key to an action" {
+    let remaps = key_remaps_from(["copy_last_reply=\"Ctrl+Y\"", "stash_prompt=[]", "toggle_tasks=\"F5\""])
+    assert remaps.len() == 1
+    let typed: Vec<u8> = [25]
+    assert remap_key_bytes(remaps.view_of(), typed.view_of())[0] == 15
 }

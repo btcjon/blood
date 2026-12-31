@@ -237,6 +237,13 @@ fn mcp_command(home: str, cwd: str, args: [str]) -> u8 needs { std.sys.Stdio, st
                 // The helper talks to the user directly, so it runs on this terminal.
                 let cmd = std.sys.command("/usr/bin/python3")
                 for a in [helper_path("mcp_oauth.py"), verb.clone(), mcp_credentials(home), url] { std.sys.arg(mut cmd, a.clone()) }
+                if try_json(server.json) is .Some(entry) {
+                    let pinned = if entry.get_view("oauth") is .Some(o) { std.json.encode<std.json.Value>(o.to_owned()) } else {
+                        let id = json_str_field(entry, "oauth_client_id")
+                        if id.is_empty() { "{}" } else { "{\"clientId\":${json_string(id)}}" }
+                    }
+                    std.sys.arg(mut cmd, pinned)
+                }
                 let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => return oops(kind.message()) }
                 say("${res.stderr}${res.stdout}".trim())
                 // Forget the remembered failure so the next run connects.

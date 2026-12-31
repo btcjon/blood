@@ -1,7 +1,8 @@
 namespace blood_pi
 
-pub const ALT_SCREEN_ON: str = "\x1b[?1049h"
-pub const ALT_SCREEN_OFF: str = "\x1b[?1049l"
+// The alternate screen, with wheel scrolling reported.
+pub const ALT_SCREEN_ON: str = "\x1b[?1049h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+pub const ALT_SCREEN_OFF: str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1049l"
 pub const CURSOR_HIDE: str = "\x1b[?25l"
 pub const CURSOR_SHOW: str = "\x1b[?25h"
 
@@ -126,6 +127,25 @@ pub fn render_message(m: Message, s: AppState, use_color: bool) -> str {
     out
 }
 
+// Shift+Tab, as in Grok: normal, plan, auto, always-approve.
+pub fn cycle_mode(mut s: AppState) {
+    if s.plan_mode {
+        set_plan_mode(mut s, false)
+        s.auto_mode = true
+        s.status_text = "mode: auto"
+    } else if s.auto_mode {
+        s.auto_mode = false
+        s.approval_policy = .AllowAll
+        s.status_text = "mode: always-approve"
+    } else if s.approval_policy == .AllowAll {
+        s.approval_policy = .Ask
+        s.status_text = "mode: ask"
+    } else {
+        set_plan_mode(mut s, true)
+        s.status_text = "mode: plan"
+    }
+}
+
 pub fn render_footer(s: AppState, use_color: bool) -> str {
     let p = active_palette(s)
     let w = if s.term_width > 20 { s.term_width } else { 80 }
@@ -157,6 +177,7 @@ pub fn render_footer(s: AppState, use_color: bool) -> str {
     }
     let left = "${s.cwd}$branch_part  ·  ${s.provider}/${codex_display_model(s.provider, s.model)} [$key_part]$scroll_part"
     let right_full = "↑${s.tokens_in} ↓${s.tokens_out} tok  ·  ${s.status_text}"
+    if !s.status_line.is_empty() { left = "${s.status_line}$scroll_part" }
     let left_len = visible_len(left)
     let right_len = visible_len(right_full)
     let line = if left_len + right_len + 2 <= w {
@@ -552,45 +573,6 @@ pub fn render_thinking_picker(s: AppState, p: Palette, cols: u64, use_color: boo
 pub fn render_viewport_frame(s: AppState, editor: LineEditor, use_color: bool) -> str {
     let p = active_palette(s)
     let cols = if s.term_width >= 20 { s.term_width } else { 80 }
-    let rows = if s.term_height >= 10 { s.term_height } else { 24 }
-    let header_str = render_header(s, use_color)
-    let footer_str = render_footer(s, use_color)
-    let header_lines = header_str.lines()
-    let footer_lines = footer_str.lines()
-
-    // Prepare single-line or multiline draft with horizontal clamping around cursor.
-    let raw_draft_lines = editor.text.split("\n")
-    let draft_count = if raw_draft_lines.is_empty() { 1 } else { raw_draft_lines.len() }
-    let cur_byte = editor.text.floor_char_boundary(std.num.min(editor.cursor, editor.text.len()))
-    let before_cursor = editor.text[0..cur_byte].clone()
-    let cur_parts = before_cursor.split("\n")
-    let cur_line_idx = if cur_parts.len() > 0 { cur_parts.len() - 1 } else { 0 }
-    let cur_col_chars = if cur_parts.len() > 0 { visible_len(cur_parts[cur_parts.len() - 1]) } else { 0 }
-
-    let max_draft_rows: u64 = 4
-    let shown_draft_rows = std.num.min(draft_count, max_draft_rows)
-    let draft_start: u64 = if cur_line_idx >= shown_draft_rows {
-        cur_line_idx + 1 - shown_draft_rows
-    } else {
-        0
-    }
-    let draft_end = std.num.min(draft_start + shown_draft_rows, draft_count)
-
-    let body_raw = ""
-    let active = branch_path(s.messages.view_of(), s.branch_head)
-    if active.is_empty() {
-        body_raw.push("\n")
-        body_raw.push(style_text("  Ready. Type a prompt, !<cmd> for bash, or /help for commands.", p.muted, use_color))
-        body_raw.push("\n")
-        body_raw.push(style_text("  Keys: ↑/↓ history · Tab autocomplete · Ctrl-J newline · PgUp/PgDn scroll · Ctrl-L redraw", p.muted, use_color))
-        body_raw.push("\n")
-    } else {
-        for m in active {
-            body_raw.push(render_message(m, s, use_color))
-        }
-    }
-    let body_lines = body_raw.lines()
-
     let popup_lines = if s.thinking_picker_open {
         render_thinking_picker(s, p, cols, use_color)
     } else if s.fork_picker_open {
@@ -602,90 +584,7 @@ pub fn render_viewport_frame(s: AppState, editor: LineEditor, use_color: bool) -
     } else {
         render_slash_popup(s, editor, p, cols, use_color)
     }
-    let chrome = header_lines.len() + footer_lines.len() + shown_draft_rows + popup_lines.len()
-    let body_cap = if rows > chrome { rows - chrome } else { 3 }
-    let total = body_lines.len()
-    let max_scroll = if total > body_cap { total - body_cap } else { 0 }
-    let scroll = std.num.min(s.scroll_offset, max_scroll)
-    let end = total - scroll
-    let start = if end > body_cap { end - body_cap } else { 0 }
-
-    let frame = "$CURSOR_HIDE\x1b[H"
-    for hl in header_lines {
-        frame.push("$hl\x1b[K\r\n")
-    }
-    let drawn: u64 = 0
-    for i in start..end {
-        frame.push("${body_lines[i]}\x1b[K\r\n")
-        drawn += 1
-    }
-    while drawn < body_cap {
-        frame.push("\x1b[K\r\n")
-        drawn += 1
-    }
-    for pl in popup_lines {
-        frame.push("$pl\x1b[K\r\n")
-    }
-    for fl in footer_lines {
-        frame.push("$fl\x1b[K\r\n")
-    }
-
-    let text_cap = if cols > 6 { cols - 5 } else { 15 }
-    let cursor_screen_row = rows
-    let cursor_screen_col: u64 = 5
-    for di in draft_start..draft_end {
-        let prefix = if di == 0 {
-            style_text("π › ", "$BOLD${p.accent}", use_color)
-        } else {
-            style_text("  · ", p.muted, use_color)
-        }
-        let line_text = if di < raw_draft_lines.len() { raw_draft_lines[di].clone() } else { "" }
-        let slice_text = line_text.clone()
-        if di == cur_line_idx {
-            let line_vis = visible_len(line_text)
-            let h_start: u64 = if cur_col_chars >= text_cap {
-                cur_col_chars + 1 - text_cap
-            } else {
-                0
-            }
-            if h_start > 0 || line_vis > text_cap {
-                let b_idx: u64 = 0
-                let c_idx: u64 = 0
-                let start_b: u64 = 0
-                let end_b: u64 = line_text.len()
-                let found_end = false
-                while b_idx < line_text.len() {
-                    if c_idx == h_start {
-                        start_b = b_idx
-                    }
-                    if c_idx == h_start + text_cap {
-                        end_b = b_idx
-                        found_end = true
-                        break
-                    }
-                    let d = std.text.decode_char(line_text, b_idx)
-                    b_idx += d.len
-                    c_idx += 1
-                }
-                if !found_end {
-                    end_b = line_text.len()
-                }
-                slice_text = line_text[start_b..end_b].clone()
-            }
-            let row_offset = di - draft_start
-            cursor_screen_row = rows - shown_draft_rows + 1 + row_offset
-            let col_in_view = if cur_col_chars >= h_start { cur_col_chars - h_start } else { 0 }
-            cursor_screen_col = std.num.min(5 + col_in_view, cols)
-        } else if visible_len(line_text) > text_cap {
-            slice_text = truncate_text(line_text, text_cap)
-        }
-        frame.push("$prefix$slice_text\x1b[K")
-        if di + 1 < draft_end {
-            frame.push("\r\n")
-        }
-    }
-    frame.push("\x1b[${cursor_screen_row};${cursor_screen_col}H$CURSOR_SHOW")
-    frame
+    render_view(s, editor, popup_lines.view_of(), use_color)
 }
 
 pub fn render_help() -> str {
@@ -715,7 +614,7 @@ pub fn render_help() -> str {
     out.push("  /thinking [level]    show or set reasoning effort\n")
     out.push("  /show-thinking       toggle display of assistant thinking blocks\n")
     out.push("  /cd <dir>            change working directory\n")
-    out.push("  /theme <name>        switch theme: dark, light, or nord\n")
+    out.push("  /theme <name>        switch theme (no name: next one)\n")
     out.push("  /login               show API key / auth.json configuration\n")
     out.push("  /quit, /exit, /q     exit Pi\n")
     out.push("\nDirect local commands:\n")
@@ -1160,13 +1059,16 @@ pub fn handle_slash(cmd: SlashCmd, mut s: AppState) -> str needs { std.sys.Env, 
         .Login { .. } => login_help(),
         .Theme { name } => {
             if name.is_empty() {
-                "Current theme: ${s.theme} (options: dark, light, nord)"
+                s.theme = next_theme(s.theme)
+                save_theme(s.home, "${s.theme}")
+                "Theme: ${s.theme}. Names: groknight, grokday, tokyonight, gruvbox-dark-hard, rosepine, oscura, terminal, nord."
             } else if parse_theme(name) is .Some(t) {
                 s.theme = t
+                save_theme(s.home, name)
                 s.status_text = "theme: $t"
                 "Switched theme to $t."
             } else {
-                "Unknown theme '$name'. Choose dark, light, or nord."
+                "Unknown theme '$name'. Names: groknight, grokday, tokyonight, gruvbox-dark-hard, rosepine, oscura, terminal, nord."
             }
         }
         .Quit => {
@@ -1204,7 +1106,7 @@ pub fn maybe_expand_template_or_skill(trimmed: str, s: AppState) -> Option<str> 
     .None
 }
 
-fn grok_prompt_line(line: str, mut s: AppState) -> Option<str> {
+fn grok_prompt_line(line: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !line.starts_with("/") { return .None }
     let parts = split_first_word(line[1..line.len()])
     grok_prompt(parts.0, parts.1, mut s)
@@ -1429,6 +1331,8 @@ pub fn stream_turn_in_tty(
     s.history.push(trimmed.clone())
     s.scroll_offset = 0
     refresh_clock(mut s)
+    s.view.focus = false
+    let started = s.clock_ms
     if maybe_expand_template_or_skill(trimmed, s) is .Some(expanded) {
         trimmed = expanded
     } else if parse_slash_command(trimmed) is .Some(cmd) {
@@ -1493,6 +1397,7 @@ pub fn stream_turn_in_tty(
 
             let in_buf = std.bytes.Bytes.new()
             let done = false
+            let beat: u64 = 0
             while !done {
                 let dirty = false
                 while true {
@@ -1519,6 +1424,8 @@ pub fn stream_turn_in_tty(
                         .Err(.Empty) | .Err(.Closed) => break,
                     }
                 }
+                beat += 1
+                if beat % 6 == 0 { s.view.tick += 1; dirty = true }
                 if dirty {
                     refresh_winsize(mut s)
                     let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
@@ -1548,7 +1455,17 @@ pub fn stream_turn_in_tty(
                 if got_data {
                     let keys = decode_keys(read_bytes.view_of())
                     let key_dirty = false
-                    for k in keys {
+                    for raw_key in keys {
+                        let k = pointer(mut s, mut editor, raw_key)
+                        if k == .CtrlO {
+                            // Send now: stop this turn and run what was typed next.
+                            queue_message(mut s, mut editor, false)
+                            s.view.send_now = true
+                            cancel_flag.store(true, .Release)
+                            key_dirty = true
+                            continue
+                        }
+                        if view_key(mut s, mut editor, k) { key_dirty = true; continue }
                         match k {
                             .Char { ch } => {
                                 editor.insert(ch)
@@ -1660,7 +1577,7 @@ pub fn stream_turn_in_tty(
             s.messages[msg_idx].tool_calls = []
             s.messages[msg_idx].tool_call = .None
             s.status_text = "cancelled"
-            restore_queued(mut s, mut editor)
+            if s.view.send_now { s.view.send_now = false } else { restore_queued(mut s, mut editor) }
             break
         }
         if reply.is_error && attempt < s.retry_max && is_transient_error(reply.text) {
@@ -1704,6 +1621,8 @@ pub fn stream_turn_in_tty(
                     continue
                 }
                 s.status_text = "ready"
+                refresh_clock(mut s)
+                s.view.worked.push((stream_msg_id, if s.clock_ms > started { s.clock_ms - started } else { 0 }))
                 capture_memory(s, trimmed, reply.text)
                 break
             }
@@ -1714,6 +1633,7 @@ pub fn stream_turn_in_tty(
         for asked in reply.tool_calls {
             let tc = effective_call(s, asked)
             let tr = run_tool_with_approval_tty(tc, mut s, editor, use_color)
+            take_typed(mut s, mut editor)
             denial_hooks(s, tc, tr)
             s.status_text = if tr.is_error { "tool error" } else { "ok" }
             let _ = s.add_message(.Tool, tr.output.clone(), "", .None, [], .Some(tr))
@@ -1729,15 +1649,31 @@ pub fn prompt_tool_approval(
     editor: LineEditor,
     use_color: bool,
 ) -> ApprovalDecision needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc, StdioProcSys } {
-    let prompt_msg = "Approve tool `${tool_summary(tc)}`?  [y] allow once  [s] allow '${tc.name}' for session  [p] always allow ${grant_label(tc)} in this project  [n] deny"
-    let _ = s.add_message(.System, prompt_msg)
-    notify_hooks(s, "permission_prompt", prompt_msg)
+    s.view.asking = grant_label(tc)
+    s.view.asking_tool = tc.name.clone()
+    s.view.asking_detail = tool_summary(tc)
+    s.view.asking_full = false
+    s.view.overlay = "approve"
+    s.view.cursor = 0
+    s.view.focus = false
+    notify_hooks(s, "permission_prompt", "Approve ${tool_summary(tc)}")
     s.status_text = "approval: [y/s/p/n]"
     refresh_winsize(mut s)
     let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
         std.sys.IoError { .. } => ()
     }
+    let decision = approval_answer(tc, mut s, editor, use_color)
+    s.view.overlay = ""
+    s.status_text = "ready"
+    decision
+}
 
+fn approval_answer(
+    tc: ToolCall,
+    mut s: AppState,
+    editor: LineEditor,
+    use_color: bool,
+) -> ApprovalDecision needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.os.Libc, StdioProcSys } {
     let last_w = s.term_width
     let last_h = s.term_height
     while true {
@@ -1766,7 +1702,26 @@ pub fn prompt_tool_approval(
         if got_data {
             let keys = decode_keys(read_bytes.view_of())
             for k in keys {
+                let chosen: u64 = APPROVAL_CHOICES
                 match k {
+                    .Up => { if s.view.cursor > 0 { s.view.cursor -= 1 } }
+                    .Down => { if s.view.cursor + 1 < APPROVAL_CHOICES { s.view.cursor += 1 } }
+                    .Tab => s.view.cursor = (s.view.cursor + 1) % APPROVAL_CHOICES,
+                    .CtrlF => s.view.asking_full = !s.view.asking_full,
+                    .Enter => chosen = s.view.cursor,
+                    .Char { ch: typed } => { if typed == "1" { chosen = 0 } else if typed == "2" { chosen = 1 } else if typed == "3" { chosen = 2 } }
+                    _ => (),
+                }
+                if chosen == 0 { return .AllowOnce }
+                if chosen == 1 { return .AllowSession }
+                if chosen == 2 { return .Deny }
+                if chosen == 3 && k == .Enter { save_grant(s, tc); return .AllowOnce }
+                match k {
+                    .Up | .Down | .Tab | .CtrlF => {
+                        let _ = write_stdout(render_viewport_frame(s, editor, use_color)) catch {
+                            std.sys.IoError { .. } => ()
+                        }
+                    }
                     .Char { ch } => {
                         let low = ascii_lower(ch)
                         if low == "y" {
@@ -2635,6 +2590,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
     let last_h = s.term_height
     write_stdout("$ALT_SCREEN_ON$CLEAR_SCREEN")?
     let editor = LineEditor.new()
+    s.status_line = status_line_text(s)
     write_stdout(render_viewport_frame(s, editor, use_color))?
 
     while s.running {
@@ -2667,7 +2623,10 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
             continue
         }
         let keys = decode_keys(remap_key_bytes(s.key_remaps.view_of(), read_bytes.view_of()).view_of())
-        for k in keys {
+        for raw_key in keys {
+            let pointed = pointer(mut s, mut editor, raw_key)
+            let k = shortcut_key(mut s, mut editor, pointed)
+            if view_key(mut s, mut editor, k) { continue }
             match k {
                 .Char { ch } => {
                     if s.thinking_picker_open {
@@ -2789,22 +2748,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                         editor.cursor = editor.text.len()
                     }
                 }
-                .CtrlP => {
-                    let spec = next_model_spec(s)
-                    if !spec.is_empty() {
-                        s.status_text = dispatch_slash(.Model { spec }, mut s)
-                    }
-                }
-                .ShiftTab => {
-                    let level = next_thinking_level(s)
-                    if !level.is_empty() {
-                        s.reasoning_effort = level
-                        s.status_text = "reasoning ${s.reasoning_effort}"
-                    }
-                }
-                .CtrlT => {
-                    s.status_text = dispatch_slash(.ShowThinking, mut s)
-                }
+                .ShiftTab => cycle_mode(mut s),
                 .CtrlG => {
                     match edit_externally(editor.text) {
                         .Ok(text) => {
@@ -2906,7 +2850,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                         let bare_share = submitted.trim() == "/share"
                         let bare_thinking = submitted.trim() == "/thinking"
                         let bare_fork = submitted.trim() == "/fork"
-                        let bare_tree = submitted.trim() == "/tree" || submitted.trim() == "/history"
+                        let bare_tree = submitted.trim() == "/tree"
                         let thinking_query = if submitted.trim().starts_with("/thinking ") {
                             let q_raw = submitted.trim()
                             q_raw[10..q_raw.len()].trim()
@@ -2992,6 +2936,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                                     stream_turn_in_tty(queued, mut s, mut editor, use_color)?
                                 }
                             }
+                            s.status_line = status_line_text(s)
                             if !s.no_session && !session_path.is_empty() {
                                 let cur_path = default_session_path(s.home, s.cwd, s.session_id, s.session_dir)
                                 let _ = save_session(cur_path, s) catch { std.sys.IoError { .. } => () }
@@ -3020,7 +2965,7 @@ pub fn run_interactive_tty(mut s: AppState, use_color: bool, session_path: str) 
                         s.slash_menu_dismissed = true
                     }
                 }
-                .Unknown => ()
+                _ => ()
             }
             if !s.running {
                 break

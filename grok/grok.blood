@@ -128,20 +128,19 @@ fn server_search(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.Fs, 
     let query = argument(call, "query")
     if query.is_empty() { return tool_reply(call, "a query is required", true) }
     let base = if s.base_url.is_empty() { "https://api.x.ai" } else { s.base_url.clone() }
+    if base.ends_with("/") { base = base[0..(base.len() - 1)].clone() }
+    if base.ends_with("/v1") { base = base[0..(base.len() - 3)].clone() }
     let payload = "{\"model\":${json_string(s.model)},\"input\":[{\"role\":\"user\",\"content\":${json_string(query)}}],\"tools\":[{\"type\":${json_string(call.name)}}]}"
     let tmp = "/tmp/blood_grok_search_${std.sys.Process.pid()}.json"
     std.sys.write_text(tmp, payload) catch { std.sys.IoError { .. } => return tool_reply(call, "could not write the request", true) }
     let cmd = std.sys.command("curl")
     for a in ["-sS", "--max-time", "120", "-H", "Content-Type: application/json"] { std.sys.arg(mut cmd, a) }
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, "Authorization: Bearer ${s.api_key}")
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@$tmp")
-    std.sys.arg(mut cmd, "$base/v1/responses")
-    let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return tool_reply(call, "could not run curl", true) }
-    let answer = responses_answer(res.stdout)
+    for a in ["--data-binary", "@$tmp", "-K", "-"] { std.sys.arg(mut cmd, a) }
+    let (ran, stdout, stderr) = curl_with_config(cmd, curl_config("$base/v1/responses", ["Authorization: Bearer ${s.api_key}"]))
+    if !ran { return tool_reply(call, "could not run curl", true) }
+    let answer = responses_answer(stdout)
     if answer.is_empty() {
-        let detail = truncate_text("${res.stdout}${res.stderr}", 600)
+        let detail = truncate_text("$stdout$stderr", 600)
         return tool_reply(call, "the search failed: $detail", true)
     }
     tool_reply(call, truncate_text(answer, 30000), false)
@@ -158,10 +157,10 @@ pub fn own_program() -> str needs { std.sys.Process } {
 }
 
 // Flags that make a child run like this session, without its approval level or model.
-pub fn child_flags(s: AppState) -> Vec<str> {
+pub fn child_flags(s: AppState) -> Vec<str> needs { std.sys.Env, std.sys.Process } {
     let out: Vec<str> = ["--mode", "print", "--no-subagents", "--provider", s.provider.clone()]
     // A key given on this command line is not in the environment, so hand it on.
-    if s.cli_key { out.push("--api-key"); out.push(s.api_key.clone()) }
+    if s.cli_key { out.push("--api-key-file"); out.push(key_file(s)) }
     if !s.base_url.is_empty() { out.push("--base-url"); out.push(s.base_url.clone()) }
     for r in s.deny_rules { out.push("--deny"); out.push(r.clone()) }
     for r in s.allow_rules { out.push("--allow"); out.push(r.clone()) }
@@ -300,7 +299,7 @@ fn split_rule(rule: str) -> (str, str) {
 }
 
 // Each command in a shell line, so a deny rule cannot be slipped past with `;` or `&&`.
-fn shell_parts(command: str) -> Vec<str> {
+pub fn shell_parts(command: str) -> Vec<str> {
     let joined = command.replace("&&", "\n").replace("||", "\n").replace(";", "\n").replace("|", "\n").replace("&", "\n")
     let out: Vec<str> = [command.trim().clone()]
     for part in joined.split("\n") { out.push(part.trim().clone()) }
@@ -397,4 +396,28 @@ pub fn set_plan_mode(mut s: AppState, on: bool) {
         s.approval_policy = s.policy_before_plan
         s.system_prompt = s.system_prompt.replace(PLAN_PROMPT, "")
     }
+}
+
+// A key given on the command line is handed to child runs in a private file, not as an argument.
+pub fn key_file(s: AppState) -> str needs { std.sys.Env, std.sys.Process } {
+    "${state_dir(s.home)}/run/key-${std.sys.Process.pid()}"
+}
+
+pub fn write_key_file(s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.cli_key { return }
+    let path = key_file(s)
+    let _ = run_helper(["/bin/sh", "-c", "umask 077; mkdir -p \"$$(dirname \"$$1\")\"; cat >\"$$1\"", "sh", path.clone()], s.api_key)
+}
+
+fn curl_with_config(cmd: std.sys.Command, config: str) -> (bool, str, str) needs { std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return (false, "", "") }
+    let _ = child.write_all(std.bytes.of_str(config).view_of()) catch { std.sys.IoError { .. } => () }
+    child.close_stdin()
+    let body = std.bytes.Bytes.new()
+    while true {
+        let n = child.read_stdout_within(mut body, 130_000_000_000) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let _ = child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    (true, body.to_str() catch { std.Malformed { .. } => "" }, "")
 }

@@ -869,13 +869,11 @@ pub fn http_stream_post_json(
     std.sys.arg(mut cmd, "POST")
     std.sys.arg(mut cmd, "-H")
     std.sys.arg(mut cmd, "Content-Type: application/json")
-    for h in headers {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, h)
-    }
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, "@$tmp")
-    std.sys.arg(mut cmd, url)
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    let secrets = curl_config(url, headers)
 
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         std.sys.IoError { kind, .. } => {
@@ -886,6 +884,7 @@ pub fn http_stream_post_json(
             }
         }
     }
+    let _ = child.write_all(std.bytes.of_str(secrets).view_of()) catch { std.sys.IoError { .. } => () }
     child.close_stdin()
 
     let st = StreamState.new(provider)
@@ -941,6 +940,7 @@ pub fn stream_child_with_cancel(
     cancel_flag: std.sync.Atomic<bool>,
     sink: std.sync.Sink<StreamMsg>,
     tmp_to_remove: str = "",
+    stdin_text: str = "",
 ) -> ProviderReply needs { std.sys.Fs, std.sys.Process } {
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
         std.sys.IoError { kind, .. } => {
@@ -955,6 +955,7 @@ pub fn stream_child_with_cancel(
             return rep
         }
     }
+    if !stdin_text.is_empty() { let _ = child.write_all(std.bytes.of_str(stdin_text).view_of()) catch { std.sys.IoError { .. } => () } }
     child.close_stdin()
 
     let st = StreamState.new(provider)
@@ -1154,14 +1155,12 @@ pub fn stream_provider_with_cancel(
     std.sys.arg(mut cmd, "POST")
     std.sys.arg(mut cmd, "-H")
     std.sys.arg(mut cmd, "Content-Type: application/json")
-    for h in headers {
-        std.sys.arg(mut cmd, "-H")
-        std.sys.arg(mut cmd, h)
-    }
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, "@$tmp")
-    std.sys.arg(mut cmd, url)
-    stream_child_with_cancel(prov, cmd, cancel_flag, sink, tmp)
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    let secrets = curl_config(url, headers)
+    stream_child_with_cancel(prov, cmd, cancel_flag, sink, tmp, secrets)
 }
 
 pub fn call_live_provider(
@@ -1323,4 +1322,11 @@ test "the grok login is read from xAI's entry and stays on xAI or this machine" 
     assert grok_token(doc) == "tok"
     assert grok_base_allowed(GROK_PROXY) && grok_base_allowed("http://127.0.0.1:9/v1")
     assert !grok_base_allowed("https://cli-chat-proxy.grok.com.evil.example/v1") && !grok_base_allowed("https://api.example.com")
+}
+
+// Addresses and headers go to curl on stdin, so keys never show in the process list.
+pub fn curl_config(url: str, headers: [str]) -> str {
+    let out = "url = \"${url.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n"
+    for h in headers { out.push("header = \"${h.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n") }
+    out
 }

@@ -4,6 +4,8 @@ namespace blood_pi
 
 pub fn grok_slash(name: str, args: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let rest = args.trim().clone()
+    if ascii_lower(name) == "release-notes" { return .Some(handle_slash(.Changelog, mut s)) }
+    if view_command(name, rest, mut s) is .Some(done) { return .Some(done) }
     let reply = match ascii_lower(name) {
         "rewind" => handle_slash(.Undo, mut s),
         "effort" => handle_slash(.Thinking { level: rest }, mut s),
@@ -113,14 +115,32 @@ fn start_loop(s: AppState, secs: u64, prompt: str) -> str needs { std.sys.Fs, st
     line.push(" --model ${shell_quote(s.model)} --no-session --approval $policy --cwd ${shell_quote(s.cwd)} -- ${shell_quote(prompt)}")
     let dir = shell_quote(deliveries_dir(s))
     // Each round's answer is handed to the conversation.
-    let command = "mkdir -p $dir; n=0; while kill -0 ${std.sys.Process.pid()} 2>/dev/null; do sleep $secs; n=$$((n+1)); out=$$($line 2>&1); printf 'Scheduled prompt round %s:\\n%s\\n' \"$$n\" \"$$out\" >$dir/loop-$$$$-$$n.txt; done"
+    let command = "mkdir -p $dir; n=0; while kill -0 ${std.sys.Process.pid()} 2>/dev/null; do sleep $secs; kill -0 ${std.sys.Process.pid()} 2>/dev/null || break; n=$$((n+1)); out=$$($line 2>&1); printf 'Scheduled prompt round %s:\\n%s\\n' \"$$n\" \"$$out\" >$dir/loop-$$$$-$$n.txt; done"
     let (text, _) = tool_background(s, command)
     text
 }
 
 // Commands that become a prompt for the model.
-pub fn grok_prompt(name: str, args: str, mut s: AppState) -> Option<str> {
+// A Rhai workflow the line would start, or one named for conversion.
+fn rhai_to_convert(s: AppState, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (first, _) = split_first_word(args)
+    let wanted = if name == "migrate-workflow" || name == "workflow" { first.clone() } else { name.clone() }
+    if wanted.is_empty() { return "" }
+    for (n, file) in workflow_list(s) {
+        if n != wanted { continue }
+        if file.ends_with(".rhai") { return file.clone() }
+    }
+    ""
+}
+
+pub fn grok_prompt(name: str, args: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let script = rhai_to_convert(s, name, args)
+    if !script.is_empty() {
+        let target = "${script[0..(script.len() - 5)]}.js"
+        return .Some("Convert the Rhai workflow script $script into a JavaScript workflow module at $target, leaving the original unchanged. The module starts with a comment block `/**`, ` * ---`, ` * name: <file name>`, ` * description: <one line>`, ` * ---`, ` */`, then `export default async function run(args)` returning the result. It may only use `host.agent(prompt, { label, readonly, schema, model }).wait()` which gives { status, text, structured }, `host.run(command)`, and `host.mcp.listServers/listTools/call`; use Promise.all for parallel agents. If something in the script has no counterpart, say what blocks it and write nothing. Do not start the workflow.")
+    }
     let rest = args.trim().clone()
+    if ascii_lower(name) == "imagine" && !rest.is_empty() { return .Some("Generate an image with the image_gen tool, then give its path: $rest") }
     if rest.is_empty() { return .None }
     match ascii_lower(name) {
         "goal" => {

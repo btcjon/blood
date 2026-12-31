@@ -1,0 +1,272 @@
+namespace blood_pi
+
+// The rest of Grok Build's screen keys and commands.
+
+// @ completion: project files, filtered by what has been typed.
+pub fn file_matches(files: [str], query: str) -> Vec<str> {
+    let q = ascii_lower(query)
+    let out: Vec<str> = []
+    for f in files {
+        if q.is_empty() || ascii_lower(f).contains(q) { out.push(f.clone()) }
+        if out.len() == 200 { break }
+    }
+    out
+}
+
+pub fn project_files(cwd: str) -> Vec<str> needs { std.sys.Process } {
+    let listed = shell_out("cd \"$$1\" && { git ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/.*' | sed 's|^./||'; } | head -5000", [cwd.clone()])
+    let out: Vec<str> = []
+    for l in listed.lines() { if !l.is_empty() { out.push(l.clone()) } }
+    out
+}
+
+// Ctrl+V: a picture on the clipboard becomes a file the prompt points at.
+pub fn paste_image(mut s: AppState, mut editor: LineEditor) needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let dir = "${state_dir(s.home)}/pastes"
+    let path = "$dir/${std.sys.Process.pid()}-${s.view.tick}.png"
+    s.view.tick += 1
+    let script = "mkdir -p \"$$2\"; /usr/bin/osascript -e 'on run argv' -e 'set png to the clipboard as «class PNGf»' -e 'set f to open for access POSIX file (item 1 of argv) with write permission' -e 'write png to f' -e 'close access f' -e 'end run' \"$$1\" >/dev/null 2>&1 && echo ok"
+    if shell_out(script, [path.clone(), dir.clone()]).trim() == "ok" {
+        editor.insert("@$path ")
+        s.status_text = "image pasted"
+    } else {
+        s.status_text = "no image on the clipboard"
+    }
+}
+
+// Commands that print something or name the matching blood-grok feature.
+pub fn info_command(name: str, rest: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reply = match ascii_lower(name) {
+        "usage" => "This session: ${s.tokens_in} input and ${s.tokens_out} output tokens. Plan limits are on console.x.ai.",
+        "privacy" => "Prompts go to the model provider only. blood-grok sends no telemetry.",
+        "import-claude" => "Nothing to import: Claude rules, skills, commands, agents, hooks and MCP servers are read where they are.",
+        "marketplace" => "No marketplace account; /plugins lists installed plugins and `blood-grok plugin install <path|git url>` adds one.",
+        "logout" => "Sign out with: pi auth logout xai",
+        "tutorial" => "Type a request and press Enter. @ attaches a file, ! runs a shell command, / lists commands.\nTab moves to the conversation, Ctrl+P opens all commands, Ctrl+X lists every key, Shift+Tab changes mode.",
+        "docs" => {
+            let dir = "${grok_home(s.home)}/docs/user-guide"
+            if rest.is_empty() {
+                let listed = shell_out("ls \"$$1\" 2>/dev/null", [dir.clone()]).trim().clone()
+                if listed.is_empty() { "No guide files found. blood-grok's notes are in BLOOD_GROK.md." } else { "Grok's guide (/docs <name>):\n$listed" }
+            } else {
+                let found = shell_out("cat \"$$1\"/*\"$$2\"*.md 2>/dev/null | head -200", [dir.clone(), rest.clone()])
+                if found.is_empty() { "No guide page matches $rest." } else { found }
+            }
+        }
+        "config-agents" | "personas" => {
+            let out = "Agent definitions:\n"
+            for a in load_agents(s.home, s.cwd, true, s.plugin_dirs.view_of()) { out.push("  ${a.name}  ${a.description}\n") }
+            out
+        }
+        "context-window" => {
+            if rest.is_empty() {
+                "Context window: ${window_of(s)} tokens. /context-window <tokens> changes it for this session."
+            } else {
+                let digits = rest.replace("k", "000")
+                let n = std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                if n < 1000 { "Give a token count, such as 200k." } else { s.view.window = n; "Context window set to $n tokens." }
+            }
+        }
+        _ => return .None,
+    }
+    .Some(reply)
+}
+
+pub fn window_of(s: AppState) -> u64 {
+    if s.view.window > 0 { s.view.window } else { context_window_for(s.provider, s.model) }
+}
+
+// Keys that stand for a command: the command is put in the prompt and Enter pressed.
+// Returns the key the main loop should act on.
+pub fn shortcut_key(mut s: AppState, mut editor: LineEditor, k: Key) -> Key needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let plain = s.view.overlay.is_empty() && !s.picker_open && !s.tree_picker_open && !s.fork_picker_open && !s.thinking_picker_open
+    if !plain { return k.clone() }
+    let armed = s.view.esc_armed
+    s.view.esc_armed = false
+    match k {
+        .CtrlR => {
+            if s.view.vim_all && s.view.editing.normal { return k.clone() }
+            editor.text = "/resume"
+            editor.cursor = editor.text.len()
+            s.slash_menu_dismissed = true
+            return .Enter
+        }
+        .Enter => {
+            if editor.text.trim() == "/edit-prompt" {
+                editor.clear()
+                match edit_externally(s.view.stash) {
+                    .Ok(text) => {
+                        editor.text = text.trim_end().clone()
+                        editor.cursor = editor.text.len()
+                    }
+                    .Err(why) => s.status_text = why,
+                }
+                return .CtrlL
+            }
+        }
+        .CtrlC => {
+            // A draft is cleared first; an empty prompt leaves.
+            if !editor.text.is_empty() {
+                s.view.stash = editor.text.clone()
+                editor.clear()
+                return .Unknown
+            }
+        }
+        .Escape => {
+            if s.view.focus || slash_popup_active(s, editor) || (s.view.vim_all && !(s.view.editing.normal && editor.text.is_empty())) { return k.clone() }
+            if !editor.text.is_empty() {
+                if armed {
+                    s.view.stash = editor.text.clone()
+                    editor.clear()
+                    s.status_text = "draft cleared (Ctrl+S brings it back)"
+                } else {
+                    s.view.esc_armed = true
+                    s.status_text = "Esc again clears the draft"
+                }
+                return .Unknown
+            }
+            if !s.messages.is_empty() {
+                if armed {
+                    editor.text = "/fork"
+                    editor.cursor = editor.text.len()
+                    s.slash_menu_dismissed = true
+                    return .Enter
+                }
+                s.view.esc_armed = true
+                s.status_text = "Esc again to go back to an earlier prompt"
+                return .Unknown
+            }
+        }
+        _ => (),
+    }
+    k.clone()
+}
+
+// Keys handled entirely here. True when used.
+pub fn extra_key(mut s: AppState, mut editor: LineEditor, k: Key) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match k {
+        .CtrlO => {
+            s.status_text = copy_to_clipboard(last_assistant_text(s))
+            return true
+        }
+        .CtrlS => {
+            let current = editor.text.clone()
+            editor.text = s.view.stash.clone()
+            editor.cursor = editor.text.len()
+            s.view.stash = current
+            return true
+        }
+        .CtrlV => { paste_image(mut s, mut editor); return true }
+        .Up => {
+            // With prompts queued, Up takes the last one back for editing.
+            if editor.text.is_empty() && !s.view.focus && (!s.steer_queue.is_empty() || !s.follow_queue.is_empty()) {
+                let from_follow = !s.follow_queue.is_empty()
+                let n = if from_follow { s.follow_queue.len() } else { s.steer_queue.len() }
+                editor.text = if from_follow { s.follow_queue[n - 1].clone() } else { s.steer_queue[n - 1].clone() }
+                editor.cursor = editor.text.len()
+                if from_follow { s.follow_queue.truncate(n - 1) } else { s.steer_queue.truncate(n - 1) }
+                return true
+            }
+        }
+        .Char { ch } => {
+            if s.view.focus || (s.view.vim_all && s.view.editing.normal) { return false }
+            if ch == "?" && editor.text.is_empty() {
+                s.view.overlay = "palette"
+                s.view.cursor = 0
+                s.view.query = ""
+                return true
+            }
+            let cur = editor.text.floor_char_boundary(std.num.min(editor.cursor, editor.text.len()))
+            if ch == "@" && (cur == 0 || editor.text.byte(cur - 1) == 32) {
+                s.view.files = project_files(s.cwd)
+                if s.view.files.is_empty() { return false }
+                s.view.overlay = "files"
+                s.view.cursor = 0
+                s.view.query = ""
+                return true
+            }
+        }
+        _ => (),
+    }
+    false
+}
+
+pub fn history_matches(history: [str], query: str) -> Vec<str> {
+    let q = ascii_lower(query)
+    let out: Vec<str> = []
+    let i = history.len()
+    while i > 0 {
+        i -= 1
+        if q.is_empty() || ascii_lower(history[i]).contains(q) { out.push(history[i].clone()) }
+    }
+    out
+}
+
+pub const APPROVAL_CHOICES: u64 = 4
+
+pub fn approval_rows(s: AppState) -> Vec<str> {
+    let call = s.view.asking.clone()
+    let tool = s.view.asking_tool.clone()
+    ["1. [y] Allow once", "2. [s] Allow $tool for this session", "3. [n] Deny", "   [p] Always allow $call in this project"]
+}
+
+// Grok's keybindings.toml, for the Ctrl keys: the key a user picked is turned
+// into the action's own key. Off unless [features] keybindings = true.
+pub fn key_remaps_from(pairs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs {
+        let eq = p.find("=") catch { NotFound { .. } => continue }
+        let code: u64 = match p[0..eq] {
+            "copy_last_reply" => 15,
+            "stash_prompt" => 19,
+            "open_sessions" => 18,
+            "toggle_tasks" => 2,
+            "model_picker" => 16,
+            _ => 0,
+        }
+        let rest = p[(eq + 1)..p.len()].clone()
+        let key = ascii_lower(rest.replace("\"", "").replace("[", "").replace("]", "").split(",")[0].trim())
+        if code == 0 || key.len() != 6 || !key.starts_with("ctrl+") { continue }
+        let letter = key.byte(5)
+        if letter >= 97 && letter <= 122 { out.push("${letter - 96}=$code") }
+    }
+    out
+}
+
+// The shell tool in the interactive screen: Ctrl+B leaves the command running as a
+// background task and Ctrl+C stops it. Other typed keys are kept for the prompt.
+pub fn tool_bash_movable(s: AppState, call: ToolCall, command: str) -> ToolResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = task_dir(s)
+    ensure_dir(dir)
+    let script = "use strict; use POSIX ':sys_wait_h'; my ($$dir, $$cmd) = @ARGV; my $$t = $$ENV{BLOOD_GROK_BASH_TIMEOUT} || 120; my $$log = \"$$dir/run-$$$$.log\"; my $$p = fork; if (!$$p) { setpgrp(0, 0); open STDOUT, '>', $$log; open STDERR, '>&', \\*STDOUT; open STDIN, '<', '/dev/null'; exec '/bin/sh', '-c', '/bin/sh -c \"$$1\"; c=$$?; [ -e \"$$2/$$$$.tag\" ] && echo $$c >\"$$2/$$$$.exit\"; exit $$c', 'sh', $$cmd, $$dir; exit 127 } sub show { open my $$f, '<', $$_[0] or return; local $$/; my $$x = <$$f>; print $$x if defined $$x } sub stop { kill('KILL', -$$p); waitpid $$p, 0; show($$log); unlink $$log } my $$tty; my $$old; if (open $$tty, '<', '/dev/tty') { $$old = `stty -g </dev/tty`; chomp $$old; system('stty -icanon -echo -isig min 0 time 0 </dev/tty') } sub back { system(\"stty $$old </dev/tty\") if $$old } $$SIG{INT} = $$SIG{TERM} = $$SIG{HUP} = sub { back(); stop(); exit 130 }; my $$end = time + $$t; my $$typed = ''; while (1) { if (waitpid($$p, WNOHANG) == $$p) { my $$c = ($$? & 127) ? 128 + ($$? & 127) : $$? >> 8; back(); show($$log); unlink $$log; save(); exit $$c } if (time >= $$end) { back(); stop(); print \"stopped after $${t}s; start long-running commands with background_bash\\n\"; exit 124 } my $$r = ''; vec($$r, fileno($$tty), 1) = 1 if $$tty; if (!$$tty) { select undef, undef, undef, 0.1; next } next unless select($$r, undef, undef, 0.1) > 0; my $$n = sysread($$tty, my $$b, 256); if (!$$n) { select undef, undef, undef, 0.1; next } if ($$b =~ /\\x03/) { back(); stop(); print \"interrupted by the user\\n\"; save(); exit 130 } if ($$b =~ s/\\x02//g) { $$typed .= $$b; back(); show($$log); rename $$log, \"$$dir/$$p.log\"; open my $$g, '>', \"$$dir/$$p.tag\"; print $$g $$p; close $$g; save(); print \"\\nThe user moved this command to the background as task $$p. Read it with get_task_output, stop it with kill_task.\\n\"; exit 0 } $$typed .= $$b } sub save { return unless length $$typed; open my $$f, '>>', \"$$dir/typed\"; print $$f $$typed }"
+    let cmd = std.sys.command("/usr/bin/perl")
+    for a in ["-e", script, "--"] { std.sys.arg(mut cmd, a.clone()) }
+    std.sys.arg(mut cmd, dir.clone())
+    std.sys.arg(mut cmd, command.clone())
+    if !s.cwd.is_empty() { std.sys.in_dir(mut cmd, s.cwd) }
+    let run = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => return ToolResult { tool_call_id: call.id.clone(), name: "bash", output: "error running command: ${kind.message()}", is_error: true }
+    }
+    let out = run.stdout.trim().clone()
+    let failed = !(run.status is .Code(0))
+    if failed {
+        let code = match run.status { .Code(c) => "exit $c", .Signal(sig) => "signal $sig", .Unknown => "exit unknown" }
+        if !out.is_empty() { out.push("\n") }
+        out.push("($code)")
+    }
+    if out.is_empty() { out = "(no output)" }
+    ToolResult { tool_call_id: call.id.clone(), name: "bash", output: out, is_error: failed }
+}
+
+// Keys typed while a command ran.
+pub fn take_typed(mut s: AppState, mut editor: LineEditor) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let path = "${task_dir(s)}/typed"
+    if !file_exists(path) { return }
+    let text = read_or_empty(path)
+    let _ = shell_out("rm -f \"$$1\"", [path])
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { return }
+    }
+    editor.insert(text)
+}

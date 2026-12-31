@@ -1,0 +1,47 @@
+namespace blood_pi
+
+// Grok Build's theme settings: [ui] theme, auto light/dark, and GROK_THEME.
+
+fn ui_setting(home: str, key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let found = ""
+    for path in ["${grok_home(home)}/config.toml", "${state_dir(home)}/config.toml"] {
+        let entries = parse_toml(read_or_empty(path))
+        for e in entries {
+            if e.table == "ui" && e.key == key {
+                let doc = std.json.Value.parse(e.value) catch { std.json.Bad { .. } => continue }
+                found = doc.as_str() ?? ""
+            }
+        }
+    }
+    found
+}
+
+// The configured theme, or "" when nothing is set.
+pub fn configured_theme(home: str) -> Option<ThemeKind> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let name = std.sys.Env.var_non_empty("GROK_THEME") ?? ui_setting(home, "theme")
+    let low = ascii_lower(name)
+    if low != "auto" && low != "system" { return parse_theme(name) }
+    let dark = std.sys.Env.var_non_empty("GROK_APPEARANCE") ?? ""
+    if dark.is_empty() {
+        let seen = shell_out("/usr/bin/defaults read -g AppleInterfaceStyle 2>/dev/null; true", []).trim().clone()
+        dark = if seen == "Dark" { "dark" } else { "light" }
+    }
+    let key = if ascii_lower(dark) == "dark" { "auto_dark_theme" } else { "auto_light_theme" }
+    let chosen = ui_setting(home, key)
+    let fallback = if key == "auto_dark_theme" { "groknight" } else { "grokday" }
+    parse_theme(if chosen.is_empty() { fallback } else { chosen })
+}
+
+// The theme after this one, for a bare /theme.
+pub fn next_theme(theme: ThemeKind) -> ThemeKind {
+    match theme {
+        .Dark => .Light,
+        .Light => .TokyoNight,
+        .TokyoNight => .Gruvbox,
+        .Gruvbox => .RosePine,
+        .RosePine => .Oscura,
+        .Oscura => .Terminal,
+        .Terminal => .Nord,
+        .Nord => .Dark,
+    }
+}

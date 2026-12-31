@@ -56,6 +56,61 @@ pub fn palette_for(theme: ThemeKind) -> Palette {
             err: "\x1b[38;5;174m",
             border: "\x1b[38;5;240m",
         },
+        .TokyoNight => Palette {
+            accent: "\x1b[38;5;141m",
+            muted: "\x1b[38;5;60m",
+            user: "\x1b[38;5;111m",
+            assistant: "\x1b[38;5;153m",
+            tool: "\x1b[38;5;179m",
+            ok: "\x1b[38;5;149m",
+            warn: "\x1b[38;5;215m",
+            err: "\x1b[38;5;210m",
+            border: "\x1b[38;5;238m",
+        },
+        .Gruvbox => Palette {
+            accent: "\x1b[38;5;208m",
+            muted: "\x1b[38;5;245m",
+            user: "\x1b[38;5;109m",
+            assistant: "\x1b[38;5;223m",
+            tool: "\x1b[38;5;214m",
+            ok: "\x1b[38;5;142m",
+            warn: "\x1b[38;5;172m",
+            err: "\x1b[38;5;167m",
+            border: "\x1b[38;5;239m",
+        },
+        .RosePine => Palette {
+            accent: "\x1b[38;5;182m",
+            muted: "\x1b[38;5;103m",
+            user: "\x1b[38;5;152m",
+            assistant: "\x1b[38;5;189m",
+            tool: "\x1b[38;5;222m",
+            ok: "\x1b[38;5;108m",
+            warn: "\x1b[38;5;216m",
+            err: "\x1b[38;5;168m",
+            border: "\x1b[38;5;60m",
+        },
+        .Oscura => Palette {
+            accent: "\x1b[38;5;141m",
+            muted: "\x1b[38;5;242m",
+            user: "\x1b[38;5;147m",
+            assistant: "\x1b[38;5;252m",
+            tool: "\x1b[38;5;222m",
+            ok: "\x1b[38;5;115m",
+            warn: "\x1b[38;5;216m",
+            err: "\x1b[38;5;204m",
+            border: "\x1b[38;5;236m",
+        },
+        .Terminal => Palette {
+            accent: "\x1b[35m",
+            muted: "\x1b[90m",
+            user: "\x1b[36m",
+            assistant: "",
+            tool: "\x1b[33m",
+            ok: "\x1b[32m",
+            warn: "\x1b[33m",
+            err: "\x1b[31m",
+            border: "\x1b[90m",
+        },
     }
 }
 
@@ -186,7 +241,12 @@ pub fn pad_right(s: str, width: u64) -> str {
 pub fn active_palette(s: AppState) -> Palette {
     match s.custom_palette {
         .Some(pal) => pal.clone(),
-        .None => palette_for(s.theme),
+        .None => {
+            let base = palette_for(s.theme)
+            let look = look_for(s.theme, s.view.truecolor)
+            if look.bg.is_empty() { return base }
+            Palette { accent: look.accent, muted: look.muted, user: look.text.clone(), assistant: look.text, tool: look.head, ok: base.ok, warn: base.warn, err: base.err, border: look.border }
+        }
     }
 }
 

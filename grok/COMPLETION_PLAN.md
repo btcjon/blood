@@ -1,6 +1,6 @@
 # Blood Pi Completion Plan (Pi 1.11.0 Parity & OpenAI Subscription Experience)
 
-- **Target reference**: `@earendil-works/pi-coding-agent` `1.11.0` (`PI_1_11_UPSTREAM_HELP.txt`)
+- **Target reference**: `@earendil-works/pi-coding-agent` `1.11.0` (the output of `pi --help` (not included))
 - **Current build**: `blood-pi` `0.2.0-blood` (pure Blood `0.0.26`, official `codex app-server --listen stdio://` via `c_src/stdio_proc.c`)
 - **Last updated**: `2026-12-30`
 - **Standing guardrails**:
@@ -73,14 +73,14 @@
 
 - [x] **Step 2 — Support `--model [provider/]id:<thinking>` shorthand** *(deps: none)*
   - **Evidence**: Added `split_model_thinking_suffix` (`provider.blood`), wired into `main.blood`, `/model`, and `/settings model` (`tui.blood`). Unit tests + `tests/blood_default_acceptance.py` verified `codex/gpt-6.2-sol:high` (`model=gpt-6.2-sol`, `effort=high`), `--model gpt-6.2-sol:low --effort medium` (`effort=medium` wins), and `ollama/qwen3-coder:7b` preserved.
-  - **Gap**: `PI_1_11_UPSTREAM_HELP.txt` documents `--model openai/gpt-4o` and `--model sonnet:high` (thinking-level suffix after `:`). Blood Pi does not currently split `:<thinking>` from `--model` or `/model`, so passing `--model codex/gpt-6.2-sol:high` sends a literal `:high` model name.
+  - **Gap**: the output of `pi --help` (not included) documents `--model openai/gpt-4o` and `--model sonnet:high` (thinking-level suffix after `:`). Blood Pi does not currently split `:<thinking>` from `--model` or `/model`, so passing `--model codex/gpt-6.2-sol:high` sends a literal `:high` model name.
   - **Acceptance criteria**:
     - Helper extracts valid thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) from trailing `:<level>` on `--model` (and `/model`) without clobbering an explicit `--effort`/`--thinking` flag or unknown colon suffixes (e.g. Ollama tags like `qwen3-coder:7b`).
     - Focused unit test in `blood_pi_tests.blood` + acceptance check covering `codex/gpt-6.2-sol:high`, `gpt-6.2-sol:low` with explicit `--effort medium` winning, and `ollama/qwen3-coder:7b` staying intact.
 
 - [x] **Step 3 — Handle Pi 1.11.0 `--approve` / `-a` and `--no-approve` / `-na` flags** *(deps: none)*
   - **Evidence**: Added `approve_project`/`no_approve_project` (`types.blood`), `load_merged_settings_scoped` (`settings.blood`), `--no-approve` scoping (`main.blood`), and Pi host forwarding (`interop.blood`). Unit tests + `tests/blood_default_acceptance.py` verified `-na` ignores project `.pi/settings.json`.
-  - **Gap**: `types.blood` already treats `-a`/`-na` as flag tokens inside `--tools`, and `PI_1_11_UPSTREAM_HELP.txt` documents them as trust/ignore project-local files, yet `parse_cli_args` rejects them as `unknown_flag`.
+  - **Gap**: `types.blood` already treats `-a`/`-na` as flag tokens inside `--tools`, and the output of `pi --help` (not included) documents them as trust/ignore project-local files, yet `parse_cli_args` rejects them as `unknown_flag`.
   - **Acceptance criteria**:
     - `--approve` / `-a` sets project-local trust enabled (loads `.pi/settings.json`, `.pi/skills`, `.pi/prompts`, context files as today).
     - `--no-approve` / `-na` skips project-local `.pi/settings.json` (and project-local resource overrides) cleanly without error, while still honoring `<agent_dir>/blood-pi.json` and `<agent_dir>/settings.json` and CLI flags.
@@ -143,7 +143,7 @@ Compared against the official `earendil-works/pi` v1.11.0 source at commit `968e
 - `2026-12-30`: Wired non-Codex reasoning effort forwarding (`provider.blood`, `tui.blood`, `blood_pi_tests.blood`, `tests/provider_reasoning_wire_test.py`). Verified `blood check` (`ok: check`), `blood test` (`42/42 passed`), rebuilt `./blood-pi`, and `python3 tests/provider_reasoning_wire_test.py` (`PROVIDER_REASONING_WIRE_ALL_OK`: Anthropic `high`→`budget_tokens=8192, max_tokens=12288` & `off`→omitted, `max_tokens=4096`; OpenAI `xhigh`→`reasoning_effort="xhigh"` & `off`→omitted; Gemini `medium`→`thinkingBudget=4096` & `off`→`0`). Ran isolated live PTY `/approval deny` + `Ctrl-C` cancel + `/quit` retest against `./blood-pi --no-session --provider codex` (`codex-cli 0.180.0`): `ALT_SCREEN_ON: True`, `APPROVAL_SENT_OK: True` (`DenyMutating`), `SAW_CANCEL: True`, `ALT_SCREEN_OFF: True`, `EXIT_CODE: 0` (noting `SAW_WORK_OR_ERROR` matched `"tcp"` in the echoed prompt).
 - `2026-12-30`: Added per-model-ID thinking level overrides (`tui.blood`, `blood_pi_tests.blood`) and durable `early_quit_during_codex_cancel` PTY regression (`tests/codex_pty_acceptance.py`). Verified `blood check` (`ok: check`), `blood test` (`41/41 passed`), rebuilt `./blood-pi`, `ALL CODEX PTY ACCEPTANCE CHECKS PASSED` (`early_quit_during_codex_cancel` exited in `0.044s`, `alt_screen_off=true`, `rc=0`), and `tests/thinking_parity_acceptance.py` (`PASS`).
 - `2026-12-30`: Completed `/fork` user-message selector and `/tree` navigable session-tree selector (`tui.blood`, `types.blood`, `codex_client.blood`, `blood_pi_tests.blood`, `tests/fork_tree_parity_acceptance.py`). Verified `blood check` (`ok: check`), `blood test` (`39/39 passed`), rebuilt `./blood-pi`, and `FORK_TREE_PTY_ALL_OK`.
-- `2026-12-30`: Initial `COMPLETION_PLAN.md` created from `PI_1_11_PARITY_MATRIX.md`, `PI_1_11_UPSTREAM_HELP.txt`, live Mac parent/fork proof, `codex-cli 0.180.0` probes, and `blood-pi.json` (`ALL_7_SUITES_PASSED`). Completed Steps 1–5 (`32/32` unit tests, `ALL_7_SUITES_PASSED`). Remaining: Step 6 (final live signed-in Mac usability checks).
+- `2026-12-30`: Initial `COMPLETION_PLAN.md` created from `PI_1_11_PARITY_MATRIX.md`, the output of `pi --help` (not included), live Mac parent/fork proof, `codex-cli 0.180.0` probes, and `blood-pi.json` (`ALL_7_SUITES_PASSED`). Completed Steps 1–5 (`32/32` unit tests, `ALL_7_SUITES_PASSED`). Remaining: Step 6 (final live signed-in Mac usability checks).
 
 ### 2026-12-30 (Claude Code): native cloud providers
 - Added `cloud.blood`: `azure-openai-responses` (alias `azure`), `cloudflare-workers-ai`, `cloudflare-ai-gateway`, `amazon-bedrock`, in print and interactive modes; added to the model list and `--help`.

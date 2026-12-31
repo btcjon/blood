@@ -1,0 +1,512 @@
+namespace blood_pi
+
+// Keys for the conversation, the overlays and the side panes, plus their settings.
+
+fn load_pane(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.view.pane_text = if s.view.pane == "todo" {
+        read_todos(s)
+    } else if s.view.pane == "tasks" {
+        let listed = shell_out("for f in \"$$1\"/*.log; do [ -e \"$$f\" ] || continue; n=$${f##*/}; n=$${n%.log}; if [ -e \"$$1/$$n.exit\" ]; then echo \"✓ $$n\"; else echo \"▶ $$n\"; fi; done", ["${state_dir(s.home)}/tasks/${s.session_id}"])
+        let flows = workflow_runs(s)
+        let text = "$listed$flows"
+        if text.trim().is_empty() { "Nothing is running in the background." } else { text }
+    } else {
+        ""
+    }
+}
+
+fn toggle_pane(mut s: AppState, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    s.view.pane = if s.view.pane == name { "" } else { name.clone() }
+    load_pane(mut s)
+}
+
+fn open_overlay(mut s: AppState, name: str) {
+    s.view.overlay = name.clone()
+    s.view.cursor = 0
+    s.view.query = ""
+}
+
+fn toggle_fold(mut s: AppState, id: u64, want: i32) {
+    let kept: Vec<u64> = []
+    let had = false
+    for o in s.view.open { if o == id { had = true } else { kept.push(o) } }
+    if want == 1 || (want == 0 && !had) { kept.push(id) }
+    s.view.open = kept
+}
+
+fn turn_jump(mut s: AppState, entries: [Entry], forward: bool) {
+    let i = s.view.selected
+    while true {
+        if forward {
+            if i + 1 >= entries.len() { return }
+            i += 1
+        } else {
+            if i == 0 { return }
+            i -= 1
+        }
+        if entries[i].kind == "user" { s.view.selected = i; return }
+    }
+}
+
+fn overlay_count(s: AppState, cols: u64) -> u64 {
+    if s.view.overlay == "settings" { return setting_rows(s).len() }
+    if s.view.overlay == "files" { return file_matches(s.view.files.view_of(), s.view.query).len() }
+    if s.view.overlay == "history" { return history_matches(s.history.view_of(), s.view.query).len() }
+    if s.view.overlay == "palette" { return palette_rows(s.view.query).len() }
+    if s.view.overlay == "find" || s.view.overlay == "jump" { return overlay_matches(s, build_entries(s, false, cols).view_of()).len() }
+    500
+}
+
+// Entry indexes listed by the find and jump windows.
+pub fn overlay_matches(s: AppState, entries: [Entry]) -> Vec<u64> {
+    if s.view.overlay != "jump" { return find_rows(entries, s.view.query) }
+    let out: Vec<u64> = []
+    for i in find_rows(entries, s.view.query) { if entries[i].kind == "user" { out.push(i) } }
+    out
+}
+
+fn overlay_key(mut s: AppState, mut editor: LineEditor, k: Key, cols: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let typed = s.view.overlay == "palette" || s.view.overlay == "find" || s.view.overlay == "jump" || s.view.overlay == "files" || s.view.overlay == "history"
+    if s.view.overlay == "files" && (k == .Escape || k == .CtrlC) {
+        editor.insert("@${s.view.query}")
+    }
+    match k {
+        .Escape | .CtrlC => s.view.overlay = "",
+        .Up => { if s.view.cursor > 0 { s.view.cursor -= 1 } }
+        .Down => { if s.view.cursor + 1 < overlay_count(s, cols) { s.view.cursor += 1 } }
+        .PageUp => s.view.cursor = if s.view.cursor > 10 { s.view.cursor - 10 } else { 0 },
+        .PageDown => s.view.cursor = std.num.min(s.view.cursor + 10, overlay_count(s, cols)),
+        .Char { ch } => {
+            if typed {
+                s.view.query.push(ch)
+                s.view.cursor = 0
+            } else if ch == "q" {
+                s.view.overlay = ""
+            }
+        }
+        .Backspace => {
+            if !s.view.query.is_empty() {
+                let end = s.view.query.floor_char_boundary(s.view.query.len() - 1)
+                s.view.query = s.view.query[0..end].clone()
+                s.view.cursor = 0
+            }
+        }
+        .Left | .Right => { if s.view.overlay == "settings" { change_setting(mut s, s.view.cursor) } }
+        .Enter => {
+            if s.view.overlay == "files" {
+                let rows = file_matches(s.view.files.view_of(), s.view.query)
+                editor.insert(if s.view.cursor < rows.len() { "@${rows[s.view.cursor]} " } else { "@${s.view.query}" })
+                s.view.overlay = ""
+            } else if s.view.overlay == "history" {
+                let rows = history_matches(s.history.view_of(), s.view.query)
+                if s.view.cursor < rows.len() {
+                    editor.text = rows[s.view.cursor].clone()
+                    editor.cursor = editor.text.len()
+                }
+                s.view.overlay = ""
+            } else if s.view.overlay == "settings" {
+                change_setting(mut s, s.view.cursor)
+            } else if s.view.overlay == "palette" {
+                let rows = palette_rows(s.view.query)
+                s.view.overlay = ""
+                if s.view.cursor < rows.len() {
+                    let (_, cmd) = rows[s.view.cursor]
+                    editor.text = cmd.clone()
+                    editor.cursor = editor.text.len()
+                    s.slash_menu_dismissed = true
+                    return false // the normal Enter path runs it
+                }
+            } else if s.view.overlay == "find" || s.view.overlay == "jump" {
+                let rows = overlay_matches(s, build_entries(s, false, cols).view_of())
+                if s.view.cursor < rows.len() {
+                    s.view.selected = rows[s.view.cursor]
+                    s.view.focus = true
+                }
+                s.view.overlay = ""
+            } else {
+                s.view.overlay = ""
+            }
+        }
+        _ => (),
+    }
+    true
+}
+
+// Vim editing of the prompt: Esc for Normal mode, then the usual commands.
+fn vim_key(mut s: AppState, mut editor: LineEditor, k: Key) -> bool {
+    match k {
+        .Escape => return vim_escape(mut s.view.editing, mut editor),
+        .Enter => {
+            if !s.view.editing.visual.is_empty() { s.view.editing.visual = ""; return true }
+            s.view.editing.normal = false
+            return false
+        }
+        .AltEnter => { s.view.editing.normal = false; return false }
+        .Char { ch } => return vim_char(mut s.view.editing, mut editor, ch),
+        .CtrlJ => {
+            if s.view.editing.normal { return true }
+            let _ = vim_char(mut s.view.editing, mut editor, "\n")
+            return false
+        }
+        .CtrlR => {
+            if !s.view.editing.normal { return false }
+            vim_redo(mut s.view.editing, mut editor)
+            return true
+        }
+        .Backspace => {
+            if s.view.editing.normal { let _ = vim_char(mut s.view.editing, mut editor, "h"); return true }
+            return false
+        }
+        _ => return false,
+    }
+}
+
+// Rows of a drag, as text for the clipboard: borders and the scrollbar are left out.
+fn dragged_text(hits: Hits, low: u64, high: u64) -> str {
+    let out: Vec<str> = []
+    for k in 0..hits.plain.len() {
+        if k + 1 < low || k + 1 > high { continue }
+        out.push(hits.plain[k].replace("│", "").replace("┃", "").trim_end().clone())
+    }
+    std.text.join(out, "\n").trim().clone()
+}
+
+// Clicks, drags and hovering. A click on a window row becomes Enter on that row.
+pub fn pointer(mut s: AppState, mut editor: LineEditor, k: Key) -> Key needs { std.sys.Process } {
+    let button: u64 = 0
+    let x: u64 = 0
+    let y: u64 = 0
+    let release = false
+    match k {
+        .Mouse { button: b, x: px, y: py, release: r } => {
+            button = b
+            x = px
+            y = py
+            release = r
+        }
+        _ => return k.clone(),
+    }
+    if button == 35 { s.view.hover_row = y; return .Unknown }
+    if button == 32 { s.view.drag_row = y; return .Unknown }
+    if button != 0 { return .Unknown }
+    if !release {
+        s.view.press_row = y
+        s.view.drag_row = y
+        return .Unknown
+    }
+    let from = s.view.press_row
+    s.view.press_row = 0
+    s.view.drag_row = 0
+    if from == 0 { return .Unknown }
+    let (_, hits) = view_frame(s, editor, [], false)
+    if from != y {
+        let text = dragged_text(hits, std.num.min(from, y), std.num.max(from, y))
+        if !text.is_empty() { s.status_text = copy_to_clipboard(text) }
+        return .Unknown
+    }
+    let cols = if s.term_width >= 20 { s.term_width } else { 80 }
+    if !s.view.overlay.is_empty() {
+        if y >= hits.window_row && y < hits.window_row + hits.window_rows {
+            let first = if s.view.cursor >= hits.window_rows { s.view.cursor + 1 - hits.window_rows } else { 0 }
+            s.view.cursor = first + (y - hits.window_row)
+            return .Enter
+        }
+        return .Escape
+    }
+    if x >= cols && y >= hits.body_top && y < hits.body_top + hits.body_rows && hits.total > hits.body_rows {
+        let below = hits.body_rows - 1 - (y - hits.body_top)
+        s.scroll_offset = (hits.total - hits.body_rows) * below / std.num.max(1, hits.body_rows - 1)
+        return .Unknown
+    }
+    if y > hits.prompt_row {
+        s.view.focus = false
+        if x > 7 { editor.cursor = editor.text.floor_char_boundary(std.num.min(x - 7, editor.text.len())) }
+        return .Unknown
+    }
+    if y >= 1 && y - 1 < hits.owner.len() && hits.owner[y - 1] > 0 {
+        let i = hits.owner[y - 1] - 1
+        if s.view.focus && s.view.selected == i {
+            let entries = build_entries(s, false, cols)
+            if i < entries.len() { toggle_fold(mut s, entries[i].id, 0) }
+        }
+        s.view.focus = true
+        s.view.selected = i
+    }
+    .Unknown
+}
+
+// The settings window: (label, value).
+pub fn setting_rows(s: AppState) -> Vec<(str, str)> {
+    let v = s.view
+    [
+        ("Theme", "${s.theme}"),
+        ("Compact mode", if v.compact { "on" } else { "off" }),
+        ("Timestamps", if v.timestamps { "on" } else { "off" }),
+        ("Tool call density", if v.all_open { "detailed" } else { "compact" }),
+        ("Vim keys", if v.vim_all { "all" } else if v.vim { "nav" } else { "off" }),
+        ("Multiline input", if v.multiline { "on" } else { "off" }),
+        ("Show thinking", if s.show_thinking { "on" } else { "off" }),
+        ("Scrollbar", if v.scrollbar { "on" } else { "off" }),
+        ("Sticky prompt header", if v.sticky { "on" } else { "off" }),
+        ("Permission mode", mode_name(s)),
+    ]
+}
+
+fn change_setting(mut s: AppState, row: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match row {
+        0 => { s.theme = next_theme(s.theme); save_theme(s.home, "${s.theme}") }
+        1 => { let _ = view_command("compact-mode", "", mut s) }
+        2 => { let _ = view_command("timestamps", "", mut s) }
+        3 => { let _ = view_command("density", "", mut s) }
+        4 => {
+            let next = if s.view.vim_all { "off" } else if s.view.vim { "all" } else { "nav" }
+            let _ = view_command("vim-mode", next, mut s)
+        }
+        5 => { let _ = view_command("multiline", "", mut s) }
+        6 => s.show_thinking = !s.show_thinking,
+        7 => s.view.scrollbar = !s.view.scrollbar,
+        8 => s.view.sticky = !s.view.sticky,
+        _ => cycle_mode(mut s),
+    }
+}
+
+// True when the screen used the key, so the prompt must not.
+pub fn view_key(mut s: AppState, mut editor: LineEditor, k: Key) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.picker_open || s.tree_picker_open || s.fork_picker_open || s.thinking_picker_open { return false }
+    let cols = if s.term_width >= 20 { s.term_width } else { 80 }
+    match k {
+        .WheelUp | .WheelDown => {
+            let up = k == .WheelUp
+            if !s.view.overlay.is_empty() {
+                if up && s.view.cursor > 0 { s.view.cursor -= 1 }
+                if !up && s.view.cursor + 1 < overlay_count(s, cols) { s.view.cursor += 1 }
+            } else {
+                s.view.focus = false
+                s.scroll_offset = if up { s.scroll_offset + 3 } else if s.scroll_offset > 3 { s.scroll_offset - 3 } else { 0 }
+            }
+            return true
+        }
+        .Mouse { .. } | .Unknown => return true,
+        _ => (),
+    }
+    if !s.view.overlay.is_empty() { return overlay_key(mut s, mut editor, k, cols) }
+    match k {
+        .CtrlX => { open_overlay(mut s, "keys"); return true }
+        .F2 => { open_overlay(mut s, "settings"); return true }
+        .CtrlF => { open_overlay(mut s, "find"); return true }
+        .CtrlP => { open_overlay(mut s, "palette"); return true }
+        .CtrlT => { toggle_pane(mut s, "todo"); return true }
+        .CtrlG => { toggle_pane(mut s, "tasks"); return true }
+        .CtrlB => { toggle_pane(mut s, "tasks"); return true }
+        .Tab => {
+            if s.view.focus { s.view.focus = false; return true }
+            if editor.text.is_empty() {
+                let n = build_entries(s, false, cols).len()
+                if n > 0 {
+                    s.view.focus = true
+                    s.view.selected = n - 1
+                }
+                return true
+            }
+            return false
+        }
+        _ => (),
+    }
+    if extra_key(mut s, mut editor, k) { return true }
+    if !s.view.focus {
+        if s.view.multiline {
+            // Enter and Alt+Enter trade places.
+            match k {
+                .Enter => { editor.insert("\n"); s.slash_menu_dismissed = true; return true }
+                _ => (),
+            }
+        }
+        if s.view.vim_all { return vim_key(mut s, mut editor, k) }
+        return false
+    }
+    let entries = build_entries(s, false, cols)
+    let n = entries.len()
+    if n == 0 { s.view.focus = false; return false }
+    if s.view.selected >= n { s.view.selected = n - 1 }
+    let id = entries[s.view.selected].id
+    match k {
+        .Up => { if s.view.selected > 0 { s.view.selected -= 1 } }
+        .Down => { if s.view.selected + 1 < n { s.view.selected += 1 } }
+        .PageUp => s.view.selected = if s.view.selected > 5 { s.view.selected - 5 } else { 0 },
+        .PageDown => s.view.selected = std.num.min(s.view.selected + 5, n - 1),
+        .Home => s.view.selected = 0,
+        .End => s.view.selected = n - 1,
+        .Left => toggle_fold(mut s, id, -1),
+        .Right => toggle_fold(mut s, id, 1),
+        .ShiftLeft => turn_jump(mut s, entries.view_of(), false),
+        .ShiftRight => turn_jump(mut s, entries.view_of(), true),
+        .CtrlE => s.show_thinking = !s.show_thinking,
+        .CtrlL => {
+            for line in entries[s.view.selected].copy.lines() { editor.insert("> $line\n") }
+            s.view.focus = false
+        }
+        .Enter => open_overlay(mut s, "viewer"),
+        .Escape => s.view.focus = false,
+        .Char { ch } => {
+            if ch == "e" {
+                toggle_fold(mut s, id, 0)
+            } else if ch == "E" {
+                s.view.all_open = !s.view.all_open
+            } else if ch == "y" {
+                s.status_text = copy_to_clipboard(entries[s.view.selected].copy)
+            } else if ch == " " || (s.view.vim && ch == "i") {
+                s.view.focus = false
+            } else if s.view.vim && ch == "j" {
+                if s.view.selected + 1 < n { s.view.selected += 1 }
+            } else if s.view.vim && ch == "k" {
+                if s.view.selected > 0 { s.view.selected -= 1 }
+            } else if s.view.vim && ch == "h" {
+                toggle_fold(mut s, id, -1)
+            } else if s.view.vim && ch == "l" {
+                toggle_fold(mut s, id, 1)
+            } else if s.view.vim && ch == "g" {
+                s.view.selected = 0
+            } else if s.view.vim && ch == "G" {
+                s.view.selected = n - 1
+            } else {
+                // Typing goes to the prompt, as in Grok.
+                s.view.focus = false
+                return false
+            }
+        }
+        .CtrlC | .CtrlD | .ShiftTab => return false,
+        _ => (),
+    }
+    true
+}
+
+// Writes one [ui] or [keys] setting to blood-grok's own config file.
+fn save_setting(home: str, table: str, key: str, value: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = "${state_dir(home)}/config.toml"
+    let out: Vec<str> = []
+    let here = false
+    let done = false
+    for line in read_or_empty(path).lines() {
+        let t = line.trim()
+        if t.starts_with("[") {
+            if here && !done { out.push("$key = $value"); done = true }
+            here = t == "[$table]"
+        }
+        let parts = t.split("=")
+        if here && parts.len() > 1 && parts[0].trim() == key {
+            if !done { out.push("$key = $value"); done = true }
+            continue
+        }
+        out.push(line.clone())
+    }
+    if !done {
+        if !here { out.push("[$table]") }
+        out.push("$key = $value")
+    }
+    let _ = std.sys.Fs.make_dir_all(state_dir(home)) catch { std.sys.IoError { .. } => () }
+    std.sys.write_text(path, "${std.text.join(out, "\n")}\n") catch { std.sys.IoError { .. } => () }
+}
+
+pub fn save_theme(home: str, name: str) needs { std.sys.Fs, std.sys.Env } {
+    save_setting(home, "ui", "theme", "\"$name\"")
+}
+
+// The slash commands that only change the screen.
+pub fn view_command(name: str, rest: str, mut s: AppState) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let reply = match ascii_lower(name) {
+        "compact-mode" => {
+            s.view.compact = !s.view.compact
+            save_setting(s.home, "ui", "compact_mode", "${s.view.compact}")
+            "Compact mode: ${if s.view.compact { "On" } else { "Off" }}"
+        }
+        "vim-mode" => {
+            let mode = if !rest.is_empty() { rest.clone() } else if s.view.vim { "off" } else { "all" }
+            s.view.vim = mode != "off"
+            s.view.vim_all = mode == "all"
+            s.view.editing = Vim {}
+            save_setting(s.home, "keys", "vim", "\"$mode\"")
+            "Vim keys: $mode"
+        }
+        "timestamps" => {
+            s.view.timestamps = if rest.is_empty() { !s.view.timestamps } else { rest != "off" }
+            save_setting(s.home, "ui", "timestamps", if s.view.timestamps { "\"on\"" } else { "\"off\"" })
+            "Timestamps: ${if s.view.timestamps { "on" } else { "off" }}"
+        }
+        "multiline" => {
+            s.view.multiline = !s.view.multiline
+            if s.view.multiline { "Multiline: Enter adds a line, Alt+Enter sends." } else { "Multiline is off." }
+        }
+        "density" => {
+            s.view.all_open = if rest.is_empty() { !s.view.all_open } else { rest == "detailed" || rest == "verbose" }
+            let level = if s.view.all_open { "detailed" } else { "compact" }
+            save_setting(s.home, "ui", "tool_call_density", "\"$level\"")
+            "Tool call density: $level"
+        }
+        "settings" => {
+            if !rest.is_empty() || !s.interactive { return .None }
+            open_overlay(mut s, "settings")
+            ""
+        }
+        "history" => { open_overlay(mut s, "history"); "" }
+        "find" => { open_overlay(mut s, "find"); s.view.query = rest.clone(); "" }
+        "jump" | "timeline" => { open_overlay(mut s, "jump"); "" }
+        "shortcuts" => { open_overlay(mut s, "keys"); "" }
+        "expand-all" => { s.view.all_open = !s.view.all_open; "" }
+        "tasks" => { toggle_pane(mut s, "tasks"); "" }
+        "todos" => { toggle_pane(mut s, "todo"); "" }
+        _ => return info_command(name, rest, mut s),
+    }
+    .Some(reply)
+}
+
+// [ui] compact_mode, [keys] vim and pager.toml.
+pub fn load_view_settings(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    let depth = std.sys.Env.var_non_empty("COLORTERM") ?? ""
+    s.view.truecolor = depth == "truecolor" || depth == "24bit"
+    let remaps_on = std.sys.Env.var_non_empty("GROK_KEYBINDINGS") is .Some(_)
+    for path in ["${grok_home(s.home)}/config.toml", "${state_dir(s.home)}/config.toml"] {
+        for e in parse_toml(read_or_empty(path)) {
+            if e.table == "features" && e.key == "keybindings" { remaps_on = e.value.trim() == "true" }
+        }
+    }
+    if remaps_on {
+        for path in ["${grok_home(s.home)}/keybindings.toml", "${state_dir(s.home)}/keybindings.toml"] {
+            let pairs: Vec<str> = []
+            for e in parse_toml(read_or_empty(path)) { pairs.push("${e.key}=${e.value}") }
+            for r in key_remaps_from(pairs.view_of()) { s.key_remaps.push(r.clone()) }
+        }
+    }
+    for path in ["${grok_home(s.home)}/config.toml", "${state_dir(s.home)}/config.toml", "${grok_home(s.home)}/pager.toml", "${state_dir(s.home)}/pager.toml"] {
+        for e in parse_toml(read_or_empty(path)) {
+            let value = std.json.Value.parse(e.value) catch { std.json.Bad { .. } => continue }
+            let flag = value.as_bool()
+            let number = value.as_u64()
+            let text = value.as_str() ?? ""
+            if e.table == "ui" && e.key == "compact_mode" { s.view.compact = flag ?? s.view.compact }
+            if e.table == "keys" && e.key == "vim" {
+                s.view.vim = text != "off" && !text.is_empty()
+                s.view.vim_all = text == "all"
+            }
+            if e.table == "scrollback.scrollbar" && e.key == "enabled" { s.view.scrollbar = flag ?? s.view.scrollbar }
+            if e.table == "scrollback.display" && e.key == "sticky_headers" { s.view.sticky = flag ?? s.view.sticky }
+            if e.table == "ui" && e.key == "timestamps" { s.view.timestamps = text != "off" }
+            if e.table == "ui" && e.key == "multiline_default" { s.view.multiline = flag ?? s.view.multiline }
+            if e.table == "ui" && e.key == "tool_call_density" { s.view.all_open = text == "detailed" || text == "verbose" }
+            if e.table == "scrollback.layout" && e.key == "outer_hpad_left" { s.view.hpad = (number ?? 2) + 3 }
+            if e.table == "scrollback.blocks.execute" && e.key == "first_lines" { s.view.first_lines = number ?? s.view.first_lines }
+            if e.table == "scrollback.blocks.execute" && e.key == "last_lines" { s.view.last_lines = number ?? s.view.last_lines }
+            if e.table == "scrollback.blocks.thinking" && e.key == "truncated_lines" { s.view.thinking_lines = number ?? s.view.thinking_lines }
+            if e.table == "scrollback.blocks.tool" && e.key == "bullet" {
+                s.view.bullet = match text {
+                    "none" => "",
+                    "dot" => "·",
+                    "small-circle" => "•",
+                    "circle" => "●",
+                    "small-triangle" => "▸",
+                    "triangle" => "▶",
+                    _ => "◆",
+                }
+            }
+        }
+    }
+}

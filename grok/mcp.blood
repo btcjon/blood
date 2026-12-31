@@ -79,6 +79,16 @@ fn server_from_json(name: str, v: std.json.Value) -> McpServer needs { std.sys.E
         server.cwd = json_str_field(v, "cwd")
     }
     server.url = expand_env_refs(json_str_field(v, "url"))
+    // Ways to get a credential at request time; `curl_post` turns these into headers.
+    if !server.url.is_empty() {
+        let token_file = expand_env_refs(json_str_field(v, "bearer_token_file"))
+        if !token_file.is_empty() { server.headers.push("@bearer-file ${token_file}") }
+        let token_env = json_str_field(v, "bearer_token_env_var")
+        if !token_env.is_empty() { server.headers.push("@bearer-env ${token_env}") }
+        let helper = json_str_field(v, "headers_helper")
+        if helper.is_empty() { helper = json_str_field(v, "headersHelper") }
+        if !helper.is_empty() { server.headers.push("@helper ${expand_env_refs(helper)}") }
+    }
     if v.get_view("headers") is .Some(headers) {
         for key in object_keys(headers.to_owned()) {
             server.headers.push("$key: ${expand_env_refs(json_str_field(headers, key))}")
@@ -182,10 +192,64 @@ fn stdio_request(argv: [str], cwd: str, request: str) -> Result<str, str> needs 
     await_reply(mut child, 2, ticks)
 }
 
+fn header_name(header: str) -> str {
+    let parts = header.split(":")
+    ascii_lower(parts[0].trim())
+}
+
+// A later source replaces an earlier header of the same name.
+fn set_header(mut out: Vec<str>, header: str) {
+    let kept: Vec<str> = []
+    for h in out { if header_name(h) != header_name(header) { kept.push(h.clone()) } }
+    kept.push(header.clone())
+    out = kept
+}
+
+fn request_headers(url: str, headers: [str]) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for h in headers { if !h.starts_with("@") { out.push(h.clone()) } }
+    for h in headers {
+        if h.starts_with("@bearer-env ") {
+            let token = std.sys.Env.var_non_empty(h[12..h.len()]) ?? ""
+            if !token.is_empty() { set_header(mut out, "Authorization: Bearer ${token.trim()}") }
+        } else if h.starts_with("@bearer-file ") {
+            let path = h[13..h.len()].clone()
+            if path.starts_with("~/") { path = "${std.sys.Env.var_non_empty("HOME") ?? ""}/${path[2..path.len()]}" }
+            if !path.starts_with("/") { return .Err("bearer_token_file must be an absolute path: $path") }
+            let token = read_or_empty(path).trim().clone()
+            if token.is_empty() || token.len() > 16384 || token.contains("\n") { return .Err("no usable token in $path") }
+            set_header(mut out, "Authorization: Bearer $token")
+        }
+    }
+    for h in headers {
+        if !h.starts_with("@helper ") { continue }
+        // The command does not inherit model keys. Its output is never logged.
+        let cmd = std.sys.command("/usr/bin/env")
+        for a in ["-u", "XAI_API_KEY", "-u", "GROK_API_KEY", "-u", "OPENAI_API_KEY", "-u", "ANTHROPIC_API_KEY"] { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, "GROK_MCP_SERVER_URL=$url")
+        std.sys.arg(mut cmd, "CLAUDE_CODE_MCP_SERVER_URL=$url")
+        for a in ["/usr/bin/perl", "-e", "alarm 10; exec @ARGV", "/bin/sh", "-c"] { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, h[8..h.len()].clone())
+        let res = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => continue }
+        if !(res.status is .Code(0)) { continue }
+        if try_json(res.stdout.trim()) is .Some(doc) {
+            for key in object_keys(doc) {
+                let value = json_str_field(doc, key)
+                if !value.is_empty() && !value.contains("\n") { set_header(mut out, "$key: $value") }
+            }
+        }
+    }
+    .Ok(out)
+}
+
 // curl config lines keep header secrets off the process list.
-fn curl_post(url: str, headers: [str], session: str, body: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+fn curl_post(url: str, headers: [str], session: str, body: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let config = "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json, text/event-stream\"\n"
-    for h in headers { config.push("header = \"${h.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n") }
+    let resolved = match request_headers(url, headers) {
+        .Ok(found) => found,
+        .Err(why) => return .Err(why.clone()),
+    }
+    for h in resolved { config.push("header = \"${h.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n") }
     if !session.is_empty() { config.push("header = \"Mcp-Session-Id: $session\"\n") }
     let cmd = std.sys.command("curl")
     for a in ["-sS", "-m", "60", "-i", "-K", "-", "--data-raw", body.clone(), url.clone()] { std.sys.arg(mut cmd, a) }
@@ -225,7 +289,7 @@ fn http_reply(raw: str, id: u64) -> Result<str, str> {
     .Err("no reply from the server")
 }
 
-fn http_request(url: str, headers: [str], request: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+fn http_request(url: str, headers: [str], request: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let first = match curl_post(url, headers, "", init_request()) {
         .Ok(t) => t.clone(),
         .Err(why) => return .Err(why.clone()),
@@ -242,7 +306,7 @@ fn http_request(url: str, headers: [str], request: str) -> Result<str, str> need
     }
 }
 
-fn mcp_request(argv: [str], cwd: str, url: str, headers: [str], request: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, StdioProcSys } {
+fn mcp_request(argv: [str], cwd: str, url: str, headers: [str], request: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, StdioProcSys } {
     if argv.is_empty() { http_request(url, headers, request) } else { stdio_request(argv, cwd, request) }
 }
 
@@ -275,7 +339,7 @@ fn parse_tools(server: McpServer, raw: str) -> Vec<McpTool> {
 // broken server does not hold up every run. `mcp doctor` always asks afresh.
 fn listed_tools(home: str, server: McpServer, dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, StdioProcSys } {
     // Arguments can hold keys, so only their hash names the file.
-    let identity = "${std.text.join(server.argv, "\n")}\n${server.url}\n$dir"
+    let identity = "${std.text.join(server.argv, "\n")}\n${server.url}\n${std.text.join(server.headers, "\n")}\n$dir"
     let cache = "${state_dir(home)}/mcp-cache"
     let hash = shell_out("printf %s \"$$1\" | /usr/bin/shasum | cut -c1-40", [identity.clone()]).trim().clone()
     let path = "$cache/$hash"
@@ -326,7 +390,7 @@ pub fn ensure_mcp(mut s: AppState) needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 }
 
 // One server's tools, for `mcp doctor` and `mcp list-tools`.
-pub fn mcp_list_server(server: McpServer, cwd: str) -> Result<Vec<McpTool>, str> needs { std.sys.Fs, std.sys.Process, StdioProcSys } {
+pub fn mcp_list_server(server: McpServer, cwd: str) -> Result<Vec<McpTool>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, StdioProcSys } {
     let dir = if server.cwd.is_empty() { cwd.clone() } else { resolve_path(cwd, server.cwd) }
     match mcp_request(server.argv.view_of(), dir, server.url, server.headers.view_of(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") {
         .Ok(raw) => .Ok(parse_tools(server, raw)),
@@ -414,6 +478,7 @@ fn run_tool_unhooked(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.
             }
         }
         if call.name == "bash" {
+            if s.interactive { return tool_bash_movable(s, call, sandboxed_command(s.sandbox, call.command)) }
             let boxed = call.clone()
             boxed.command = sandboxed_command(s.sandbox, call.command)
             return execute_tool(s.cwd, boxed)
@@ -436,6 +501,7 @@ fn run_tool_unhooked(s: AppState, call: ToolCall) -> ToolResult needs { std.sys.
         let (text, failed) = grok_grep(s.cwd, call.path, call.pattern)
         return ToolResult { tool_call_id: call.id.clone(), name: call.name.clone(), output: text, is_error: failed }
     }
+    if call.name == "bash" && s.interactive { return tool_bash_movable(s, call, call.command) }
     execute_tool(s.cwd, call)
 }
 
