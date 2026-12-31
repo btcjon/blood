@@ -81,3 +81,42 @@ Node.js is needed for workflows, and `/usr/bin/python3` for sign-in, kept MCP se
 ## Side by side
 
 Results are in `SIDE_BY_SIDE.md`.
+
+## Pick up here (2026-12-31)
+
+State: prompt suggestions are done (`d34f7e8`), side-by-side results are on `d34f7e8`
+(`SIDE_BY_SIDE.md`), and the saved-login reader is broader (`b4016ce`). All tests pass on
+`b4016ce`: blood 58/58, `parity_test.py` 111/111, `screen_test.py` 19/19, `screen_more_test.py`
+43/43, `grok_plan_test.py` 1/1.
+
+Open items:
+
+1. `--provider grok` with a Grok Build 2.0.15 login does not work. `~/.grok/auth.json` holds one
+   entry, `cursor::session` (`auth_mode: oidc`, `oidc_issuer: https://cursor.com`, expires
+   2027-03-01). Sent to `cli-chat-proxy.grok.com` it is refused:
+   `Invalid or expired credentials (auth_kind=bearer, x_xai_token_auth=xai-grok-cli,
+   upstream=PermissionDenied, reason=no auth context)`. Five client identifiers
+   (`blood-grok`, `grok-shell`, `cli-chat-proxy`, `grok-cli`, `cursor`, `grok-build`) gave the same
+   answer. Grok Build 2.0.15 routes model calls through Cursor's stack (`api2.cursor.sh`, Cursor
+   model settings), so this login needs a Cursor-API route, not a parser change. `provider.blood`
+   still reads the old `https://auth.x.ai::` entries and any `access_token` record, but does not
+   accept `cursor::session`. The default `xai` provider (`pi auth login xai`) works and is what
+   the side-by-side uses.
+2. Real-endpoint check of prompt suggestions. The ghost-text path is tested against the local
+   stand-in server in `screen_more_test.py` (6 checks), not against api.x.ai: the live terminal
+   run was blocked by the permission classifier.
+3. The Ultra plan hit its monthly usage limit on 2026-12-31 (100%, resets 2027-01-11 18:56 UTC,
+   13:56 ET), so `grok` and the Grok Build app cannot run until then. The usage went to Grok
+   Build sessions in the Cursor desktop app's Agents window on Dec 29-30 (model grok-4.7; 4,315
+   calls, 638M input tokens in `~/.grok/agent-host-daemon/daemon.log*`). Our side-by-side runs
+   go to api.x.ai directly and did not use this allowance.
+
+To resume:
+
+    cd ~/Projects/blood-grok
+    blood test
+    python3 tests/parity_test.py && python3 tests/screen_test.py && python3 tests/screen_more_test.py && python3 tests/grok_plan_test.py
+    SBS_DIR=$HOME/.cache/blood-grok-sbs python3 tests/side_by_side.py   # real grok-4.7, after the reset
+    ./blood_grok --provider grok -p "Reply with exactly: OK"           # login test, after the reset
+
+The shared copy lives at `~/Projects/blood/grok` (pushed to github.com/btcjon/blood main).
