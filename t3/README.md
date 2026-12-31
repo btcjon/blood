@@ -2,6 +2,13 @@
 
 An **unofficial**, independent Blood (`0.0.26`) rewrite of the architecture behind T3 Code (`pingdotgg/t3code`, MIT-licensed). Not affiliated with or endorsed by T3 Tools, Inc.
 
+## Status: NOT done, about 40% (2026-12-31)
+
+This rewrite is **not at parity** with T3 Code. Of 656 audited features (hosted-only ones left out),
+96 are done (15%), 181 are partial (28%) and 379 are missing (58%). "About 40%" counts partial
+features as progress. The audit is a reading of the code, not a test of every feature.
+Work is paused.
+
 ## Workspace Layout (8 Members)
 
 - `packages/contracts` (`caps: []`) — Pure typed wire boundary with `@derive(std.Json)` codecs (`ThreadCommand`, `DomainEvent`, `ThreadProjection`, `CommandReceipt`, `OutboxEffect`, `OrchestratorSnapshot`, settings).
