@@ -1,0 +1,548 @@
+// The agent loop: send history, run what the model asks for, repeat until it answers.
+
+pub const DEFAULT_WINDOW: u64 = 258400u64
+
+pub const COMPACT_PROMPT: str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work."
+
+pub const SUMMARY_PREFIX: str = "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:"
+
+pub const ABORTED_TEXT: str = "<turn_aborted>\nThe user interrupted the previous turn on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n</turn_aborted>"
+
+pub fn input_text(text: str) -> str {
+    jo([("type", js("input_text")), ("text", js(text))])
+}
+
+pub fn user_message(content: [str]) -> str {
+    jo([("type", js("message")), ("role", js("user")), ("content", ja(content))])
+}
+
+pub fn developer_message(content: [str]) -> str {
+    jo([("type", js("message")), ("role", js("developer")), ("content", ja(content))])
+}
+
+priv fn call_output(call_id: str, output: str) -> str {
+    let value = if output.starts_with("[{\"type\":\"input_") { output.clone() } else { js(output) }
+    jo([("type", js("function_call_output")), ("call_id", js(call_id)), ("output", value)])
+}
+
+pub struct Endpoint {
+    url: str
+    bearer: str
+    error: str
+}
+
+/// The ChatGPT token goes to OpenAI only; other providers use their own key.
+pub fn endpoint_for(t: Thread) -> Endpoint needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.os.Libc } {
+    if !t.base_url.is_empty() {
+        let bearer = if t.env_key.is_empty() { "" } else { env_var(t.env_key) ?? "" }
+        return Endpoint { url: t.base_url.clone(), bearer: bearer, error: "" }
+    }
+    let api = endpoints().api
+    let account = try { Option.Some(fresh_account()?) } catch { AuthError.Bad { message } => return Endpoint { url: "", bearer: "", error: message } }
+    match account {
+        .Some(a) => Endpoint { url: api, bearer: a.access_token.clone(), error: "" },
+        .None => Endpoint { url: "", bearer: "", error: "not signed in" },
+    }
+}
+
+/// Permissions, project instructions and environment, re-sent when they change.
+pub fn context_items(t: Thread, config: EngineConfig) -> Vec<str> needs { ExecSys, std.sys.Fs, std.sys.Process } {
+    let developer: Vec<str> = []
+    for text in ctx_developer_texts(config, t.cwd) { developer.push(input_text(text)) }
+    if !t.developer_instructions.is_empty() { developer.push(input_text(t.developer_instructions)) }
+    if t.collaboration == "plan" { developer.push(input_text(PLAN_MODE_TEXT)) }
+    let user: Vec<str> = []
+    for text in ctx_user_texts(config, t.cwd) { user.push(input_text(text)) }
+    let out: Vec<str> = []
+    if !developer.is_empty() { out.push(developer_message(developer.view_of())) }
+    if !user.is_empty() { out.push(user_message(user.view_of())) }
+    out
+}
+
+pub const PLAN_MODE_TEXT: str = "<collaboration_mode># Plan Mode\nYou are in Plan Mode. Explore and ask questions, but do not change files or run commands that change state. When the plan is complete and decision-ready, present it wrapped in <proposed_plan> and </proposed_plan> tags.</collaboration_mode>"
+
+/// The thread's settings win over what the config files say.
+pub fn thread_config(t: Thread) -> EngineConfig needs { ExecSys, std.sys.Fs } {
+    let config = cfg_load(t.cwd, t.profile, t.overrides.view_of())
+    config.model = t.model.clone()
+    config.approval_policy = t.approval.clone()
+    config.sandbox_mode = t.sandbox.clone()
+    config.writable_roots = t.writable_roots.clone()
+    config.network_access = t.network
+    if !t.effort.is_empty() { config.effort = t.effort.clone() }
+    config
+}
+
+priv fn settings_key(t: Thread) -> str {
+    let roots = std.text.join(t.writable_roots, ",")
+    "${t.cwd}|${t.approval}|${t.sandbox}|${t.network}|${t.collaboration}|$roots"
+}
+
+priv fn request_body(t: Thread, config: EngineConfig, history: [str], tools: [str]) -> str needs { std.sys.Fs } {
+    let base = if t.base_instructions.is_empty() { ctx_base_instructions(config) } else { t.base_instructions.clone() }
+    let input: Vec<str> = [developer_message([input_text(base)])]
+    for item in history { input.push(item.clone()) }
+    let fields: Vec<(str, str)> = [("model", js(t.model)), ("input", ja(input.view_of()))]
+    if !tools.is_empty() {
+        fields.push(("tools", ja(tools)))
+        fields.push(("tool_choice", js("auto")))
+        fields.push(("parallel_tool_calls", "false"))
+    }
+    let reasoning: Vec<(str, str)> = []
+    if !t.effort.is_empty() { reasoning.push(("effort", js(t.effort))) }
+    reasoning.push(("summary", js(if t.summary.is_empty() { "auto" } else { t.summary.clone() })))
+    fields.push(("reasoning", jo(reasoning.view_of())))
+    fields.push(("store", "false"))
+    fields.push(("stream", "true"))
+    fields.push(("include", jstrs(["reasoning.encrypted_content"])))
+    fields.push(("prompt_cache_key", js(t.id)))
+    if !config.verbosity.is_empty() { fields.push(("text", jo([("verbosity", js(config.verbosity))]))) }
+    jo(fields.view_of())
+}
+
+priv fn usage_json(t: Tokens) -> str {
+    jo([("totalTokens", jn(t.total)), ("inputTokens", jn(t.input)), ("cachedInputTokens", jn(t.cached)), ("cacheWriteInputTokens", "0"), ("outputTokens", jn(t.output)), ("reasoningOutputTokens", jn(t.reasoning))])
+}
+
+pub fn usage_event(bus: Bus, t: Thread, turn_id: str, window: u64) needs { std.sys.Clock } {
+    let size = if window == 0u64 { DEFAULT_WINDOW } else { window }
+    let usage = jo([("total", usage_json(t.tokens)), ("last", usage_json(t.last_tokens)), ("modelContextWindow", jn(size))])
+    emit(bus, "thread/tokenUsage/updated", jo([("threadId", js(t.id)), ("turnId", js(turn_id)), ("tokenUsage", usage)]))
+}
+
+priv fn count_usage(mut t: Thread, out: ModelOut) {
+    t.last_tokens = Tokens { input: out.input_tokens, cached: out.cached_tokens, output: out.output_tokens, reasoning: out.reasoning_tokens, total: out.total_tokens }
+    t.tokens = Tokens {
+        input: t.tokens.input + out.input_tokens,
+        cached: t.tokens.cached + out.cached_tokens,
+        output: t.tokens.output + out.output_tokens,
+        reasoning: t.tokens.reasoning + out.reasoning_tokens,
+        total: t.tokens.total + out.total_tokens,
+    }
+    if t.goal_status == "active" { t.goal_used += out.input_tokens - std.num.min(out.input_tokens, out.cached_tokens) + out.output_tokens }
+}
+
+priv fn error_json(message: str, info: str) -> str {
+    jo([("message", js(message)), ("codexErrorInfo", js(info)), ("additionalDetails", "null")])
+}
+
+priv fn error_event(bus: Bus, t: Thread, turn_id: str, message: str, info: str, retrying: bool) needs { std.sys.Clock } {
+    emit(bus, "error", jo([("threadId", js(t.id)), ("error", error_json(message, info)), ("willRetry", jb(retrying)), ("turnId", js(turn_id))]))
+}
+
+/// One model call with retries. `tools` empty and `quiet` for compaction.
+priv fn ask_model(bus: Bus, turn: TurnState, config: EngineConfig, history: [str], tools: [str], quiet: bool) -> ModelOut needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.os.Libc } {
+    let body = request_body(turn.thread, config, history, tools)
+    let attempt: u64 = 0u64
+    while true {
+        let endpoint = endpoint_for(turn.thread)
+        if !endpoint.error.is_empty() { return ModelOut { error: endpoint.error.clone(), error_info: "unauthorized" } }
+        let url = endpoint.url.clone()
+        let out = call_model(bus, ModelCall { url: "$url/responses", bearer: endpoint.bearer.clone(), body: body.clone(), thread_id: turn.thread.id.clone(), turn_id: turn.id.clone(), quiet: quiet })
+        // Once something reached the screen a retry would repeat it.
+        if out.cancelled || out.error.is_empty() || !out.retryable || !out.items.is_empty() || attempt >= 4u64 { return out }
+        attempt += 1u64
+        error_event(bus, turn.thread, turn.id, "Reconnecting... $attempt/4", out.error_info, true)
+        let waited = nap(200u64 * (1u64 << attempt.to_u32()))
+        if interrupted(bus, turn.id) { return ModelOut { cancelled: true } }
+    }
+    ModelOut { error: "unreachable" }
+}
+
+priv fn item_type(item: str) -> str { json_str(json_value(item), "type") }
+
+priv fn message_role(item: str) -> str { json_str(json_value(item), "role") }
+
+priv fn message_text(item: str) -> str {
+    let out = ""
+    for part in json_items(json_field(json_value(item), "content")) { out.push(json_str(part, "text")) }
+    out
+}
+
+/// Replaces history with what the user asked plus a summary of what happened.
+pub fn compact(bus: Bus, mut turn: TurnState, config: EngineConfig) -> str needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Random } {
+    let id = new_id()
+    let item = jo([("type", js("contextCompaction")), ("id", js(id))])
+    start_item(bus, turn, item)
+    let history = turn.thread.history.clone()
+    history.push(user_message([input_text(COMPACT_PROMPT)]))
+    let out = ask_model(bus, turn, config, history.view_of(), [], true)
+    if out.cancelled { return "cancelled" }
+    if !out.error.is_empty() { return out.error.clone() }
+    count_usage(mut turn.thread, out)
+    let summary = ""
+    for raw in out.items {
+        if item_type(raw) == "message" { summary.push(message_text(raw)) }
+    }
+    // Recent user messages are kept word for word, newest first, about 20k tokens.
+    let kept: Vec<str> = []
+    let budget: u64 = 80000u64
+    let i = turn.thread.history.len()
+    while i > 0u64 {
+        i -= 1u64
+        let raw = turn.thread.history[i].clone()
+        if item_type(raw) != "message" || message_role(raw) != "user" { continue }
+        let text = message_text(raw)
+        if text.starts_with("<environment_context>") || text.starts_with("# AGENTS.md") || text.starts_with("<turn_aborted>") || text.starts_with(SUMMARY_PREFIX) { continue }
+        if text.len() > budget { break }
+        budget -= text.len()
+        kept.push(raw)
+    }
+    let next: Vec<str> = []
+    let k = kept.len()
+    while k > 0u64 {
+        k -= 1u64
+        next.push(kept[k].clone())
+    }
+    for c in context_items(turn.thread, config) { next.push(c.clone()) }
+    next.push(user_message([input_text("$SUMMARY_PREFIX\n$summary")]))
+    turn.thread.history = next
+    done_item(bus, mut turn, item)
+    usage_event(bus, turn.thread, turn.id, config.context_window)
+    ""
+}
+
+struct FunctionCall {
+    name: str
+    args: str
+    call_id: str
+    custom: bool = false
+}
+
+priv fn function_calls(items: [str]) -> Vec<FunctionCall> {
+    let out: Vec<FunctionCall> = []
+    for raw in items {
+        let v = json_value(raw)
+        let kind = json_str(v, "type")
+        if kind == "function_call" {
+            let space = json_str(v, "namespace")
+            let plain = json_str(v, "name")
+            let name = if !space.starts_with("mcp__") { plain } else { "${space}__$plain" }
+            out.push(FunctionCall { name: name, args: json_str(v, "arguments"), call_id: json_str(v, "call_id") })
+        } else if kind == "custom_tool_call" {
+            out.push(FunctionCall { name: json_str(v, "name"), args: json_str(v, "input"), call_id: json_str(v, "call_id"), custom: true })
+        }
+    }
+    out
+}
+
+/// The models the account can use, for `spawn_agent`'s `model` argument.
+priv fn agent_models(t: Thread) -> str needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.os.Libc } {
+    let names: Vec<str> = try { list_models(fresh_account()?.access_token)? } catch { AuthError.Bad { .. } => [] }
+    if names.is_empty() { names.push(t.model.clone()) }
+    let out = "Available model overrides (optional; inherited parent model is preferred):\n"
+    for name in names { out.push("- `$name`\n") }
+    std.text.trim(out).clone()
+}
+
+priv fn run_tool(bus: Bus, mut turn: TurnState, call: FunctionCall) -> str needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc } {
+    let name = call.name.clone()
+    let hooked = hook_pre_tool(turn.thread, name, call.args)
+    if !hooked.is_empty() { return hooked }
+    let output = match name {
+        "exec_command" => exec_command_tool(bus, mut turn, call.call_id, call.args),
+        "write_stdin" => write_stdin_tool(bus, mut turn, call.args),
+        "apply_patch" => {
+            let text = if call.custom { call.args.clone() } else { json_str(json_value(call.args), "input") }
+            apply_patch_tool(bus, mut turn, call.call_id, turn.thread.cwd.clone(), text, false)
+        }
+        "update_plan" => update_plan_tool(bus, turn, call.args),
+        "view_image" => view_image_tool(bus, mut turn, call.call_id, call.args),
+        "request_user_input" => request_input_tool(bus, mut turn, call.call_id, call.args),
+        "get_goal" | "create_goal" | "update_goal" => goal_tool(bus, mut turn, name, call.args),
+        "list_agent_models" => agent_models(turn.thread),
+        "spawn_agent" | "send_input" | "wait_agent" | "resume_agent" | "close_agent" => agent_tool(bus, mut turn, call.call_id, name, call.args),
+        _ => if name.starts_with("mcp__") {
+            mcp_tool(bus, mut turn, call.call_id, name, call.args)
+        } else {
+            "unsupported call: $name"
+        },
+    }
+    hook_post_tool(turn.thread, name, call.args, output)
+    output
+}
+
+/// Tells the model which commands are still running, whenever that changes.
+priv fn note_sessions(mut t: Thread) {
+    let ids: Vec<str> = []
+    for run in t.running {
+        let id = run.proc.id
+        ids.push("$id")
+    }
+    let joined = std.text.join(ids, " ")
+    let state = if ids.is_empty() { "" } else { "running $joined" }
+    if state == t.sessions_note { return }
+    t.sessions_note = state.clone()
+    let shown = if state.is_empty() { "none" } else { state.clone() }
+    t.history.push(developer_message([input_text("<command_sessions>$shown</command_sessions>")]))
+}
+
+priv fn input_parts(input: str) -> Vec<str> needs { std.sys.Fs, ExecSys, std.sys.Process } {
+    let out: Vec<str> = []
+    for part in json_items(json_value(input)) {
+        let kind = json_str(part, "type")
+        if kind == "text" {
+            out.push(input_text(json_str(part, "text")))
+        } else if kind == "image" {
+            out.push(jo([("type", js("input_image")), ("image_url", js(json_str(part, "url")))]))
+        } else if kind == "localImage" {
+            let path = json_str(part, "path")
+            let url = image_data_url(path)
+            if url.is_empty() {
+                out.push(input_text("Codex could not read the local image at `$path`"))
+            } else {
+                out.push(input_text("<image name=[Image #1] path=\"$path\">"))
+                out.push(jo([("type", js("input_image")), ("image_url", js(url))]))
+                out.push(input_text("</image>"))
+            }
+        } else if kind == "skill" {
+            let path = json_str(part, "path")
+            let name = json_str(part, "name")
+            let body = std.sys.Fs.read_text(path) catch { _ => "" }
+            out.push(input_text("<skill>\n<name>$name</name>\n<path>$path</path>\n$body\n</skill>"))
+        }
+    }
+    out
+}
+
+priv fn input_preview(input: str) -> str {
+    for part in json_items(json_value(input)) {
+        if json_str(part, "type") == "text" { return json_str(part, "text") }
+    }
+    ""
+}
+
+priv fn user_item(input: str, id: str) -> str {
+    let parts: Vec<str> = []
+    for part in json_items(json_value(input)) {
+        if json_str(part, "type") == "text" {
+            parts.push(jo([("type", js("text")), ("text", js(json_str(part, "text"))), ("text_elements", "[]")]))
+        } else {
+            parts.push(part.encode())
+        }
+    }
+    jo([("type", js("userMessage")), ("id", js(id)), ("content", ja(parts.view_of()))])
+}
+
+priv fn add_user_input(bus: Bus, mut turn: TurnState, input: str) needs { std.sys.Fs, ExecSys, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let item = user_item(input, new_id())
+    start_item(bus, turn, item)
+    done_item(bus, mut turn, item)
+    let parts = input_parts(input)
+    if !parts.is_empty() { turn.thread.history.push(user_message(parts.view_of())) }
+    if turn.thread.preview.is_empty() { turn.thread.preview = input_preview(input) }
+}
+
+priv fn take_steers(bus: Bus, turn_id: str) -> Vec<str> {
+    bus.board.with { mut b => {
+        let mine: Vec<str> = []
+        let keep: Vec<(str, str)> = []
+        for (id, input) in b.steers {
+            if id == turn_id { mine.push(input.clone()) } else { keep.push((id.clone(), input.clone())) }
+        }
+        b.steers = keep
+        mine
+    } }
+}
+
+/// The plan a plan-mode answer proposes, if any.
+priv fn emit_plan(bus: Bus, mut turn: TurnState, items: [str]) needs { std.sys.Clock, std.sys.Random } {
+    if turn.thread.collaboration != "plan" { return }
+    for raw in items {
+        if item_type(raw) != "message" { continue }
+        let text = message_text(raw)
+        let parts = std.text.split(text, "<proposed_plan>")
+        if parts.len() < 2u64 { continue }
+        let plan = std.text.trim(std.text.split(parts[1u64], "</proposed_plan>")[0u64]).clone()
+        let id = new_id()
+        start_item(bus, turn, jo([("type", js("plan")), ("id", js(id)), ("text", js(""))]))
+        emit(bus, "item/plan/delta", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(id)), ("delta", js(plan))]))
+        done_item(bus, mut turn, jo([("type", js("plan")), ("id", js(id)), ("text", js(plan))]))
+    }
+}
+
+struct Outcome {
+    status: str
+    error: str = "null"
+    used_tools: bool = false
+}
+
+priv fn agent_loop(bus: Bus, mut turn: TurnState, config: EngineConfig) -> Outcome needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc } {
+    let used_tools = false
+    let steps: u64 = 0u64
+    while steps < 400u64 {
+        steps += 1u64
+        let specs = bus.board.with { mut b => b.mcp_specs.clone() }
+        let tools = if turn.reviewing {
+            let few: Vec<str> = []
+            for name in ["exec_command", "write_stdin", "request_user_input", "view_image"] { few.push(tool_spec(name)) }
+            few
+        } else {
+            tool_list(turn.thread, specs.view_of(), config.web_search)
+        }
+        let out = ask_model(bus, turn, config, turn.thread.history.view_of(), tools.view_of(), turn.reviewing)
+        for item in out.done_json { turn.items.push(item.clone()) }
+        if out.cancelled || interrupted(bus, turn.id) {
+            for item in out.items {
+                if item_type(item) == "message" { turn.thread.history.push(item.clone()) }
+            }
+            turn.thread.history.push(user_message([input_text(ABORTED_TEXT)]))
+            return Outcome { status: "interrupted", used_tools: used_tools }
+        }
+        if !out.error.is_empty() {
+            let flag = jo([("type", js("systemError"))])
+            emit(bus, "thread/status/changed", jo([("threadId", js(turn.thread.id)), ("status", flag)]))
+            error_event(bus, turn.thread, turn.id, out.error, out.error_info, false)
+            return Outcome { status: "failed", error: error_json(out.error, out.error_info), used_tools: used_tools }
+        }
+        for item in out.items { turn.thread.history.push(item.clone()) }
+        count_usage(mut turn.thread, out)
+        emit_plan(bus, mut turn, out.items.view_of())
+        let calls = function_calls(out.items.view_of())
+        // Several commands in one reply run at the same time, as codex runs them.
+        let together = calls.len() > 1u64
+        for call in calls {
+            if call.name != "exec_command" || !runs_unasked(turn.thread, call.args) { together = false }
+        }
+        if together {
+            turn.start_only = true
+            for call in calls {
+                if !interrupted(bus, turn.id) { let launched = run_tool(bus, mut turn, call) }
+            }
+            turn.start_only = false
+        }
+        for call in calls {
+            used_tools = true
+            let result = if interrupted(bus, turn.id) { "aborted by user" } else { run_tool(bus, mut turn, call) }
+            turn.thread.history.push(call_output(call.call_id, result))
+        }
+        drop_prestarted(mut turn)
+        usage_event(bus, turn.thread, turn.id, config.context_window)
+        if !calls.is_empty() && turn.thread.goal_status == "active" { goal_event(bus, turn.thread, turn.id) }
+        note_sessions(mut turn.thread)
+        if interrupted(bus, turn.id) {
+            turn.thread.history.push(user_message([input_text(ABORTED_TEXT)]))
+            return Outcome { status: "interrupted", used_tools: used_tools }
+        }
+        let steers = take_steers(bus, turn.id)
+        for input in steers { add_user_input(bus, mut turn, input) }
+        if calls.is_empty() && steers.is_empty() {
+            let blocked = hook_stop(turn.thread)
+            if blocked.is_empty() || steps > 50u64 { return Outcome { status: "completed", used_tools: used_tools } }
+            turn.thread.history.push(user_message([input_text(blocked)]))
+            continue
+        }
+        let window = if config.context_window == 0u64 { DEFAULT_WINDOW } else { config.context_window }
+        let limit = if config.compact_token_limit == 0u64 { window / 10u64 * 9u64 } else { config.compact_token_limit }
+        if turn.thread.last_tokens.total >= limit {
+            let failed = compact(bus, mut turn, config)
+            if !failed.is_empty() && failed != "cancelled" {
+                return Outcome { status: "failed", error: error_json(failed, "other"), used_tools: used_tools }
+            }
+        }
+    }
+    Outcome { status: "failed", error: error_json("the turn used too many steps", "other"), used_tools: used_tools }
+}
+
+priv fn turn_json(id: str, items: [str], status: str, error: str, started: u64, completed: str, duration: str) -> str {
+    jo([("id", js(id)), ("items", ja(items)), ("itemsView", js(if items.is_empty() { "notLoaded" } else { "full" })), ("status", js(status)), ("error", error.clone()), ("startedAt", jn(started)), ("completedAt", completed.clone()), ("durationMs", duration.clone())])
+}
+
+pub fn status_event(bus: Bus, thread_id: str, kind: str) needs { std.sys.Clock } {
+    let status = if kind == "active" { jo([("type", js("active")), ("activeFlags", "[]")]) } else { jo([("type", js(kind))]) }
+    emit(bus, "thread/status/changed", jo([("threadId", js(thread_id)), ("status", status)]))
+}
+
+/// Runs one job to its end and returns the thread as it now stands.
+pub fn run_job(bus: Bus, job: Job) -> Thread needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc } {
+    let turn = TurnState { id: job.turn_id.clone(), thread: job.thread.clone() }
+    let started_ms = now_ms()
+    let started = started_ms / 1000u64
+    status_event(bus, turn.thread.id, "active")
+    emit(bus, "turn/started", jo([("threadId", js(turn.thread.id)), ("turn", turn_json(turn.id, [], "inProgress", "null", started, "null", "null"))]))
+    let config = thread_config(turn.thread)
+    let outcome = Outcome { status: "completed" }
+    if job.kind == "shell" {
+        user_shell(bus, mut turn, job.extra)
+    } else {
+        let key = settings_key(turn.thread)
+        if turn.thread.context_key != key {
+            for item in context_items(turn.thread, config) { turn.thread.history.push(item.clone()) }
+            turn.thread.context_key = key
+        }
+        if job.kind == "compact" {
+            let failed = compact(bus, mut turn, config)
+            if failed == "cancelled" {
+                outcome = Outcome { status: "interrupted" }
+            } else if !failed.is_empty() {
+                error_event(bus, turn.thread, turn.id, failed, "other", false)
+                outcome = Outcome { status: "failed", error: error_json(failed, "other") }
+            }
+        } else {
+            let review_id = new_id()
+            if job.kind == "review" {
+                let entered = jo([("type", js("enteredReviewMode")), ("id", js(review_id)), ("review", js(job.extra))])
+                start_item(bus, turn, entered)
+                done_item(bus, mut turn, entered)
+            }
+            // A review is its own conversation; only its findings come back.
+            let main_history = turn.thread.history.clone()
+            let main_approval = turn.thread.approval.clone()
+            if job.kind == "review" {
+                turn.reviewing = true
+                turn.thread.approval = "never"
+                turn.thread.history = [developer_message([input_text(REVIEW_GUIDELINES)])]
+                for item in context_items(turn.thread, config) { turn.thread.history.push(item.clone()) }
+            }
+            add_user_input(bus, mut turn, job.input)
+            let blocked = hook_prompt(mut turn.thread, input_preview(job.input))
+            if blocked.is_empty() {
+                outcome = agent_loop(bus, mut turn, config)
+                if job.kind == "review" {
+                    let answer = ""
+                    for item in turn.thread.history {
+                        if item_type(item) == "message" && message_role(item) == "assistant" { answer = message_text(item) }
+                    }
+                    turn.thread.history = main_history
+                    turn.thread.approval = main_approval
+                    let text = review_text(answer)
+                    let exited = jo([("type", js("exitedReviewMode")), ("id", js(review_id)), ("review", js(text))])
+                    start_item(bus, turn, exited)
+                    done_item(bus, mut turn, exited)
+                    if !text.is_empty() {
+                        turn.thread.history.push(review_record(text))
+                        turn.thread.history.push(jo([("type", js("message")), ("role", js("assistant")), ("content", ja([jo([("type", js("output_text")), ("text", js(text))])]))]))
+                        // `exec` prints the reviewer's answer as it came, like codex.
+                        let shown = jo([("type", js("agentMessage")), ("id", js(new_id())), ("text", js(text)), ("phase", "null"), ("reviewAnswer", js(answer))])
+                        start_item(bus, turn, shown)
+                        done_item(bus, mut turn, shown)
+                    }
+                }
+            } else {
+                error_event(bus, turn.thread, turn.id, blocked, "other", false)
+                outcome = Outcome { status: "failed", error: error_json(blocked, "other") }
+            }
+        }
+    }
+    let finished = now_ms()
+    turn.thread.updated_at = finished / 1000u64
+    let record = turn_json(turn.id, turn.items.view_of(), outcome.status, outcome.error, started, jn(finished / 1000u64), jn(finished - started_ms))
+    turn.thread.turns.push(record)
+    // The screen takes the answer from the items of this summary.
+    let summary: Vec<str> = []
+    for item in turn.items {
+        if item_type(item) == "agentMessage" { summary = [item.clone()] }
+    }
+    save_thread(turn.thread)
+    if !turn.diff.is_empty() {
+        emit(bus, "turn/diff/updated", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("diff", js(turn.diff))]))
+    }
+    if outcome.status != "failed" { status_event(bus, turn.thread.id, "idle") }
+    let shown = turn_json(turn.id, summary.view_of(), outcome.status, outcome.error, started, jn(finished / 1000u64), jn(finished - started_ms))
+    emit(bus, "turn/completed", jo([("threadId", js(turn.thread.id)), ("turn", shown)]))
+    notify_after(config, turn.thread, input_preview(job.input))
+    if outcome.status == "completed" && outcome.used_tools && turn.thread.goal_status == "active" && turn.thread.parent.is_empty() {
+        continue_goal(bus, turn.thread)
+    }
+    turn.thread.clone()
+}

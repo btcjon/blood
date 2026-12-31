@@ -1,0 +1,756 @@
+// MCP client: stdio and streamable HTTP servers, their tools and resources.
+// Every exchange with a server has a deadline, and whatever a server does ends
+// as an error state or an error result. Names and result handling follow
+// blood-pi's mcp.blood; child processes are c_src/mcp_proc.c.
+
+pub shareable extern service McpProcSys {
+    fn bm_spawn(argv: [u8], env: [u8], cwd: [u8]) -> i64 = "bm_spawn"
+    fn bm_send(id: i64, data: [u8], timeout_ms: i64) -> i64 = "bm_send"
+    fn bm_wait(id: i64, timeout_ms: i64) -> i64 = "bm_wait"
+    fn bm_take(id: i64, mut out: [u8]) -> i64 = "bm_take"
+    fn bm_stderr(id: i64, mut out: [u8]) -> i64 = "bm_stderr"
+    fn bm_close(id: i64) -> i32 = "bm_close"
+    fn bm_now_ms() -> i64 = "bm_now_ms"
+}
+
+const MCP_PROTOCOL: str = "2025-06-18"
+const MCP_STARTUP_MS: u64 = 10000u64
+const MCP_TOOL_MS: u64 = 60000u64
+const MCP_MAX_BODY: u64 = 16777216u64
+const MCP_MAX_PAGES: u64 = 100u64
+const MCP_MAX_ITEMS: u64 = 2000u64
+
+pub struct McpServerConfig {
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    pub cwd: str = ""
+    pub url: str = "" // streamable HTTP when non-empty
+    pub bearer_token_env_var: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub enabled: bool = true
+    pub startup_timeout_ms: u64 = 0u64 // 0 means 10 s
+    pub tool_timeout_ms: u64 = 0u64 // 0 means 60 s
+    pub enabled_tools: Vec<str> = [] // empty means all
+    pub disabled_tools: Vec<str> = []
+}
+
+pub struct McpTool {
+    pub server: str
+    pub name: str
+    pub function_name: str // what the model sees
+    pub description: str
+    pub input_schema: str // JSON
+    pub read_only: bool // the server says the tool changes nothing
+}
+
+pub struct McpServerState {
+    pub name: str
+    pub ready: bool
+    pub error: str
+    pub tools: Vec<McpTool>
+    pub resources_json: str // a JSON array
+}
+
+pub struct McpCallResult {
+    pub ok: bool
+    pub text: str
+    pub result_json: str // the server's result; empty when there is none
+}
+
+pub struct McpConn {
+    config: McpServerConfig
+    proc: i64 = -1i64 // stdio child, -1 when none
+    session: str = "" // HTTP session id
+    protocol: str = "" // negotiated, sent on later HTTP requests
+    bearer: str = ""
+    next_id: u64 = 1u64
+    ready: bool = false
+    error: str = ""
+    has_resources: bool = false
+    tools: Vec<McpTool> = []
+    resources_json: str = "[]"
+}
+
+pub struct McpHub {
+    conns: Vec<McpConn> = []
+}
+
+// ---- small helpers ----
+
+priv fn mcp_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn mcp_cut(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let at = text.floor_char_boundary(max)
+    "${text[0u64..at]}..."
+}
+
+priv fn mcp_obj(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    match value.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn mcp_items(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.get_view(key) is .Some(list) {
+        let i: u64 = 0u64
+        while i < list.len() {
+            if list.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn mcp_encode(value: std.json.Value) -> str {
+    std.json.encode<std.json.Value>(value.clone())
+}
+
+priv fn mcp_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn mcp_is_object(value: std.json.Value) -> bool {
+    match value {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn mcp_failed(why: str) -> McpCallResult {
+    McpCallResult { ok: false, text: why.clone(), result_json: "" }
+}
+
+priv fn mcp_request_json(id: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${quote(method)},\"params\":$params}"
+}
+
+priv fn mcp_note_json(method: str, params: str) -> str {
+    let tail = if params.is_empty() { "" } else { ",\"params\":$params" }
+    "{\"jsonrpc\":\"2.0\",\"method\":${quote(method)}$tail}"
+}
+
+// Our answer to a request from the server, or "" when `message` is not one.
+priv fn mcp_server_request_answer(message: std.json.Value) -> str {
+    let method = json_str(message, "method")
+    if method.is_empty() { return "" }
+    let .Some(id) = mcp_obj(message, "id") else { return "" }
+    let answer = if method == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${mcp_encode(id)},$answer}"
+}
+
+priv fn mcp_is_reply(message: std.json.Value, id: u64) -> bool {
+    json_u64(message, "id") == id && message.get_view("method").is_none()
+        && (message.get_view("result").is_some() || message.get_view("error").is_some())
+}
+
+priv fn mcp_reply_result(message: std.json.Value) -> Result<std.json.Value, str> {
+    if mcp_obj(message, "error") is .Some(error) {
+        let detail = json_str(error, "message")
+        let shown = if detail.is_empty() { mcp_encode(error) } else { detail }
+        return .Err("server error: ${mcp_cut(shown, 2000u64)}")
+    }
+    match mcp_obj(message, "result") {
+        .Some(result) => .Ok(result),
+        .None => .Err("the server sent no result"),
+    }
+}
+
+// ---- stdio ----
+
+priv fn mcp_stderr_tail(proc: i64) -> str needs { McpProcSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let n = McpProcSys.bm_stderr(proc, mut buf.items.slice_mut(0u64, 2048u64))
+    if n <= 0i64 { return "" }
+    std.text.from_utf8_lossy(buf.view_of()[0u64..n.to_u64()].to_vec().view_of()).trim()
+}
+
+// Ends a server's process and marks it unusable.
+priv fn mcp_drop(mut conn: McpConn, why: str) needs { McpProcSys } {
+    if conn.proc >= 0i64 {
+        let _ = McpProcSys.bm_close(conn.proc)
+        conn.proc = -1i64
+    }
+    conn.ready = false
+    conn.error = why.clone()
+}
+
+priv fn mcp_gone(mut conn: McpConn, what: str) -> str needs { McpProcSys } {
+    let tail = mcp_stderr_tail(conn.proc)
+    let why = if tail.is_empty() { what.clone() } else { "$what: $tail" }
+    mcp_drop(mut conn, why)
+    why
+}
+
+priv fn mcp_stdio_write(conn: McpConn, message: str, timeout_ms: i64) -> i64 needs { McpProcSys } {
+    let bytes = mcp_bytes("$message\n")
+    McpProcSys.bm_send(conn.proc, bytes.view_of(), timeout_ms)
+}
+
+priv fn mcp_stdio_send(mut conn: McpConn, message: str, deadline: i64) -> Result<bool, str> needs { McpProcSys } {
+    if conn.proc < 0i64 { return .Err("the server is not running") }
+    let left = std.num.max(deadline - McpProcSys.bm_now_ms(), 0i64)
+    let rc = mcp_stdio_write(conn, message, left)
+    if rc == 0i64 { return .Ok(true) }
+    // A half-written message cannot be taken back, so the server goes.
+    let what = if rc == -1i64 { "timed out writing to the server" } else { "the server closed the connection" }
+    .Err(mcp_gone(mut conn, what))
+}
+
+priv fn mcp_stdio_await(mut conn: McpConn, id: u64, deadline: i64) -> Result<std.json.Value, str> needs { McpProcSys } {
+    let junk = ""
+    while true {
+        if conn.proc < 0i64 { return .Err("the server is not running") }
+        let left = deadline - McpProcSys.bm_now_ms()
+        let got = McpProcSys.bm_wait(conn.proc, std.num.max(left, 0i64))
+        if got == -2i64 { return .Err(mcp_gone(mut conn, "the server closed the connection")) }
+        if got == -3i64 { return .Err(mcp_gone(mut conn, "the server sent a line over 16 MiB")) }
+        if got > 0i64 {
+            let size = got.to_u64()
+            let buf: Vec<u8> = Vec.filled<u8>(size, 0u8)
+            let _ = McpProcSys.bm_take(conn.proc, mut buf.items.slice_mut(0u64, size))
+            let line = std.text.from_utf8_lossy(buf.view_of())
+            let message = mcp_parse(line)
+            if mcp_is_reply(message, id) { return mcp_reply_result(message) }
+            if !mcp_is_object(message) { junk = mcp_cut(line, 200u64) }
+            let answer = mcp_server_request_answer(message)
+            if !answer.is_empty() && left > 0i64 {
+                if mcp_stdio_send(mut conn, answer, deadline) is .Err(why) { return .Err(why.clone()) }
+            }
+        }
+        // Checked after reading, so a server that never stops talking still times out.
+        if got == -1i64 || McpProcSys.bm_now_ms() >= deadline { break }
+    }
+    let note = if junk.is_empty() { "" } else { " (it wrote non-JSON output: $junk)" }
+    .Err("timed out$note")
+}
+
+priv fn mcp_stdio_spawn(mut conn: McpConn) -> str needs { McpProcSys } {
+    let config = conn.config.clone()
+    if config.command.is_empty() { return "no command or url is configured" }
+    let argv = mcp_bytes(config.command)
+    argv.push(0u8)
+    for arg in config.args {
+        for b in std.bytes.of_str(arg) { argv.push(b) }
+        argv.push(0u8)
+    }
+    let env: Vec<u8> = []
+    for (key, value) in config.env {
+        let pair = "$key=$value"
+        for b in std.bytes.of_str(pair) { env.push(b) }
+        env.push(0u8)
+    }
+    let cwd = mcp_bytes(config.cwd)
+    let id = McpProcSys.bm_spawn(argv.view_of(), env.view_of(), cwd.view_of())
+    if id < 0i64 {
+        let errno = 0i64 - id
+        let hint = if errno == 2i64 { "not found" } else if errno == 13i64 { "permission denied" } else { "system error" }
+        return "failed to start `${config.command}`: $hint (errno $errno)"
+    }
+    conn.proc = id
+    ""
+}
+
+// ---- streamable HTTP ----
+
+pub struct McpHttpReply {
+    status: u64 = 0u64
+    session: str = ""
+    message: std.json.Value = std.json.Value.Null // the reply to our request
+    requests: Vec<str> = [] // answers owed to requests the server sent
+    failure: str = ""
+}
+
+priv fn mcp_http_headers(conn: McpConn) -> Result<http.ClientHeaders, str> {
+    let headers = http.ClientHeaders.new()
+    let pairs: Vec<(str, str)> = [
+        ("user-agent", "blood-engine/0.1.0"),
+        ("accept", "application/json, text/event-stream"),
+        ("content-type", "application/json"),
+    ]
+    if !conn.bearer.is_empty() { pairs.push(("authorization", "Bearer ${conn.bearer}")) }
+    for (name, value) in conn.config.headers { pairs.push((name.clone(), value.clone())) }
+    if !conn.session.is_empty() { pairs.push(("mcp-session-id", conn.session.clone())) }
+    if !conn.protocol.is_empty() { pairs.push(("mcp-protocol-version", conn.protocol.clone())) }
+    for (name, value) in pairs {
+        let bad = false
+        headers.set(name, value) catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => bad = true
+        }
+        if bad { return .Err("invalid HTTP header $name") }
+    }
+    .Ok(headers)
+}
+
+// Sends `body` and reads the answer to request `id`; 0 means none is expected.
+priv fn mcp_http_exchange(conn: McpConn, method: http.Method, body: str, id: u64, timeout_ms: u64) -> McpHttpReply needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let url = conn.config.url.clone()
+    let headers = match mcp_http_headers(conn) {
+        .Ok(h) => h.clone(),
+        .Err(why) => return McpHttpReply { failure: why.clone() },
+    }
+    let limit = std.num.max(timeout_ms, 1u64)
+    let request = http.ClientRequest {
+        method: method,
+        url: url.clone(),
+        headers: headers,
+        body: if body.is_empty() { http.ClientBody.Empty } else { http.ClientBody.Json { data: body.clone() } },
+        timeout: http.ClientTimeout {
+            connect_ms: std.num.min(limit, 10000u64),
+            headers_ms: limit,
+            total_ms: limit,
+            idle_ms: limit,
+        },
+    }
+    // The URL comes from the user's own configuration, so it may be local or plain.
+    let config = http.StreamConfig {
+        allow_http: url.starts_with("http://"),
+        allow_private_ips: true,
+        read_chunk_bytes: 4096u64,
+        max_head_bytes: http.MAX_REPLY_HEAD,
+        max_body_bytes: Option.Some(MCP_MAX_BODY),
+    }
+    let stream = http.HttpStream.open(request, config) catch {
+        e => return McpHttpReply { failure: "request failed: ${mcp_cut(std.text.show(e), 300u64)}" }
+    }
+    let out = McpHttpReply { status: http.HttpStream.status(stream).to_u64() }
+    out.session = http.HttpStream.header(stream, "mcp-session-id") ?? ""
+    let kind = http.HttpStream.header(stream, "content-type") ?? ""
+    let found = false
+    if out.status >= 200u64 && out.status < 300u64 && id != 0u64 && kind.contains("text/event-stream") {
+        let parser = http.SseParser {}
+        let seen: u64 = 0u64
+        while !found && out.failure.is_empty() {
+            let event = http.HttpStream.next_sse(mut stream, mut parser) catch {
+                e => {
+                    out.failure = "read failed: ${mcp_cut(std.text.show(e), 300u64)}"
+                    Option<http.SseEvent>.None
+                }
+            }
+            match event {
+                .Some(got) => {
+                    seen += got.data.len() + 16u64
+                    if seen > MCP_MAX_BODY { out.failure = "the reply is too large" }
+                    let message = mcp_parse(got.data)
+                    if mcp_is_reply(message, id) {
+                        out.message = message
+                        found = true
+                    } else if out.requests.len() < 16u64 {
+                        let answer = mcp_server_request_answer(message)
+                        if !answer.is_empty() { out.requests.push(answer) }
+                    }
+                }
+                .None => break,
+            }
+        }
+    } else if id != 0u64 || out.status >= 300u64 {
+        let bytes: Vec<u8> = []
+        while out.failure.is_empty() {
+            let chunk = http.HttpStream.next_chunk(mut stream) catch {
+                e => {
+                    out.failure = "read failed: ${mcp_cut(std.text.show(e), 300u64)}"
+                    Option<Vec<u8>>.None
+                }
+            }
+            match chunk {
+                .Some(data) => {
+                    for b in data { bytes.push(b) }
+                    if bytes.len() > MCP_MAX_BODY { out.failure = "the reply is too large" }
+                }
+                .None => break,
+            }
+        }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if out.status >= 300u64 {
+            out.failure = "HTTP ${out.status}: ${mcp_cut(text.trim(), 300u64)}"
+        } else if out.failure.is_empty() {
+            let message = mcp_parse(text)
+            if mcp_is_reply(message, id) {
+                out.message = message
+                found = true
+            }
+        }
+    }
+    http.HttpStream.close(move stream)
+    if found {
+        out.failure = ""
+    } else if out.failure.is_empty() && id != 0u64 {
+        out.failure = "the server sent no reply"
+    }
+    out
+}
+
+// ---- requests ----
+
+priv fn mcp_next_id(mut conn: McpConn) -> u64 {
+    let id = conn.next_id
+    conn.next_id = id + 1u64
+    id
+}
+
+// One request and its result. `deadline` is in McpProcSys time.
+priv fn mcp_request(mut conn: McpConn, method: str, params: str, deadline: i64) -> Result<std.json.Value, str> needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id = mcp_next_id(mut conn)
+    let message = mcp_request_json(id, method, params)
+    if conn.config.url.is_empty() {
+        if mcp_stdio_send(mut conn, message, deadline) is .Err(why) { return .Err(why.clone()) }
+        let reply = mcp_stdio_await(mut conn, id, deadline)
+        if reply is .Err(why) {
+            if why.starts_with("timed out") && conn.proc >= 0i64 && method != "initialize" {
+                let note = mcp_note_json("notifications/cancelled", "{\"requestId\":$id}")
+                let _ = mcp_stdio_write(conn, note, 200i64)
+            }
+        }
+        return reply
+    }
+    let left = std.num.max(deadline - McpProcSys.bm_now_ms(), 0i64).to_u64()
+    if left == 0u64 { return .Err("timed out") }
+    let reply = mcp_http_exchange(conn, http.Method.Post, message, id, left)
+    for answer in reply.requests {
+        let _ = mcp_http_exchange(conn, http.Method.Post, answer, 0u64, std.num.min(left, 2000u64))
+    }
+    if reply.status == 404u64 && !conn.session.is_empty() && method != "initialize" {
+        return .Err("session-expired")
+    }
+    if !reply.failure.is_empty() {
+        if McpProcSys.bm_now_ms() >= deadline { return .Err("timed out (${reply.failure})") }
+        if reply.status == 401u64 { return .Err("the server requires authorization (HTTP 401)") }
+        return .Err(reply.failure.clone())
+    }
+    if method == "initialize" { conn.session = reply.session.clone() }
+    mcp_reply_result(reply.message)
+}
+
+// The initialize handshake; the server's capabilities on success.
+priv fn mcp_handshake(mut conn: McpConn, deadline: i64) -> Result<std.json.Value, str> needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    conn.session = ""
+    conn.protocol = ""
+    let params = "{\"protocolVersion\":\"$MCP_PROTOCOL\",\"capabilities\":{},\"clientInfo\":{\"name\":\"blood-engine\",\"version\":\"0.1.0\"}}"
+    let init = match mcp_request(mut conn, "initialize", params, deadline) {
+        .Ok(r) => r.clone(),
+        .Err(why) => return .Err("initialize failed: $why"),
+    }
+    if init.get_view("protocolVersion").is_none() && init.get_view("capabilities").is_none() {
+        return .Err("initialize failed: the reply is not an MCP initialize result")
+    }
+    conn.protocol = json_str(init, "protocolVersion")
+    let note = mcp_note_json("notifications/initialized", "")
+    if conn.config.url.is_empty() {
+        if mcp_stdio_send(mut conn, note, deadline) is .Err(why) { return .Err(why.clone()) }
+    } else {
+        let left = std.num.max(deadline - McpProcSys.bm_now_ms(), 1i64).to_u64()
+        let reply = mcp_http_exchange(conn, http.Method.Post, note, 0u64, left)
+        if !reply.failure.is_empty() { return .Err("initialize failed: ${reply.failure}") }
+    }
+    .Ok(mcp_obj(init, "capabilities") ?? std.json.Value.Null)
+}
+
+// A request on a ready server; an expired HTTP session is renewed once.
+priv fn mcp_live_request(mut conn: McpConn, method: str, params: str, timeout_ms: u64) -> Result<std.json.Value, str> needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !conn.ready {
+        let why = if conn.error.is_empty() { "it did not start" } else { conn.error.clone() }
+        return .Err("MCP server \"${conn.config.name}\" is not available: $why")
+    }
+    let deadline = McpProcSys.bm_now_ms() + timeout_ms.to_i64()
+    let reply = mcp_request(mut conn, method, params, deadline)
+    if reply is .Err(why) {
+        // The server refused the old session, so it did nothing: safe to resend.
+        if why == "session-expired" {
+            if mcp_handshake(mut conn, deadline) is .Err(again) { return .Err(again.clone()) }
+            return mcp_request(mut conn, method, params, deadline)
+        }
+    }
+    reply
+}
+
+// Every page of a list method. A failed or endless listing is an error.
+priv fn mcp_list(mut conn: McpConn, method: str, field: str, deadline: i64) -> Result<Vec<std.json.Value>, str> needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<std.json.Value> = []
+    let cursor = ""
+    let page: u64 = 0u64
+    while page < MCP_MAX_PAGES && out.len() < MCP_MAX_ITEMS {
+        page += 1u64
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${quote(cursor)}}" }
+        let result = match mcp_request(mut conn, method, params, deadline) {
+            .Ok(r) => r.clone(),
+            .Err(why) => return .Err("$method failed: $why"),
+        }
+        for item in mcp_items(result, field) {
+            if out.len() < MCP_MAX_ITEMS { out.push(item.clone()) }
+        }
+        cursor = json_str(result, "nextCursor")
+        if cursor.is_empty() { break }
+    }
+    .Ok(out)
+}
+
+// ---- tool names and schemas ----
+
+priv fn mcp_clean_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    out.to_str() catch { std.Malformed { .. } => "mcp__tool" }
+}
+
+@overflow(wrap)
+priv fn mcp_hash(text: str) -> str {
+    let h: u32 = 2166136261u32
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()) * 16777619u32
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let shift: u32 = 32u32
+    while shift > 0u32 {
+        shift -= 4u32
+        out.push_byte("0123456789abcdef".byte(((h >> shift) & 15u32).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000" }
+}
+
+// mcp__<server>__<tool> in at most 64 characters; a hash keeps clashes apart.
+priv fn mcp_function_name(server: str, tool: str, taken: Set<str>) -> str {
+    let name = mcp_clean_name("mcp__${server}__$tool")
+    if name.len() <= 64u64 && !taken.contains(name) { return name }
+    let keep = std.num.min(name.len(), 55u64)
+    let salt: u64 = 0u64
+    while true {
+        let candidate = "${name[0u64..keep]}_${mcp_hash("$server/$tool/$salt")}"
+        if !taken.contains(candidate) { return candidate }
+        salt += 1u64
+    }
+    name
+}
+
+// The model API wants an object schema with a type and properties.
+priv fn mcp_schema(tool: std.json.Value) -> str {
+    let empty = "{\"type\":\"object\",\"properties\":{}}"
+    let .Some(schema) = mcp_obj(tool, "inputSchema") else { return empty }
+    if !mcp_is_object(schema) { return empty }
+    let missing = ""
+    if schema.get_view("type").is_none() { missing.push("\"type\":\"object\",") }
+    let kind = json_str(schema, "type")
+    if schema.get_view("properties").is_none() && (kind == "object" || kind == "") { missing.push("\"properties\":{},") }
+    let text = mcp_encode(schema)
+    if missing.is_empty() { return text }
+    let rest = text[1u64..text.len()].clone()
+    if rest == "}" { return "{${missing[0u64..(missing.len() - 1u64)]}}" }
+    "{$missing$rest"
+}
+
+priv fn mcp_wanted(config: McpServerConfig, tool: str) -> bool {
+    if !config.enabled_tools.is_empty() && !config.enabled_tools.contains(tool) { return false }
+    !config.disabled_tools.contains(tool)
+}
+
+// ---- startup ----
+
+priv fn mcp_connect(mut conn: McpConn, deadline: i64, mut taken: Set<str>) -> str needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let caps = match mcp_handshake(mut conn, deadline) {
+        .Ok(c) => c.clone(),
+        .Err(why) => return why.clone(),
+    }
+    conn.has_resources = caps.get_view("resources").is_some()
+    // A server with resources only need not answer tools/list.
+    if caps.get_view("tools").is_some() || !conn.has_resources {
+        let listed = match mcp_list(mut conn, "tools/list", "tools", deadline) {
+            .Ok(l) => l.clone(),
+            .Err(why) => return why.clone(),
+        }
+        let seen = Set.new<str>()
+        for item in listed {
+            let name = json_str(item, "name")
+            if name.is_empty() || seen.contains(name) || !mcp_wanted(conn.config, name) { continue }
+            let _ = seen.insert(name.clone())
+            let description = json_str(item, "description")
+            if description.is_empty() { description = json_str(item, "title") }
+            let function_name = mcp_function_name(conn.config.name, name, taken)
+            let _ = taken.insert(function_name.clone())
+            conn.tools.push(McpTool {
+                server: conn.config.name.clone()
+                name: name
+                function_name: function_name
+                description: description
+                input_schema: mcp_schema(item)
+                read_only: item.get_view("annotations") is .Some(hints) && hints.get_view("readOnlyHint") is .Some(flag) && flag.encode() == "true"
+            })
+        }
+    }
+    if conn.has_resources {
+        // Optional: a server whose listing fails still offers its tools.
+        if mcp_list(mut conn, "resources/list", "resources", deadline) is .Ok(found) {
+            let parts: Vec<str> = []
+            for item in found { parts.push(mcp_encode(item)) }
+            conn.resources_json = "[${std.text.join(parts, ",")}]"
+        }
+        if !conn.config.url.is_empty() { return "" }
+        if conn.proc < 0i64 { return conn.error.clone() }
+    }
+    ""
+}
+
+/// Starts every enabled server, one after another. Stdio processes are all
+/// spawned first, so their own start-up time overlaps.
+pub fn mcp_start(configs: [McpServerConfig]) -> McpHub needs { McpProcSys, ExecSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hub = McpHub {}
+    for config in configs {
+        let conn = McpConn { config: config.clone() }
+        if !config.enabled {
+            conn.error = "disabled"
+        } else if config.url.is_empty() {
+            conn.error = mcp_stdio_spawn(mut conn)
+        } else if !(config.url.starts_with("http://") || config.url.starts_with("https://")) {
+            conn.error = "the url must be http or https"
+        } else if !config.bearer_token_env_var.is_empty() {
+            conn.bearer = env_var(config.bearer_token_env_var) ?? ""
+            if conn.bearer.is_empty() { conn.error = "environment variable ${config.bearer_token_env_var} is not set" }
+        }
+        hub.conns.push(conn)
+    }
+    let taken = Set.new<str>()
+    for i in 0..hub.conns.len() {
+        if !hub.conns[i].error.is_empty() { continue }
+        let conn = hub.conns[i].clone()
+        let limit = if conn.config.startup_timeout_ms == 0u64 { MCP_STARTUP_MS } else { conn.config.startup_timeout_ms }
+        let deadline = McpProcSys.bm_now_ms() + limit.to_i64()
+        let why = mcp_connect(mut conn, deadline, mut taken)
+        if why.is_empty() {
+            conn.ready = true
+        } else {
+            conn.tools = []
+            mcp_drop(mut conn, why)
+        }
+        hub.conns[i] = conn
+    }
+    hub
+}
+
+/// The tools of every server that started. The list stays the same if a server
+/// dies later; calls to its tools then return an error.
+pub fn mcp_tools(hub: McpHub) -> Vec<McpTool> {
+    let out: Vec<McpTool> = []
+    for conn in hub.conns {
+        for tool in conn.tools { out.push(tool.clone()) }
+    }
+    out
+}
+
+pub fn mcp_states(hub: McpHub) -> Vec<McpServerState> {
+    let out: Vec<McpServerState> = []
+    for conn in hub.conns {
+        out.push(McpServerState {
+            name: conn.config.name.clone()
+            ready: conn.ready
+            error: conn.error.clone()
+            tools: conn.tools.clone()
+            resources_json: conn.resources_json.clone()
+        })
+    }
+    out
+}
+
+// ---- calls and results ----
+
+// One content block as text the model can read.
+priv fn mcp_block_text(block: std.json.Value) -> str {
+    let kind = json_str(block, "type")
+    if kind == "text" { return json_str(block, "text") }
+    if kind == "image" || kind == "audio" { return "[$kind ${json_str(block, "mimeType")} omitted]" }
+    if kind == "resource_link" { return "[resource ${json_str(block, "uri")} ${json_str(block, "name")}]" }
+    if kind == "resource" {
+        if mcp_obj(block, "resource") is .Some(resource) { return mcp_resource_text(resource) }
+    }
+    "[unsupported MCP content $kind]"
+}
+
+priv fn mcp_resource_text(resource: std.json.Value) -> str {
+    if resource.get_view("text").is_some() { return json_str(resource, "text") }
+    "[binary resource ${json_str(resource, "uri")} ${json_str(resource, "mimeType")}]"
+}
+
+priv fn mcp_tool_result(server: str, tool: str, result: std.json.Value) -> McpCallResult {
+    let texts: Vec<str> = []
+    for block in mcp_items(result, "content") { texts.push(mcp_block_text(block)) }
+    if texts.is_empty() {
+        if mcp_obj(result, "structuredContent") is .Some(data) { texts.push(mcp_encode(data)) }
+    }
+    let failed = false
+    if mcp_obj(result, "isError") is .Some(flag) { failed = mcp_encode(flag) == "true" }
+    let text = std.text.join(texts, "\n")
+    if failed && text.is_empty() { text = "MCP tool $server/$tool returned an error" }
+    McpCallResult { ok: !failed, text: text, result_json: mcp_encode(result) }
+}
+
+/// Runs a tool by the name the model used. `text` is the readable output, not
+/// truncated; `result_json` is the raw result, images included.
+pub fn mcp_call(mut hub: McpHub, function_name: str, arguments_json: str) -> McpCallResult needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at: Option<u64> = .None
+    let name = ""
+    for i in 0..hub.conns.len() {
+        for tool in hub.conns[i].tools {
+            if tool.function_name == function_name {
+                at = .Some(i)
+                name = tool.name.clone()
+            }
+        }
+    }
+    let .Some(i) = at else { return mcp_failed("unknown MCP tool: $function_name") }
+    // Re-encoded so that it is certainly one object on one line.
+    let arguments = "{}"
+    if !arguments_json.trim().is_empty() {
+        let parsed = mcp_parse(arguments_json)
+        if !mcp_is_object(parsed) { return mcp_failed("tool arguments must be a JSON object") }
+        arguments = mcp_encode(parsed)
+    }
+    let conn = hub.conns[i].clone()
+    let limit = if conn.config.tool_timeout_ms == 0u64 { MCP_TOOL_MS } else { conn.config.tool_timeout_ms }
+    let params = "{\"name\":${quote(name)},\"arguments\":$arguments}"
+    let reply = mcp_live_request(mut conn, "tools/call", params, limit)
+    let server = conn.config.name.clone()
+    hub.conns[i] = conn
+    match reply {
+        .Ok(result) => mcp_tool_result(server, name, result),
+        .Err(why) => mcp_failed("MCP call $server/$name failed: $why"),
+    }
+}
+
+pub fn mcp_read_resource(mut hub: McpHub, server: str, uri: str) -> McpCallResult needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at: Option<u64> = .None
+    for i in 0..hub.conns.len() {
+        if hub.conns[i].config.name == server { at = .Some(i) }
+    }
+    let .Some(i) = at else { return mcp_failed("unknown MCP server: $server") }
+    let conn = hub.conns[i].clone()
+    if conn.ready && !conn.has_resources { return mcp_failed("MCP server \"$server\" has no resources") }
+    let limit = if conn.config.tool_timeout_ms == 0u64 { MCP_TOOL_MS } else { conn.config.tool_timeout_ms }
+    let reply = mcp_live_request(mut conn, "resources/read", "{\"uri\":${quote(uri)}}", limit)
+    hub.conns[i] = conn
+    match reply {
+        .Ok(result) => {
+            let texts: Vec<str> = []
+            for item in mcp_items(result, "contents") { texts.push(mcp_resource_text(item)) }
+            McpCallResult { ok: true, text: std.text.join(texts, "\n"), result_json: mcp_encode(result) }
+        }
+        .Err(why) => mcp_failed("reading $uri from $server failed: $why"),
+    }
+}
+
+/// Ends every server process and HTTP session.
+pub fn mcp_stop(move hub: McpHub) needs { McpProcSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for conn in hub.conns {
+        if conn.proc >= 0i64 {
+            let _ = McpProcSys.bm_close(conn.proc)
+        } else if !conn.session.is_empty() {
+            let _ = mcp_http_exchange(conn, http.Method.Delete, "", 0u64, 2000u64)
+        }
+    }
+}

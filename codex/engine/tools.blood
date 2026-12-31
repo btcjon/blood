@@ -1,0 +1,681 @@
+// What the model may call, and what happens when it does.
+
+/// The state a turn works on.
+pub struct TurnState {
+    id: str
+    thread: Thread
+    items: Vec<str> = [] // completed app-server items
+    diff: str = "" // accumulated unified diff
+    declined: bool = false // the user cancelled: end the turn
+    reviewing: bool = false // fewer tools, and the raw answer is not streamed
+    baselines: Vec<Baseline> = [] // files as they were before this turn touched them
+    start_only: bool = false // launch the next command without waiting for it
+    prestarted: Vec<(str, Running)> = [] // commands already running, by call id
+}
+
+pub fn tool_names(t: Thread) -> Vec<str> {
+    let names: Vec<str> = ["exec_command", "write_stdin", "apply_patch", "update_plan", "view_image", "request_user_input", "get_goal", "create_goal", "update_goal"]
+    if t.parent.is_empty() {
+        for name in ["list_agent_models", "spawn_agent", "send_input", "wait_agent", "resume_agent", "close_agent"] { names.push(name.clone()) }
+    }
+    names
+}
+
+pub fn tool_list(t: Thread, mcp_specs: [str], web_search: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in tool_names(t) { out.push(tool_spec(name)) }
+    for spec in mcp_specs { out.push(spec.clone()) }
+    if web_search != "disabled" {
+        let live = web_search == "live"
+        out.push(jo([("type", js("web_search")), ("external_web_access", jb(live))]))
+    }
+    out
+}
+
+pub fn done_item(bus: Bus, mut turn: TurnState, item: str) needs { std.sys.Clock } {
+    turn.items.push(item.clone())
+    item_event(bus, "item/completed", turn.thread.id, turn.id, item)
+}
+
+pub fn start_item(bus: Bus, turn: TurnState, item: str) needs { std.sys.Clock } {
+    item_event(bus, "item/started", turn.thread.id, turn.id, item)
+}
+
+priv fn shell_quote(word: str) -> str {
+    let safe = !word.is_empty()
+    let i: u64 = 0u64
+    while i < word.len() {
+        let c = std.text.byte(word, i)
+        let plain = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 47u8 || c == 95u8 || c == 58u8 || c == 61u8
+        if !plain { safe = false }
+        i += 1u64
+    }
+    if safe { return word.clone() }
+    if !word.contains("'") { return "'$word'" }
+    let inner = word.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$")
+    "\"$inner\""
+}
+
+pub fn shown_command(argv: [str]) -> str {
+    let out: Vec<str> = []
+    for word in argv { out.push(shell_quote(word)) }
+    std.text.join(out, " ")
+}
+
+/// Words of a command simple enough to match a prefix rule; empty otherwise.
+pub fn simple_words(cmd: str) -> Vec<str> {
+    for mark in ["|", "&", ";", "(", ")", ">", "<", "$$", "`", "*", "?", "\n", "'", "\""] {
+        if cmd.contains(mark) { return [] }
+    }
+    let out: Vec<str> = []
+    for word in std.text.split(cmd, " ") {
+        if !word.is_empty() { out.push(word.clone()) }
+    }
+    if out.len() > 0u64 && out[0u64].contains("=") { return [] }
+    out
+}
+
+priv fn prefix_allows(t: Thread, cmd: str) -> bool {
+    let words = std.text.join(simple_words(cmd), " ")
+    if words.is_empty() { return false }
+    for prefix in t.prefixes {
+        if words == prefix || words.starts_with("$prefix ") { return true }
+    }
+    false
+}
+
+pub fn sandbox_spec(t: Thread) -> SandboxSpec needs { ExecSys } {
+    SandboxSpec {
+        mode: t.sandbox.clone()
+        cwd: t.cwd.clone()
+        writable_roots: t.writable_roots.clone()
+        network: t.network
+        exclude_tmpdir: false
+        exclude_slash_tmp: false
+        tmpdir: env_var("TMPDIR") ?? ""
+        secret_dirs: [config_dir()]
+    }
+}
+
+/// Asks the screen. Returns the whole result object, or Null when interrupted.
+pub fn ask_client(bus: Bus, turn: TurnState, method: str, params: str) -> std.json.Value needs { std.tasks.Tasks, std.sys.Clock } {
+    let id = bus.board.with { mut b => {
+        let n = b.next_request
+        b.next_request += 1u64
+        n
+    } }
+    let flags = jo([("type", js("active")), ("activeFlags", jstrs(["waitingOnApproval"]))])
+    emit(bus, "thread/status/changed", jo([("threadId", js(turn.thread.id)), ("status", flags)]))
+    emit_raw(bus, jo([("method", js(method)), ("id", jn(id)), ("params", params.clone())]))
+    let reply = wait_reply(bus, "request:$id", turn.id)
+    emit(bus, "serverRequest/resolved", jo([("threadId", js(turn.thread.id)), ("requestId", jn(id))]))
+    emit(bus, "thread/status/changed", jo([("threadId", js(turn.thread.id)), ("status", jo([("type", js("active")), ("activeFlags", "[]")]))]))
+    if reply.is_empty() { return std.json.Value.Null }
+    json_value(reply)
+}
+
+struct Verdict {
+    allowed: bool
+    for_session: bool = false
+    prefix: str = ""
+}
+
+priv fn verdict(bus: Bus, mut turn: TurnState, answer: std.json.Value) -> Verdict {
+    let decision = json_field(answer, "decision")
+    if decision.as_str() is .Some(word) {
+        let w = word.clone()
+        if w == "accept" || w == "approved" { return Verdict { allowed: true } }
+        if w == "acceptForSession" || w == "approved_for_session" { return Verdict { allowed: true, for_session: true } }
+        if w == "cancel" || w == "abort" {
+            turn.declined = true
+            bus.board.with { mut b => { b.interrupts.push(turn.id.clone()); } }
+        }
+        return Verdict { allowed: false }
+    }
+    let amendment = json_field(json_field(decision, "acceptWithExecpolicyAmendment"), "execpolicy_amendment")
+    let words: Vec<str> = []
+    for w in json_items(amendment) {
+        if w.as_str() is .Some(s) { words.push(s.clone()) }
+    }
+    if !words.is_empty() { return Verdict { allowed: true, prefix: std.text.join(words, " ") } }
+    Verdict { allowed: false }
+}
+
+priv fn command_item(id: str, shown: str, cwd: str, cmd: str, process: str, source: str, status: str, output: str, exit: str, duration: str) -> str {
+    let action = jo([("type", js("unknown")), ("command", js(cmd))])
+    jo([
+        ("type", js("commandExecution")), ("id", js(id)), ("command", js(shown)), ("cwd", js(cwd)),
+        ("processId", js_or_null(process)), ("source", js(source)), ("status", js(status)),
+        ("commandActions", ja([action])), ("aggregatedOutput", output.clone()), ("exitCode", exit.clone()), ("durationMs", duration.clone()),
+    ])
+}
+
+priv fn head_tail(text: str, budget: u64, omitted_tokens: u64) -> str {
+    let head = text.floor_char_boundary(budget / 2u64)
+    let tail = text.floor_char_boundary(text.len() - (budget - budget / 2u64))
+    let start = text[0u64..head].clone()
+    let end = text[tail..text.len()].clone()
+    "$start…$omitted_tokens tokens truncated…$end"
+}
+
+/// The text the model reads back, in codex's layout.
+pub fn exec_report(chunk_id: str, elapsed_ms: u64, status_line: str, output: str, max_tokens: u64) -> str {
+    let tokens = (output.len() + 3u64) / 4u64
+    let body = if tokens > max_tokens {
+        let lines = std.text.split(output, "\n").len()
+        let count = if output.ends_with("\n") { lines - 1u64 } else { lines }
+        let cut = head_tail(output, max_tokens * 4u64, tokens - max_tokens)
+        "Warning: truncated output (original token count: $tokens)\nTotal output lines: $count\n\n$cut"
+    } else {
+        output.clone()
+    }
+    let seconds = elapsed_ms / 1000u64
+    let fraction = elapsed_ms % 1000u64
+    let pad = if fraction < 10u64 { "00" } else if fraction < 100u64 { "0" } else { "" }
+    "Chunk ID: $chunk_id\nWall time: $seconds.$pad${fraction}0 seconds\n$status_line\nOriginal token count: $tokens\nOutput:\n$body"
+}
+
+priv fn chunk_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(3u64) catch { _ => Vec.filled<u8>(3u64, 1u8) }
+    let hex = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for b in raw {
+        out.push(std.text.byte(hex, (b >> 4u8).to_u64()))
+        out.push(std.text.byte(hex, (b & 15u8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+struct Waited {
+    exit: i32 // -1000 while still running
+    fresh: str
+    cancelled: bool
+}
+
+/// Reads a command until it ends or `yield_ms` passes, streaming what arrives.
+priv fn watch(bus: Bus, turn: TurnState, mut run: Running, yield_ms: u64) -> Waited needs { ExecSys, std.sys.Clock } {
+    let start = now_ms()
+    let fresh: Vec<u8> = []
+    let code = -1000i32
+    let ended = false
+    let cancelled = false
+    let sent: u64 = 0u64
+    while true {
+        if !ended { ended = exec_read(run.proc, mut fresh, 15i32) }
+        if fresh.len() > sent && sent < 1_000_000u64 {
+            let piece = std.text.from_utf8_lossy(fresh.view_of()[sent..fresh.len()])
+            sent = fresh.len()
+            emit(bus, "item/commandExecution/outputDelta", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(run.item_id)), ("delta", js(piece))]))
+        }
+        if code == -1000i32 { code = exec_exit(run.proc) }
+        if code != -1000i32 {
+            // Drain what is left; a grandchild may keep the pipe open, so give up shortly.
+            let quiet: u64 = 0u64
+            while !ended && quiet < 3u64 {
+                let before = fresh.len()
+                ended = exec_read(run.proc, mut fresh, 15i32)
+                if fresh.len() == before { quiet += 1u64 }
+            }
+            break
+        }
+        if interrupted(bus, turn.id) {
+            cancelled = true
+            break
+        }
+        if now_ms() >= start + yield_ms { break }
+        if ended {
+            // Output closed but not yet reaped.
+            let pause: Vec<u8> = []
+            let again = exec_read(run.proc, mut pause, 5i32)
+        }
+        if fresh.len() > 4_000_000u64 {
+            let keep: Vec<u8> = []
+            for i in (fresh.len() - 1_000_000u64)..fresh.len() { keep.push(fresh[i]) }
+            fresh = keep
+            sent = fresh.len()
+        }
+    }
+    // Whatever arrived while draining has not been streamed yet.
+    if fresh.len() > sent && sent < 1_000_000u64 {
+        let piece = std.text.from_utf8_lossy(fresh.view_of()[sent..fresh.len()])
+        emit(bus, "item/commandExecution/outputDelta", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(run.item_id)), ("delta", js(piece))]))
+    }
+    for b in fresh { run.collected.push(b) }
+    Waited { exit: code, fresh: std.text.from_utf8_lossy(fresh.view_of()), cancelled: cancelled }
+}
+
+priv fn finish_command(bus: Bus, mut turn: TurnState, run: Running, code: i32, source: str, cmd: str) needs { ExecSys, std.sys.Clock } {
+    let pid = run.proc.id
+    let elapsed = now_ms() - run.started_ms
+    let status = if code == 0i32 { "completed" } else { "failed" }
+    let output = if run.collected.is_empty() { "null" } else { js(std.text.from_utf8_lossy(run.collected.view_of())) }
+    exec_close(run.proc)
+    done_item(bus, mut turn, command_item(run.item_id, run.shown, run.proc.cwd, cmd, "$pid", source, status, output, "$code", jn(elapsed)))
+}
+
+priv fn arg_str(args: std.json.Value, key: str) -> str { json_str(args, key) }
+
+priv fn arg_num(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    if args.get_view(key) is .Some(v) {
+        let raw = v.encode()
+        let whole = std.text.split(raw, ".")[0u64].clone()
+        return std.num.parse_u64(whole) catch { _ => fallback }
+    }
+    fallback
+}
+
+priv fn join_dir(base: str, path: str) -> str {
+    if path.is_empty() { return base.clone() }
+    if path.starts_with("/") { return path.clone() }
+    "$base/$path"
+}
+
+/// Runs `argv` for the model and reports in codex's words.
+priv fn take_prestarted(mut turn: TurnState, call_id: str) -> Option<Running> {
+    let found: Option<Running> = .None
+    let keep: Vec<(str, Running)> = []
+    for (id, run) in turn.prestarted {
+        if id == call_id { found = .Some(run.clone()) } else { keep.push((id.clone(), run.clone())) }
+    }
+    turn.prestarted = keep
+    found
+}
+
+/// Whether a command can be launched before its turn comes: nothing to ask, nothing to rewrite.
+pub fn runs_unasked(t: Thread, raw: str) -> bool {
+    let args = json_value(raw)
+    let cmd = arg_str(args, "cmd")
+    !cmd.is_empty() && !patch_from_command(cmd).found && t.approval != "untrusted" && arg_str(args, "sandbox_permissions") != "require_escalated"
+}
+
+/// Commands a turn gave up on before collecting them.
+pub fn drop_prestarted(mut turn: TurnState) needs { ExecSys } {
+    for (id, run) in turn.prestarted {
+        exec_kill(run.proc)
+        let code = exec_exit(run.proc)
+        exec_close(run.proc)
+    }
+    turn.prestarted = []
+}
+
+priv fn run_process(bus: Bus, mut turn: TurnState, call_id: str, argv: [str], full: [str], cmd: str, cwd: str, env: [str], tty: bool, yield_ms: u64, max_tokens: u64, announced: bool) -> str needs { ExecSys, std.sys.Clock, std.sys.Random } {
+    let shown = shown_command(argv)
+    let early: Option<Running> = take_prestarted(mut turn, call_id)
+    let launched = early.is_some()
+    let run = early ?? {
+        let started = exec_spawn(full, cwd, env, tty)
+        let number = turn.thread.next_proc
+        turn.thread.next_proc += 1u64
+        if !started.ok {
+            let code = started.error
+            done_item(bus, mut turn, command_item(call_id, shown, cwd, cmd, "", "unifiedExecStartup", "failed", js("failed to start (errno $code)"), "127", "0"))
+            return "exec_command failed: failed to start the command (errno $code)"
+        }
+        let proc = started.proc
+        proc.id = number
+        proc.cwd = cwd.clone()
+        proc.command = cmd.clone()
+        Running { proc: proc, item_id: call_id.clone(), shown: shown.clone(), started_ms: now_ms() }
+    }
+    let number = run.proc.id
+    if !announced && !launched {
+        start_item(bus, turn, command_item(call_id, shown, cwd, cmd, "$number", "unifiedExecStartup", "inProgress", "null", "null", "null"))
+    }
+    if turn.start_only {
+        turn.prestarted.push((call_id.clone(), run))
+        return ""
+    }
+    let waited = watch(bus, turn, mut run, yield_ms)
+    let elapsed = now_ms() - run.started_ms
+    if waited.cancelled {
+        exec_kill(run.proc)
+        finish_command(bus, mut turn, run, 137i32, "unifiedExecStartup", cmd)
+        return "aborted by user"
+    }
+    if waited.exit == -1000i32 {
+        turn.thread.running.push(run)
+        return exec_report(chunk_id(), elapsed, "Process running with session ID $number", waited.fresh, max_tokens)
+    }
+    let code = waited.exit
+    finish_command(bus, mut turn, run, code, "unifiedExecStartup", cmd)
+    exec_report(chunk_id(), elapsed, "Process exited with code $code", waited.fresh, max_tokens)
+}
+
+priv fn exec_env(t: Thread) -> Vec<str> {
+    let env: Vec<str> = ["NO_COLOR=1", "TERM=dumb", "LANG=C.UTF-8", "LC_CTYPE=C.UTF-8", "LC_ALL=C.UTF-8", "COLORTERM=", "PAGER=cat", "GIT_PAGER=cat", "GH_PAGER=cat", "CODEX_CI=1"]
+    if !t.network && t.sandbox != "danger-full-access" { env.push("CODEX_SANDBOX_NETWORK_DISABLED=1") }
+    env
+}
+
+pub fn exec_command_tool(bus: Bus, mut turn: TurnState, call_id: str, raw: str) -> str needs { ExecSys, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Fs, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Process } {
+    let args = json_value(raw)
+    let cmd = arg_str(args, "cmd")
+    if cmd.is_empty() {
+        let column = raw.len()
+        return "failed to parse function arguments: missing field `cmd` at line 1 column $column"
+    }
+    let cwd = join_dir(turn.thread.cwd, arg_str(args, "workdir"))
+    let patch = patch_from_command(cmd)
+    if patch.found {
+        let base = join_dir(cwd, patch.workdir)
+        return apply_patch_tool(bus, mut turn, call_id, base, patch.patch, true)
+    }
+    let shell = arg_str(args, "shell")
+    if shell.is_empty() { shell = env_var("SHELL") ?? "/bin/zsh" }
+    let flag = if json_bool(args, "login", true) { "-lc" } else { "-c" }
+    let argv: Vec<str> = [shell, flag.clone(), cmd.clone()]
+    let shown = shown_command(argv.view_of())
+    let escalate = arg_str(args, "sandbox_permissions") == "require_escalated"
+    let policy = turn.thread.approval.clone()
+    let session_key = "cmd:$cwd:$cmd"
+    let cleared = turn.thread.approved.contains(session_key) || prefix_allows(turn.thread, cmd)
+    let outside = turn.thread.sandbox == "danger-full-access"
+    if escalate && policy == "never" && !cleared && !outside {
+        return "approval policy is Never; reject command — you cannot ask for escalated permissions if the approval policy is Never"
+    }
+    let needs_ask = !cleared && (policy == "untrusted" || (escalate && !outside))
+    let config = cfg_load(turn.thread.cwd, turn.thread.profile, turn.thread.overrides.view_of())
+    if needs_ask && auto_reviewing(config) {
+        let shown_action = jo([("type", js("command")), ("source", js("unifiedExec")), ("command", js(shown)), ("cwd", js(cwd))])
+        let planned = jo([("command", jstrs(argv.view_of())), ("cwd", js(cwd)), ("environment_id", js("local")), ("justification", js_or_null(arg_str(args, "justification"))), ("sandbox_permissions", js_or_null(arg_str(args, "sandbox_permissions"))), ("tool", js("exec_command")), ("tty", jb(json_bool(args, "tty", false)))])
+        let review = auto_review(bus, turn, config, call_id, shown_action, planned)
+        if !review.allowed {
+            start_item(bus, turn, command_item(call_id, shown, cwd, cmd, "", "agent", "inProgress", "null", "null", "null"))
+            done_item(bus, mut turn, command_item(call_id, shown, cwd, cmd, "", "agent", "declined", "null", "null", "null"))
+            return review_rejection(review.reason)
+        }
+    }
+    if needs_ask && !auto_reviewing(config) {
+        start_item(bus, turn, command_item(call_id, shown, cwd, cmd, "", "agent", "inProgress", "null", "null", "null"))
+        let words = simple_words(std.text.trim(std.text.split(cmd, "&&")[0u64]).clone())
+        let suggested: Vec<str> = []
+        for w in json_items(json_field(args, "prefix_rule")) {
+            if w.as_str() is .Some(s) { suggested.push(s.clone()) }
+        }
+        if suggested.is_empty() { suggested = words.clone() }
+        let decisions: Vec<str> = [js("accept")]
+        if !suggested.is_empty() {
+            decisions.push(jo([("acceptWithExecpolicyAmendment", jo([("execpolicy_amendment", jstrs(suggested.view_of()))]))]))
+        }
+        decisions.push(js("cancel"))
+        let action = jo([("type", js("unknown")), ("command", js(cmd))])
+        let fields: Vec<(str, str)> = [
+            ("kind", js("command")), ("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(call_id)),
+            ("startedAtMs", jn(now_ms())), ("command", js(shown)),
+            ("cwd", js(cwd)), ("commandActions", ja([action])),
+            ("proposedExecpolicyAmendment", if suggested.is_empty() { "null" } else { jstrs(suggested.view_of()) }),
+            ("availableDecisions", ja(decisions.view_of())),
+        ]
+        let why = arg_str(args, "justification")
+        if !why.is_empty() { fields.push(("reason", js(why))) }
+        let params = jo(fields.view_of())
+        let said = verdict(bus, mut turn, ask_client(bus, turn, "item/commandExecution/requestApproval", params))
+        if !said.allowed {
+            done_item(bus, mut turn, command_item(call_id, shown, cwd, cmd, "", "agent", "declined", "null", "null", "null"))
+            return "exec_command failed: CreateProcess { message: \"Rejected(\\\"rejected by user\\\")\" }"
+        }
+        if said.for_session { turn.thread.approved.push(session_key.clone()) }
+        if !said.prefix.is_empty() { turn.thread.prefixes.push(said.prefix.clone()) }
+    }
+    // An approved or allow-listed command runs outside the sandbox.
+    let unsandboxed = outside || escalate || cleared || (needs_ask && policy == "untrusted")
+    let full = if unsandboxed { argv.clone() } else { sandbox_argv(sandbox_spec(turn.thread), argv.view_of()) }
+    let yield_ms = std.num.clamp(arg_num(args, "yield_time_ms", 10000u64), 250u64, 30000u64)
+    let max_tokens = arg_num(args, "max_output_tokens", 10000u64)
+    let env = exec_env(turn.thread)
+    run_process(bus, mut turn, call_id, argv.view_of(), full.view_of(), cmd, cwd, env.view_of(), json_bool(args, "tty", false), yield_ms, max_tokens, needs_ask && !auto_reviewing(config))
+}
+
+pub fn write_stdin_tool(bus: Bus, mut turn: TurnState, raw: str) -> str needs { ExecSys, std.sys.Clock, std.sys.Random } {
+    let args = json_value(raw)
+    let session = arg_num(args, "session_id", 0u64)
+    let chars = arg_str(args, "chars")
+    let index: Option<u64> = .None
+    for i in 0..turn.thread.running.len() {
+        if turn.thread.running[i].proc.id == session { index = .Some(i) }
+    }
+    let .Some(at) = index else { return "write_stdin failed: Unknown process id $session" }
+    let run = turn.thread.running[at].clone()
+    if !chars.is_empty() {
+        if !exec_write(run.proc, chars) {
+            return "write_stdin failed: stdin is closed for this session; rerun exec_command with tty=true to keep stdin open"
+        }
+        emit(bus, "item/commandExecution/terminalInteraction", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(run.item_id)), ("processId", js("$session")), ("stdin", js(chars))]))
+    }
+    let yield_ms = if chars.is_empty() {
+        std.num.clamp(arg_num(args, "yield_time_ms", 5000u64), 5000u64, 300000u64)
+    } else {
+        std.num.clamp(arg_num(args, "yield_time_ms", 250u64), 250u64, 30000u64)
+    }
+    let began = now_ms()
+    let waited = watch(bus, turn, mut run, yield_ms)
+    let elapsed = now_ms() - began
+    let max_tokens = arg_num(args, "max_output_tokens", 10000u64)
+    let keep: Vec<Running> = []
+    for i in 0..turn.thread.running.len() {
+        if i != at { keep.push(turn.thread.running[i].clone()) }
+    }
+    if waited.exit == -1000i32 {
+        keep.push(run)
+        turn.thread.running = keep
+        return exec_report(chunk_id(), elapsed, "Process running with session ID $session", waited.fresh, max_tokens)
+    }
+    turn.thread.running = keep
+    let code = waited.exit
+    let cmd = run.proc.command.clone()
+    finish_command(bus, mut turn, run, code, "unifiedExecStartup", cmd)
+    exec_report(chunk_id(), elapsed, "Process exited with code $code", waited.fresh, max_tokens)
+}
+
+/// `!command` typed by the user: runs unsandboxed, as in codex.
+pub fn user_shell(bus: Bus, mut turn: TurnState, cmd: str) needs { ExecSys, std.sys.Clock, std.sys.Random } {
+    let shell = env_var("SHELL") ?? "/bin/zsh"
+    let argv: Vec<str> = [shell, "-lc", cmd.clone()]
+    let id = "user_shell_${now_ms()}"
+    let started = exec_spawn(argv.view_of(), turn.thread.cwd, [], false)
+    if !started.ok { return }
+    let proc = started.proc
+    proc.id = turn.thread.next_proc
+    turn.thread.next_proc += 1u64
+    proc.cwd = turn.thread.cwd.clone()
+    let number = proc.id
+    let shown = shown_command(argv.view_of())
+    let run = Running { proc: proc, item_id: id.clone(), shown: shown.clone(), started_ms: now_ms() }
+    start_item(bus, turn, command_item(id, shown, turn.thread.cwd, cmd, "$number", "userShell", "inProgress", "null", "null", "null"))
+    let waited = watch(bus, turn, mut run, 3_600_000u64)
+    let code = if waited.exit == -1000i32 {
+        exec_kill(run.proc)
+        137i32
+    } else {
+        waited.exit
+    }
+    let output = std.text.from_utf8_lossy(run.collected.view_of())
+    let elapsed = now_ms() - run.started_ms
+    let seconds = elapsed / 1000u64
+    let fraction = elapsed % 1000u64
+    let pad = if fraction < 10u64 { "00" } else if fraction < 100u64 { "0" } else { "" }
+    finish_command(bus, mut turn, run, code, "userShell", cmd)
+    let text = "<user_shell_command>\n<command>\n$cmd\n</command>\n<result>\nExit code: $code\nDuration: $seconds.$pad${fraction}0 seconds\nOutput:\n$output\n</result>\n</user_shell_command>"
+    turn.thread.history.push(user_message([input_text(text)]))
+}
+
+priv fn change_json(file: PatchFile, cwd: str) -> str {
+    let kind = if file.kind == "update" {
+        let target = if file.move_to.is_empty() { "null" } else { js(join_dir(cwd, file.move_to)) }
+        jo([("type", js("update")), ("move_path", target)])
+    } else {
+        jo([("type", js(file.kind))])
+    }
+    jo([("path", js(join_dir(cwd, file.path))), ("kind", kind), ("diff", js(patch_item_diff(cwd, file)))])
+}
+
+priv fn file_change_item(id: str, files: [PatchFile], cwd: str, status: str) -> str {
+    let changes: Vec<str> = []
+    for f in files { changes.push(change_json(f, cwd)) }
+    jo([("type", js("fileChange")), ("id", js(id)), ("changes", ja(changes.view_of())), ("status", js(status))])
+}
+
+priv fn relative_to(root: str, path: str) -> str {
+    let prefix = "$root/"
+    if path.starts_with(prefix) { return path[prefix.len()..path.len()].clone() }
+    path.clone()
+}
+
+pub fn apply_patch_tool(bus: Bus, mut turn: TurnState, call_id: str, cwd: str, patch: str, wrapped: bool) -> str needs { std.sys.Fs, ExecSys, std.sys.Clock, std.tasks.Tasks, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Random, std.sys.Process } {
+    let preview = patch_preview(cwd, patch)
+    if !preview.ok { return preview.output }
+    if preview.files.is_empty() { return patch_apply(cwd, patch).output }
+    let spec = sandbox_spec(turn.thread)
+    let writable = true
+    for f in preview.files {
+        if !sandbox_allows_write(spec, join_dir(cwd, f.path)) { writable = false }
+        if !f.move_to.is_empty() && !sandbox_allows_write(spec, join_dir(cwd, f.move_to)) { writable = false }
+    }
+    let key = "patch:$cwd"
+    let policy = turn.thread.approval.clone()
+    let ask = !turn.thread.approved.contains(key) && (policy == "untrusted" || !writable)
+    if ask && policy == "never" {
+        return "patch rejected: writing outside of the project; rejected by user approval settings"
+    }
+    start_item(bus, turn, file_change_item(call_id, preview.files.view_of(), cwd, "inProgress"))
+    let config = cfg_load(turn.thread.cwd, turn.thread.profile, turn.thread.overrides.view_of())
+    if ask && auto_reviewing(config) {
+        let shown_action = jo([("type", js("applyPatch")), ("cwd", js(cwd)), ("files", "[]")])
+        let planned = jo([("tool", js("apply_patch")), ("cwd", js(cwd)), ("patch", js(patch))])
+        let review = auto_review(bus, turn, config, call_id, shown_action, planned)
+        if !review.allowed {
+            done_item(bus, mut turn, file_change_item(call_id, preview.files.view_of(), cwd, "declined"))
+            return review_rejection(review.reason)
+        }
+    }
+    if ask && !auto_reviewing(config) {
+        let params = jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(call_id)), ("startedAtMs", jn(now_ms())), ("reason", "null"), ("grantRoot", "null")])
+        let said = verdict(bus, mut turn, ask_client(bus, turn, "item/fileChange/requestApproval", params))
+        if !said.allowed {
+            done_item(bus, mut turn, file_change_item(call_id, preview.files.view_of(), cwd, "declined"))
+            return "patch rejected by user"
+        }
+        if said.for_session { turn.thread.approved.push(key.clone()) }
+    }
+    for f in preview.files {
+        let path = join_dir(cwd, f.path)
+        diff_remember(mut turn.baselines, path)
+        if !f.move_to.is_empty() { diff_moved(mut turn.baselines, path, join_dir(cwd, f.move_to)) }
+    }
+    let result = patch_apply(cwd, patch)
+    let status = if result.ok { "completed" } else { "failed" }
+    done_item(bus, mut turn, file_change_item(call_id, preview.files.view_of(), cwd, status))
+    if result.ok {
+        let tmp = env_var("TMPDIR") ?? "/tmp"
+        turn.diff = diff_render(turn.baselines.view_of(), turn.thread.cwd, "$tmp/blood-diff-${turn.id}")
+        emit(bus, "turn/diff/updated", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("diff", js(turn.diff))]))
+    }
+    if wrapped { return patch_exec_output(result) }
+    result.output.clone()
+}
+
+pub fn update_plan_tool(bus: Bus, turn: TurnState, raw: str) -> str needs { std.sys.Clock } {
+    let args = json_value(raw)
+    let steps: Vec<str> = []
+    for step in json_items(json_field(args, "plan")) {
+        let status = json_str(step, "status")
+        let shown = if status == "in_progress" { "inProgress" } else { status }
+        steps.push(jo([("step", js(json_str(step, "step"))), ("status", js(shown))]))
+    }
+    emit(bus, "turn/plan/updated", jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("explanation", js_or_null(json_str(args, "explanation"))), ("plan", ja(steps.view_of()))]))
+    "Plan updated"
+}
+
+pub fn view_image_tool(bus: Bus, mut turn: TurnState, call_id: str, raw: str) -> str needs { std.sys.Fs, std.sys.Clock, ExecSys, std.sys.Process } {
+    let path = join_dir(turn.thread.cwd, json_str(json_value(raw), "path"))
+    let present = std.sys.Fs.exists(path) catch { _ => false }
+    if !present { return js("unable to read image at $path") }
+    let url = image_data_url(path)
+    if url.is_empty() { return js("unable to process image: invalid or unsupported image data") }
+    let item = jo([("type", js("imageView")), ("id", js(call_id)), ("path", js(path))])
+    start_item(bus, turn, item)
+    done_item(bus, mut turn, item)
+    ja([jo([("type", js("input_image")), ("image_url", js(url)), ("detail", js("high"))])])
+}
+
+/// "" when the file cannot be read or is not an image.
+pub fn image_data_url(path: str) -> str needs { std.sys.Fs, ExecSys, std.sys.Process } {
+    let lower = std.text.lower(path)
+    let kind = if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else {
+        ""
+    }
+    if kind.is_empty() { return "" }
+    let tmp = env_var("TMPDIR") ?? "/tmp"
+    let ending = kind.replace("image/", "")
+    let source = image_prepared(path, "$tmp/blood-image.$ending")
+    if source.is_empty() { return "" }
+    let data = std.sys.Fs.read(source) catch { _ => return "" }
+    if data.len() > 20_000_000u64 { return "" }
+    let encoded = b64_encode(data.view_of())
+    "data:$kind;base64,$encoded"
+}
+
+pub fn request_input_tool(bus: Bus, mut turn: TurnState, call_id: str, raw: str) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    if turn.thread.collaboration != "plan" {
+        return "request_user_input is unavailable in Default mode"
+    }
+    let questions = json_field(json_value(raw), "questions")
+    let shaped: Vec<str> = []
+    for q in json_items(questions) {
+        shaped.push(jo([("id", js(json_str(q, "id"))), ("header", js(json_str(q, "header"))), ("question", js(json_str(q, "question"))), ("isOther", "true"), ("isSecret", "false"), ("options", json_field(q, "options").encode())]))
+    }
+    let params = jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("itemId", js(call_id)), ("questions", ja(shaped.view_of()))])
+    let answer = ask_client(bus, turn, "item/tool/requestUserInput", params)
+    if answer.get_view("answers") is .Some(answers) { return jo([("answers", answers.encode())]) }
+    "request_user_input was cancelled before receiving a response"
+}
+
+pub fn goal_json(t: Thread) -> str needs { std.sys.Clock } {
+    if t.goal.is_empty() { return "null" }
+    let elapsed = now_ms() / 1000u64 - t.goal_started
+    let budget = if t.goal_budget == 0u64 { "null" } else { jn(t.goal_budget) }
+    jo([("threadId", js(t.id)), ("objective", js(t.goal)), ("status", js(t.goal_status)), ("tokenBudget", budget), ("tokensUsed", jn(t.goal_used)), ("timeUsedSeconds", jn(elapsed)), ("createdAt", jn(t.goal_started)), ("updatedAt", jn(now_ms() / 1000u64))])
+}
+
+pub fn goal_event(bus: Bus, t: Thread, turn_id: str) needs { std.sys.Clock } {
+    emit(bus, "thread/goal/updated", jo([("threadId", js(t.id)), ("turnId", js_or_null(turn_id)), ("goal", goal_json(t))]))
+}
+
+pub fn goal_tool(bus: Bus, mut turn: TurnState, name: str, raw: str) -> str needs { std.sys.Clock } {
+    let args = json_value(raw)
+    if name == "get_goal" { return goal_result(turn.thread, false) }
+    if name == "create_goal" {
+        if !turn.thread.goal.is_empty() && turn.thread.goal_status != "complete" {
+            return "cannot create a new goal because this thread already has a goal; use update_goal only when the existing goal is complete"
+        }
+        let objective = json_str(args, "objective")
+        if objective.is_empty() { return "goal objective must not be empty" }
+        turn.thread.goal = objective
+        turn.thread.goal_status = "active"
+        turn.thread.goal_budget = json_u64(args, "token_budget")
+        turn.thread.goal_used = 0u64
+        turn.thread.goal_started = now_ms() / 1000u64
+    } else {
+        if turn.thread.goal.is_empty() { return "cannot update goal because this thread has no goal" }
+        let status = json_str(args, "status")
+        if status != "complete" && status != "blocked" { return "update_goal can only mark the existing goal complete or blocked" }
+        turn.thread.goal_status = status
+    }
+    goal_event(bus, turn.thread, turn.id)
+    goal_result(turn.thread, name == "update_goal" && turn.thread.goal_status == "complete")
+}
+
+priv fn goal_result(t: Thread, finished: bool) -> str needs { std.sys.Clock } {
+    let goal = if t.goal.is_empty() { "null" } else { goal_json(t) }
+    let remaining = if t.goal.is_empty() || t.goal_budget == 0u64 { "null" } else { jn(t.goal_budget - std.num.min(t.goal_budget, t.goal_used)) }
+    let report = if finished { js("Goal achieved. Report final usage from this tool result's structured goal fields. If `goal.tokenBudget` is present, include token usage from `goal.tokensUsed` and `goal.tokenBudget`. If `goal.timeUsedSeconds` is greater than 0, summarize elapsed time in a concise, human-friendly form appropriate to the response language.") } else { "null" }
+    jo([("goal", goal), ("remainingTokens", remaining), ("completionBudgetReport", report)])
+}

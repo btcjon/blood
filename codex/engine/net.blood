@@ -15,9 +15,9 @@ priv fn is_loopback_url(url: str) -> bool {
 
 /// The real OpenAI hosts. Tests may point elsewhere, but only at this machine, so
 /// a stray environment variable cannot send tokens to another server.
-pub fn endpoints() -> Endpoints needs { std.sys.Env } {
-    let issuer = std.sys.Env.var_non_empty("BLOOD_ENGINE_TEST_ISSUER") ?? ""
-    let api = std.sys.Env.var_non_empty("BLOOD_ENGINE_TEST_API") ?? ""
+pub fn endpoints() -> Endpoints needs { ExecSys } {
+    let issuer = env_var("BLOOD_ENGINE_TEST_ISSUER") ?? ""
+    let api = env_var("BLOOD_ENGINE_TEST_API") ?? ""
     Endpoints {
         issuer: if is_loopback_url(issuer) { issuer } else { "https://auth.openai.com" }
         api: if is_loopback_url(api) { api } else { "https://api.openai.com/v1" }
@@ -42,9 +42,7 @@ priv fn add_header(mut headers: http.ClientHeaders, name: str, value: str) fails
 }
 
 /// Opens a request. `body` empty means GET; `bearer` empty means no authorization.
-pub fn open_request(url: str, bearer: str, content_type: str, body: str) -> http.HttpStream needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
-} fails { AuthError } {
+pub fn open_request(url: str, bearer: str, content_type: str, body: str) -> http.HttpStream needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AuthError } {
     let headers = http.ClientHeaders.new()
     add_header(mut headers, "user-agent", "blood-engine/0.1.0")?
     if !bearer.is_empty() {
@@ -71,9 +69,7 @@ pub struct Reply {
     body: str
 }
 
-pub fn fetch(url: str, bearer: str, content_type: str, body: str) -> Reply needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock
-} fails { AuthError } {
+pub fn fetch(url: str, bearer: str, content_type: str, body: str) -> Reply needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AuthError } {
     let stream = open_request(url, bearer, content_type, body)?
     let status = http.HttpStream.status(stream)
     let bytes: Vec<u8> = []

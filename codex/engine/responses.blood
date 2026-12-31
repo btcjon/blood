@@ -1,8 +1,6 @@
 // Model list and streamed replies from the public Responses API.
 
-pub fn list_models(token: str) -> Vec<str> needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env
-} fails { AuthError } {
+pub fn list_models(token: str) -> Vec<str> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys } fails { AuthError } {
     let api = endpoints().api
     let reply = fetch("$api/models", token, "", "")?
     if reply.status != 200u16 {
@@ -41,9 +39,7 @@ pub fn turn_request(model: str, prompt: str) -> str {
 }
 
 /// Prints text as it arrives. Success needs `response.completed`.
-pub fn stream_reply(token: str, request: str) -> Turn needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Stdio
-} fails { AuthError } {
+pub fn stream_reply(token: str, request: str) -> Turn needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Stdio } fails { AuthError } {
     let api = endpoints().api
     let stream = open_request("$api/responses", token, "application/json", request)?
     let status = http.HttpStream.status(stream)

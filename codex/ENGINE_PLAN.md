@@ -93,4 +93,4 @@ sign-in from Blood and streaming from the plan route.
 
 ## Status
 
-2026-12-31: Phase 0 is built in `engine/` and passes against a fake OpenAI server. Not done: a real sign-in and a real reply.
+2026-12-31: the engine is built past phase 0. Current state and measured numbers are in PARITY_PLAN.md. The estimates above are superseded. Not done: a real sign-in and a real reply.

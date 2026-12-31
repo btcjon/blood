@@ -1,0 +1,722 @@
+// Configuration, matching codex 0.180.0: config.toml layers, -c overrides, project trust.
+//
+// Precedence, lowest first: /etc/codex/config.toml, $CODEX_HOME/config.toml,
+// $CODEX_HOME/<profile>.config.toml, .codex/config.toml of each trusted folder from the
+// project root down to the working folder, then `key=value` overrides.
+
+pub struct EngineConfig {
+    model: str
+    model_provider: str
+    effort: str
+    reasoning_summary: str
+    verbosity: str
+    approval_policy: str // "untrusted" | "on-request" | "never"
+    sandbox_mode: str
+    writable_roots: Vec<str>
+    network_access: bool
+    exclude_tmpdir: bool
+    exclude_slash_tmp: bool
+    web_search: str // "disabled" | "cached" | "live"
+    developer_instructions: str
+    base_instructions_file: str
+    compact_token_limit: u64
+    context_window: u64
+    project_doc_max_bytes: u64
+    project_doc_fallbacks: Vec<str>
+    features: Vec<(str, bool)>
+    trusted_projects: Vec<str>
+    personality: str
+    mcp_servers_json: str // object: name -> server table
+    hooks_json: str // object: event -> matcher groups, from every layer
+    notify: Vec<str>
+    raw_json: str // whole merged config, for config/read
+}
+
+pub fn cfg_home() -> str needs { ExecSys } {
+    if env_var("CODEX_HOME") is .Some(dir) { return dir }
+    let home = cfg_user_home()
+    "$home/.codex"
+}
+
+priv fn cfg_user_home() -> str needs { ExecSys } {
+    env_var("HOME") ?? "."
+}
+
+// ---- Model catalog ----
+
+/// What codex's bundled catalog (`codex debug models`, 0.180.0) says about a model.
+pub struct CfgModel {
+    known: bool
+    effort: str
+    verbosity: str
+    window: u64
+}
+
+pub const CFG_DEFAULT_MODEL: str = "gpt-6.3-astra"
+
+pub fn cfg_model_info(slug: str) -> CfgModel {
+    let (effort, verbosity, window) = match slug {
+        "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6-astra" => ("low", "low", 272000u64),
+        "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6.1-terra" => ("low", "low", 500000u64),
+        "gpt-6-sol" | "gpt-6-luna" => ("medium", "low", 272000u64),
+        "gpt-5.6-sol" | "gpt-daybreak-blue-latest" => ("low", "low", 272000u64),
+        "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-5.5" | "codex-auto-review" => ("medium", "low", 272000u64),
+        "gpt-daybreak-red-latest" => ("medium", "high", 372000u64),
+        _ => return CfgModel { known: false, effort: "", verbosity: "", window: 272000u64 },
+    }
+    CfgModel { known: true, effort: effort.clone(), verbosity: verbosity.clone(), window: window }
+}
+
+// ---- TOML values ----
+
+priv fn cfg_table() -> toml.Value {
+    .Table { entries: [] }
+}
+
+priv fn cfg_one(key: str, value: toml.Value) -> toml.Value {
+    let entries: Vec<toml.Entry> = []
+    entries.push(toml.Entry { key: key.clone(), value: value.clone() })
+    .Table { entries: entries }
+}
+
+pub fn cfg_entries(value: toml.Value) -> Vec<toml.Entry> {
+    match value {
+        .Table { entries } => entries.clone(),
+        _ => [],
+    }
+}
+
+/// The value at a path of table keys.
+pub fn cfg_at(root: toml.Value, path: [str]) -> Option<toml.Value> {
+    let current = root.clone()
+    for key in path {
+        let next = current.get(key)
+        match move next {
+            .Some(value) => current = value,
+            .None => return .None,
+        }
+    }
+    .Some(current)
+}
+
+pub fn cfg_str(root: toml.Value, path: [str]) -> str {
+    if cfg_at(root, path) is .Some(value) {
+        match value {
+            .Str { v } => return v.clone(),
+            _ => {}
+        }
+    }
+    ""
+}
+
+pub fn cfg_bool(root: toml.Value, path: [str], fallback: bool) -> bool {
+    if cfg_at(root, path) is .Some(value) {
+        match value {
+            .Bool { v } => return v,
+            _ => {}
+        }
+    }
+    fallback
+}
+
+priv fn cfg_u64(root: toml.Value, path: [str], fallback: u64) -> u64 {
+    if cfg_at(root, path) is .Some(value) {
+        match value {
+            .Int { v } => return std.num.max(v, 0i64).to_u64(),
+            _ => {}
+        }
+    }
+    fallback
+}
+
+priv fn cfg_strings(root: toml.Value, path: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if cfg_at(root, path) is .Some(value) {
+        match value {
+            .Array { items } => {
+                for item in items {
+                    match item {
+                        .Str { v } => out.push(v.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Tables merge key by key; anything else replaces.
+priv fn cfg_merge(base: toml.Value, top: toml.Value) -> toml.Value {
+    let top_entries = match top {
+        .Table { entries } => entries.clone(),
+        _ => return top.clone(),
+    }
+    let out = match base {
+        .Table { entries } => entries.clone(),
+        _ => return top.clone(),
+    }
+    for entry in top_entries {
+        let found = false
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].key == entry.key {
+                let merged = cfg_merge(out[i].value, entry.value)
+                out[i] = toml.Entry { key: entry.key.clone(), value: merged }
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found { out.push(entry.clone()) }
+    }
+    .Table { entries: out }
+}
+
+priv fn cfg_put(table: toml.Value, key: str, value: toml.Value) -> toml.Value {
+    let out = cfg_entries(table)
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].key == key {
+            out[i] = toml.Entry { key: key.clone(), value: value.clone() }
+            return .Table { entries: out }
+        }
+        i += 1u64
+    }
+    out.push(toml.Entry { key: key.clone(), value: value.clone() })
+    .Table { entries: out }
+}
+
+priv fn cfg_drop(table: toml.Value, key: str) -> toml.Value {
+    let out: Vec<toml.Entry> = []
+    for entry in cfg_entries(table) {
+        if entry.key != key { out.push(entry.clone()) }
+    }
+    .Table { entries: out }
+}
+
+// ---- Paths ----
+
+/// `path` made absolute against `base`, with `~`, `.` and `..` folded. Links are kept.
+pub fn cfg_absolute(path: str, base: str) -> str needs { ExecSys } {
+    let full = path.clone()
+    if path == "~" {
+        full = cfg_user_home()
+    } else if path.starts_with("~/") {
+        let home = cfg_user_home()
+        let rest = path[2u64..path.len()]
+        full = "$home/$rest"
+    } else if !path.starts_with("/") {
+        full = "$base/$path"
+    }
+    std.path.normalize(full)
+}
+
+/// `path` with symbolic links resolved, or unchanged when that is not possible.
+pub fn cfg_real(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch { _ => path.clone() }
+}
+
+pub fn cfg_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+/// A file's text, `.None` when it cannot be read.
+pub fn cfg_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of())) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn cfg_parent(path: str) -> str {
+    std.path.parent(path) catch { _ => "" }
+}
+
+/// Folders from the project root down to `cwd`. Without a marker it is `cwd` alone.
+pub fn cfg_project_dirs(cwd: str, markers: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let up: Vec<str> = []
+    let dir = cwd.clone()
+    let found = false
+    while !dir.is_empty() {
+        up.push(dir.clone())
+        for marker in markers {
+            if cfg_exists(std.path.join(dir, marker)) { found = true }
+        }
+        if found || dir == "/" { break }
+        dir = cfg_parent(dir)
+    }
+    if !found { return [cwd.clone()] }
+    let out: Vec<str> = []
+    let i = up.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(up[i].clone())
+    }
+    out
+}
+
+/// The main checkout of the Git repository holding `cwd`, or "". Worktrees share its trust.
+priv fn cfg_git_root(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        let dot = std.path.join(dir, ".git")
+        if cfg_exists(dot) {
+            if cfg_read(dot) is .Some(text) {
+                let line = std.text.trim(text)
+                if line.starts_with("gitdir:") {
+                    let gitdir = std.text.trim(line[7u64..line.len()])
+                    let worktrees = cfg_parent(gitdir)
+                    if worktrees.ends_with("/.git/worktrees") { return cfg_parent(cfg_parent(worktrees)) }
+                }
+            }
+            return dir
+        }
+        if dir == "/" { break }
+        dir = cfg_parent(dir)
+    }
+    ""
+}
+
+// ---- Layers ----
+
+pub struct CfgLayers {
+    merged: toml.Value
+    hooks: toml.Value
+    error: str
+    project_dirs: Vec<str> // trusted folders with a .codex directory, root first
+    trust: str // "trusted" | "untrusted" | ""
+}
+
+/// Parses one config file; relative paths in it are relative to its folder.
+priv fn cfg_file(path: str, mut error: str) -> toml.Value needs { ExecSys, std.sys.Fs } {
+    let text = match cfg_read(path) {
+        .Some(t) => t,
+        .None => return cfg_table(),
+    }
+    let parsed: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch {
+        e => {
+            if error.is_empty() {
+                let detail = std.text.show(e)
+                error = "cannot parse $path: $detail"
+            }
+            .None
+        }
+    }
+    match move parsed {
+        .Some(value) => cfg_resolve_paths(value, cfg_parent(path)),
+        .None => cfg_table(),
+    }
+}
+
+priv fn cfg_resolve_paths(layer: toml.Value, base: str) -> toml.Value needs { ExecSys } {
+    let out = layer.clone()
+    let file = cfg_str(layer, ["model_instructions_file"])
+    if !file.is_empty() {
+        out = cfg_put(out, "model_instructions_file", .Str { v: cfg_absolute(file, base) })
+    }
+    if cfg_at(layer, ["sandbox_workspace_write", "writable_roots"]) is .Some(_) {
+        let items: Vec<toml.Value> = []
+        for root in cfg_strings(layer, ["sandbox_workspace_write", "writable_roots"]) {
+            items.push(.Str { v: cfg_absolute(root, base) })
+        }
+        let table = cfg_at(out, ["sandbox_workspace_write"]) ?? cfg_table()
+        out = cfg_put(out, "sandbox_workspace_write", cfg_put(table, "writable_roots", .Array { items: items }))
+    }
+    out
+}
+
+/// Adds a layer's hook groups after the ones already collected; hooks never replace each other.
+priv fn cfg_add_hooks(all: toml.Value, more: toml.Value) -> toml.Value {
+    let out = all.clone()
+    for entry in cfg_entries(more) {
+        match entry.value {
+            .Array { items } => {
+                let joined: Vec<toml.Value> = []
+                if cfg_at(out, [entry.key.clone()]) is .Some(existing) {
+                    match existing {
+                        .Array { items } => {
+                            for item in items { joined.push(item.clone()) }
+                        }
+                        _ => {}
+                    }
+                }
+                for item in items { joined.push(item.clone()) }
+                out = cfg_put(out, entry.key, .Array { items: joined })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A value of hooks.json as TOML, so both hook sources merge the same way.
+priv fn cfg_from_json(value: std.json.Value) -> toml.Value {
+    match value {
+        .Str { value } => .Str { v: value.clone() },
+        .Bool { value } => .Bool { v: value },
+        .Number { .. } => {
+            match value.as_i64() {
+                .Some(n) => .Int { v: n },
+                .None => .Float { v: value.as_f64() ?? 0.0 },
+            }
+        }
+        .List { .. } => {
+            let items: Vec<toml.Value> = []
+            let i: u64 = 0u64
+            while i < value.len() {
+                if value.at_view(i) is .Some(item) { items.push(cfg_from_json(item)) }
+                i += 1u64
+            }
+            .Array { items: items }
+        }
+        .Object { keys, values } => {
+            let entries: Vec<toml.Entry> = []
+            let i: u64 = 0u64
+            while i < keys.len() {
+                entries.push(toml.Entry { key: keys[i].clone(), value: cfg_from_json(values[i]) })
+                i += 1u64
+            }
+            .Table { entries: entries }
+        }
+        .Null => .Str { v: "" },
+    }
+}
+
+priv fn cfg_hooks_file(dir: str) -> toml.Value needs { std.sys.Fs } {
+    let text = match cfg_read("$dir/hooks.json") {
+        .Some(t) => t,
+        .None => return cfg_table(),
+    }
+    let doc: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    if doc is .Some(found) {
+        if found.get_view("hooks") is .Some(hooks) { return cfg_from_json(hooks) }
+    }
+    cfg_table()
+}
+
+/// One `-c key=value`. The value is TOML; text that does not parse is taken as a string.
+priv fn cfg_override(item: str) -> Option<toml.Value> {
+    let at = item.find("=") catch { _ => return .None }
+    let key = std.text.trim(item[0u64..at])
+    let raw = std.text.trim(item[at + 1u64..item.len()])
+    if key.is_empty() { return .None }
+    let parsed: Option<toml.Value> = try { toml.parse("v = $raw")?.get("v") } catch { _ => .None }
+    let value = match move parsed {
+        .Some(v) => v,
+        .None => {
+            let text = raw.clone()
+            if text.len() >= 2u64 && (text.starts_with("\"") && text.ends_with("\"") || text.starts_with("'") && text.ends_with("'")) {
+                text = text[1u64..text.len() - 1u64].clone()
+            }
+            toml.Value.Str { v: text }
+        }
+    }
+    let parts = std.text.split(key, ".")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        value = cfg_one(parts[i], value)
+    }
+    .Some(value)
+}
+
+/// "trusted", "untrusted" or "" for the first of `paths` listed under [projects].
+priv fn cfg_trust(config: toml.Value, paths: [str]) -> str needs { ExecSys, std.sys.Fs } {
+    let projects = cfg_at(config, ["projects"]) ?? cfg_table()
+    for path in paths {
+        if path.is_empty() { continue }
+        let real = cfg_real(path)
+        for entry in cfg_entries(projects) {
+            let listed = cfg_absolute(entry.key, "/")
+            if listed == path || cfg_real(listed) == real {
+                let level = cfg_str(entry.value, ["trust_level"])
+                if !level.is_empty() { return level }
+            }
+        }
+    }
+    ""
+}
+
+pub fn cfg_markers(config: toml.Value) -> Vec<str> {
+    if cfg_at(config, ["project_root_markers"]) is .Some(_) { return cfg_strings(config, ["project_root_markers"]) }
+    [".git"]
+}
+
+/// Keys codex does not take from a repository's own config.
+priv const CFG_PROJECT_DENIED: str = "openai_base_url chatgpt_base_url apps_mcp_product_sku model_provider model_providers notify profile profiles experimental_realtime_ws_base_url otel projects"
+
+pub fn cfg_layers(cwd: str, profile: str, overrides: [str]) -> CfgLayers needs { ExecSys, std.sys.Fs } {
+    let error = ""
+    let home = cfg_home()
+    let user = cfg_merge(cfg_file("/etc/codex/config.toml", mut error), cfg_file("$home/config.toml", mut error))
+    let hooks = cfg_table()
+    hooks = cfg_add_hooks(hooks, cfg_at(user, ["hooks"]) ?? cfg_table())
+    hooks = cfg_add_hooks(hooks, cfg_hooks_file(home))
+
+    if !profile.is_empty() {
+        let path = "$home/$profile.config.toml"
+        if profile.contains("/") || !cfg_exists(path) {
+            if error.is_empty() { error = "config profile `$profile` not found" }
+        } else {
+            let layer = cfg_file(path, mut error)
+            hooks = cfg_add_hooks(hooks, cfg_at(layer, ["hooks"]) ?? cfg_table())
+            user = cfg_merge(user, layer)
+        }
+    }
+
+    let flags = cfg_table()
+    for item in overrides {
+        match cfg_override(item) {
+            .Some(layer) => flags = cfg_merge(flags, cfg_resolve_paths(layer, cwd)),
+            .None => {
+                if error.is_empty() { error = "invalid override: $item" }
+            }
+        }
+    }
+
+    let early = cfg_merge(user, flags)
+    let dirs = cfg_project_dirs(cwd, cfg_markers(early).view_of())
+    let root = dirs[0u64].clone()
+    let git_root = cfg_git_root(cwd)
+    let trust = cfg_trust(early, [cwd.clone(), root.clone(), git_root.clone()])
+
+    let merged = user
+    let trusted_dirs: Vec<str> = []
+    let real_home = cfg_real(home)
+    for dir in dirs {
+        let level = cfg_trust(early, [dir.clone(), root.clone(), git_root.clone()])
+        if level != "trusted" { continue }
+        let dot = "$dir/.codex"
+        if !cfg_exists(dot) || cfg_real(dot) == real_home { continue }
+        trusted_dirs.push(dir.clone())
+        let layer = cfg_file("$dot/config.toml", mut error)
+        for key in std.text.split(CFG_PROJECT_DENIED, " ") { layer = cfg_drop(layer, key) }
+        hooks = cfg_add_hooks(hooks, cfg_at(layer, ["hooks"]) ?? cfg_table())
+        hooks = cfg_add_hooks(hooks, cfg_hooks_file(dot))
+        merged = cfg_merge(merged, layer)
+    }
+    merged = cfg_merge(merged, flags)
+    hooks = cfg_add_hooks(hooks, cfg_at(flags, ["hooks"]) ?? cfg_table())
+
+    CfgLayers { merged: merged, hooks: hooks, error: error, project_dirs: trusted_dirs, trust: trust }
+}
+
+/// Why the configuration could not be fully read, or "". `cfg_load` skips what it cannot read.
+pub fn cfg_check(cwd: str, profile: str, overrides: [str]) -> str needs { ExecSys, std.sys.Fs } {
+    cfg_layers(cwd, profile, overrides).error.clone()
+}
+
+pub fn cfg_load(cwd: str, profile: str, overrides: [str]) -> EngineConfig needs { ExecSys, std.sys.Fs } {
+    let layers = cfg_layers(cwd, profile, overrides)
+    let c = layers.merged.clone()
+
+    let model = cfg_str(c, ["model"])
+    if model.is_empty() { model = CFG_DEFAULT_MODEL.clone() }
+    let provider = cfg_str(c, ["model_provider"])
+    if provider.is_empty() { provider = "openai" }
+    let info = cfg_model_info(model)
+
+    let effort = cfg_str(c, ["model_reasoning_effort"])
+    if effort.is_empty() { effort = info.effort.clone() }
+    let summary = cfg_str(c, ["model_reasoning_summary"])
+    if summary.is_empty() { summary = if info.known { "none" } else { "auto" } }
+    // codex drops verbosity for a model it has no catalog entry for.
+    let verbosity = ""
+    if info.known {
+        verbosity = cfg_str(c, ["model_verbosity"])
+        if verbosity.is_empty() { verbosity = info.verbosity.clone() }
+    }
+
+    let sandbox = cfg_str(c, ["sandbox_mode"])
+    if sandbox != "read-only" && sandbox != "workspace-write" && sandbox != "danger-full-access" {
+        sandbox = if layers.trust.is_empty() { "read-only" } else { "workspace-write" }
+    }
+
+    // A granular table and the retired "on-failure" both behave as on-request.
+    let approval = "on-request"
+    if cfg_at(c, ["approval_policy"]) is .Some(_) {
+        let wanted = cfg_str(c, ["approval_policy"])
+        if wanted == "never" || wanted == "untrusted" { approval = wanted }
+    } else if layers.trust == "untrusted" {
+        approval = "untrusted"
+    }
+
+    let network = sandbox == "danger-full-access" || sandbox == "workspace-write" && cfg_bool(c, ["sandbox_workspace_write", "network_access"], false)
+
+    let search = cfg_str(c, ["web_search"])
+    if search != "disabled" && search != "live" { search = "cached" }
+    if search == "cached" && sandbox == "danger-full-access" { search = "live" }
+
+    let window = cfg_u64(c, ["model_context_window"], info.window)
+    let ninety = window / 10u64 * 9u64
+    let compact = std.num.min(cfg_u64(c, ["model_auto_compact_token_limit"], ninety), ninety)
+
+    let features: Vec<(str, bool)> = []
+    for entry in cfg_entries(cfg_at(c, ["features"]) ?? cfg_table()) {
+        match entry.value {
+            .Bool { v } => features.push((entry.key.clone(), v)),
+            _ => {}
+        }
+    }
+
+    let trusted: Vec<str> = []
+    for entry in cfg_entries(cfg_at(c, ["projects"]) ?? cfg_table()) {
+        if cfg_str(entry.value, ["trust_level"]) == "trusted" { trusted.push(entry.key.clone()) }
+    }
+
+    let mcp = cfg_at(c, ["mcp_servers"]) ?? cfg_table()
+
+    EngineConfig {
+        model: model
+        model_provider: provider
+        effort: effort
+        reasoning_summary: summary
+        verbosity: verbosity
+        approval_policy: approval
+        sandbox_mode: sandbox
+        writable_roots: cfg_strings(c, ["sandbox_workspace_write", "writable_roots"])
+        network_access: network
+        exclude_tmpdir: cfg_bool(c, ["sandbox_workspace_write", "exclude_tmpdir_env_var"], false)
+        exclude_slash_tmp: cfg_bool(c, ["sandbox_workspace_write", "exclude_slash_tmp"], false)
+        web_search: search
+        developer_instructions: cfg_str(c, ["developer_instructions"])
+        base_instructions_file: cfg_str(c, ["model_instructions_file"])
+        compact_token_limit: compact
+        context_window: window
+        project_doc_max_bytes: cfg_u64(c, ["project_doc_max_bytes"], 32768u64)
+        project_doc_fallbacks: cfg_strings(c, ["project_doc_fallback_filenames"])
+        features: features
+        trusted_projects: trusted
+        personality: cfg_str(c, ["personality"])
+        mcp_servers_json: toml.encode_json(mcp, false)
+        hooks_json: toml.encode_json(layers.hooks, false)
+        notify: cfg_strings(c, ["notify"])
+        raw_json: toml.encode_json(c, false)
+    }
+}
+
+// ---- Writing ----
+
+priv fn cfg_key_path(keys: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    toml.write_toml_key_path(mut out, keys)
+    out.to_str() catch { _ => "" }
+}
+
+/// A JSON value as a TOML literal; `.None` for null, which TOML cannot hold.
+priv fn cfg_literal(value: std.json.Value) -> Option<str> {
+    match value {
+        .Null => .None,
+        .Str { value } => .Some(toml.format_toml_string(value)),
+        .Bool { .. } | .Number { .. } => .Some(value.encode()),
+        .List { .. } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0u64
+            while i < value.len() {
+                if value.at_view(i) is .Some(item) {
+                    if cfg_literal(item) is .Some(text) { parts.push(text.clone()) }
+                }
+                i += 1u64
+            }
+            let inner = std.text.join(parts, ", ")
+            .Some("[$inner]")
+        }
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if cfg_literal(values[i]) is .Some(text) {
+                    let key = cfg_key_path([keys[i].clone()])
+                    parts.push("$key = $text")
+                }
+                i += 1u64
+            }
+            let inner = std.text.join(parts, ", ")
+            .Some("{ $inner }")
+        }
+    }
+}
+
+/// Sets `keys` to `value`; an object becomes one assignment per leaf, so it stays readable.
+priv fn cfg_set_ops(mut ops: Vec<toml.EditOp>, keys: [str], value: std.json.Value) {
+    match value {
+        .Object { keys: names, values } => {
+            if names.len() > 0u64 {
+                let i: u64 = 0u64
+                while i < names.len() {
+                    let deeper: Vec<str> = []
+                    for key in keys { deeper.push(key.clone()) }
+                    deeper.push(names[i].clone())
+                    cfg_set_ops(mut ops, deeper.view_of(), values[i])
+                    i += 1u64
+                }
+                return
+            }
+        }
+        _ => {}
+    }
+    if cfg_literal(value) is .Some(text) {
+        ops.push(.Set { path: cfg_key_path(keys), raw_value: text.clone(), as_string: false })
+    }
+}
+
+/// Writes one value into $CODEX_HOME/config.toml, keeping comments. `null` removes the key.
+/// Returns "" or what went wrong.
+pub fn cfg_write_value(key_path: str, value_json: str) -> str needs { ExecSys, std.sys.Fs } {
+    let keys: Vec<str> = try { toml.parse_path(key_path)? } catch { _ => [] }
+    if keys.is_empty() { return "invalid key path: $key_path" }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(value_json)?) } catch { std.json.Bad { .. } => .None }
+    let value = match move parsed {
+        .Some(v) => v,
+        .None => return "value is not valid JSON",
+    }
+
+    let home = cfg_home()
+    let path = cfg_real("$home/config.toml")
+    let text = ""
+    if cfg_exists(path) {
+        match cfg_read(path) {
+            .Some(found) => text = found.clone(),
+            .None => return "cannot read $path",
+        }
+    }
+    let before: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { _ => .None }
+    let doc = match move before {
+        .Some(v) => v,
+        .None => return "$path is not valid TOML; fix it before changing settings",
+    }
+
+    let joined = cfg_key_path(keys.view_of())
+    let ops: Vec<toml.EditOp> = []
+    // A table is replaced whole, so keys it no longer has must go.
+    let whole = value.is_object() || value.is_null()
+    if cfg_is_table(doc, keys.view_of()) || whole && cfg_at(doc, keys.view_of()).is_some() {
+        ops.push(.Del { path: joined.clone(), if_exists: true })
+    }
+    cfg_set_ops(mut ops, keys.view_of(), value)
+
+    let edited: Option<str> = try { .Some(toml.edit(text, ops)?) } catch { _ => .None }
+    let out = match move edited {
+        .Some(t) => t,
+        .None => return "cannot set $key_path in $path",
+    }
+    let valid: bool = try {
+        let _ = toml.parse(out)?
+        true
+    } catch { _ => false }
+    if !valid { return "cannot set $key_path without breaking $path" }
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text(path, out)?
+        ""
+    } catch { std.sys.IoError { .. } => "cannot write $path" }
+}
+
+priv fn cfg_is_table(doc: toml.Value, keys: [str]) -> bool {
+    if cfg_at(doc, keys) is .Some(found) {
+        match found {
+            .Table { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}

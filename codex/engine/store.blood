@@ -11,13 +11,13 @@ pub struct Account {
     expires_at: u64 = 0u64
 }
 
-pub fn config_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("BLOOD_ENGINE_HOME") is .Some(dir) { return dir }
-    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+pub fn config_dir() -> str needs { ExecSys } {
+    if env_var("BLOOD_ENGINE_HOME") is .Some(dir) { return dir }
+    let home = env_var("HOME") ?? "."
     "$home/.config/blood-codex"
 }
 
-pub fn load_account() -> Account needs { std.sys.Env, std.sys.Fs } {
+pub fn load_account() -> Account needs { ExecSys, std.sys.Fs } {
     let dir = config_dir()
     let text = std.sys.Fs.read_text("$dir/auth.json") catch { _ => "" }
     if text.is_empty() { return Account {} }
@@ -41,7 +41,7 @@ priv fn member(key: str, value: str) -> str {
 }
 
 /// Writes atomically. The file is created 0600 before any secret goes into it.
-pub fn save_account(account: Account) needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { AuthError } {
+pub fn save_account(account: Account) needs { ExecSys, std.sys.Fs, std.os.Libc } fails { AuthError } {
     let dir = config_dir()
     std.sys.Fs.make_dir_all(dir) catch { _ => fail AuthError.Bad { message: "cannot create $dir" } }
     let text = "{\n"

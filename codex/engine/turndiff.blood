@@ -1,0 +1,87 @@
+// The turn's combined diff: each touched file from how it was before the turn to now,
+// with git's blob ids, as codex shows it.
+
+pub struct Baseline {
+    from: str // where the file was when first touched
+    path: str // where it is now
+    before: str = ""
+    existed: bool = false
+}
+
+const NO_BLOB: str = "0000000000000000000000000000000000000000"
+
+/// Remembers a file as it was, before the first patch that touches it.
+pub fn diff_remember(mut list: Vec<Baseline>, path: str) needs { std.sys.Fs } {
+    for entry in list {
+        if entry.path == path { return }
+    }
+    let existed = std.sys.Fs.exists(path) catch { _ => false }
+    let before = if existed { std.sys.Fs.read_text(path) catch { _ => "" } } else { "" }
+    list.push(Baseline { from: path.clone(), path: path.clone(), before: before, existed: existed })
+}
+
+pub fn diff_moved(mut list: Vec<Baseline>, from: str, to: str) {
+    for i in 0..list.len() {
+        if list[i].path == from { list[i].path = to.clone() }
+    }
+}
+
+priv fn run_text(program: str, args: [str]) -> str needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for arg in args { command.args.push(arg.clone()) }
+    try { std.text.from_utf8_lossy(std.sys.Process.run(command)?.stdout) } catch { _ => "" }
+}
+
+priv fn blob_id(file: str) -> str needs { std.sys.Process } {
+    std.text.trim(run_text("/usr/bin/git", ["hash-object", "--no-filters", file.clone()])).clone()
+}
+
+priv fn one_file(entry: Baseline, root: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let exists = std.sys.Fs.exists(entry.path) catch { _ => false }
+    let after = if exists { std.sys.Fs.read_text(entry.path) catch { _ => "" } } else { "" }
+    if !entry.existed && !exists { return "" }
+    if entry.existed && exists && entry.from == entry.path && entry.before == after { return "" }
+    let old = "$scratch.old"
+    let new = "$scratch.new"
+    std.sys.write_text(old, entry.before) catch { _ => return "" }
+    std.sys.write_text(new, after) catch { _ => return "" }
+    let from = relative_to(root, entry.from)
+    let to = relative_to(root, entry.path)
+    let old_id = if entry.existed { blob_id(old) } else { NO_BLOB.clone() }
+    let new_id = if exists { blob_id(new) } else { NO_BLOB.clone() }
+    // diff exits 1 when the files differ, which would count as a failed command.
+    let full = run_text("/bin/sh", ["-c", "/usr/bin/diff -U3 \"$$1\" \"$$2\"; true", "sh", old.clone(), new.clone()])
+    // Drop the two file-name lines; ours name the real paths.
+    let hunks = ""
+    let parts = std.text.split(full, "\n")
+    let started = false
+    for part in parts {
+        if part.starts_with("@@ ") { started = true }
+        if started && !part.is_empty() { hunks.push("$part\n") }
+    }
+    let out = "diff --git a/$from b/$to\n"
+    let left = if entry.existed { "a/$from" } else { "/dev/null" }
+    let right = if exists { "b/$to" } else { "/dev/null" }
+    if !entry.existed {
+        out.push("new file mode 100644\n")
+    } else if !exists {
+        out.push("deleted file mode 100644\n")
+    }
+    out.push("index $old_id..$new_id\n--- $left\n+++ $right\n$hunks")
+    std.sys.Fs.remove(old) catch { _ => {} }
+    std.sys.Fs.remove(new) catch { _ => {} }
+    out
+}
+
+pub fn diff_render(list: [Baseline], root: str, scratch: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let names: Vec<str> = []
+    for entry in list { names.push(relative_to(root, entry.path)) }
+    names.sort()
+    let out = ""
+    for name in names {
+        for entry in list {
+            if relative_to(root, entry.path) == name { out.push(one_file(entry.clone(), root, scratch)) }
+        }
+    }
+    out
+}

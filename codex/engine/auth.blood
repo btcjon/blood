@@ -40,9 +40,7 @@ priv fn new_host_id() -> str needs { std.sys.Random } fails { AuthError } {
     "urn:uuid:$uuid"
 }
 
-priv fn verify_id_token(token: str, client_id: str, nonce: str) -> std.json.Value needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env
-} fails { AuthError } {
+priv fn verify_id_token(token: str, client_id: str, nonce: str) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys } fails { AuthError } {
     let parts = std.text.split(token, ".")
     if parts.len() != 3u64 { fail AuthError.Bad { message: "malformed ID token" } }
     let header_bytes = b64url_decode(parts[0u64])?
@@ -102,9 +100,7 @@ priv fn verify_id_token(token: str, client_id: str, nonce: str) -> std.json.Valu
     claims
 }
 
-priv fn token_request(form: str) -> std.json.Value needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env
-} fails { AuthError } {
+priv fn token_request(form: str) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys } fails { AuthError } {
     let issuer = endpoints().issuer
     let reply = fetch("$issuer/api/accounts/oauth/token", "", "application/x-www-form-urlencoded", form)?
     if reply.status != 200u16 {
@@ -155,10 +151,7 @@ priv fn read_callback(move listener: std.os.Fd) -> str needs { std.sys.Net, std.
     query
 }
 
-pub fn login() -> Account needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs,
-    std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio
-} fails { AuthError } {
+pub fn login() -> Account needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { AuthError } {
     let saved = load_account()
     let host_id = if saved.host_id.is_empty() { new_host_id()? } else { saved.host_id.clone() }
     let state = random_token(24u64)?
@@ -200,7 +193,7 @@ pub fn login() -> Account needs {
 
     // The address may carry an ID token hint, so it goes to the browser and is not printed.
     std.sys.Stdio.eprintln("Opening your browser to sign in with ChatGPT. Waiting for you to approve...")
-    let opener = std.sys.Env.var_non_empty("BLOOD_ENGINE_BROWSER") ?? "/usr/bin/open"
+    let opener = env_var("BLOOD_ENGINE_BROWSER") ?? "/usr/bin/open"
     let cmd = std.sys.command(opener)
     std.sys.arg(mut cmd, url.clone())
     let started = try {
@@ -280,9 +273,7 @@ pub fn login() -> Account needs {
 }
 
 /// The saved account, with a token good for at least three more minutes.
-pub fn fresh_account() -> Account needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc
-} fails { AuthError } {
+pub fn fresh_account() -> Account needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.os.Libc } fails { AuthError } {
     let account = load_account()
     if account.refresh_token.is_empty() { fail AuthError.Bad { message: "not signed in; run `login`" } }
     if account.expires_at > now_secs() + 180u64 { return account }
@@ -306,9 +297,7 @@ pub fn fresh_account() -> Account needs {
 }
 
 /// Revokes the session and drops the tokens; the registration is kept unless `forget`.
-pub fn logout(forget: bool) -> bool needs {
-    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc
-} fails { AuthError } {
+pub fn logout(forget: bool) -> bool needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.os.Libc } fails { AuthError } {
     let account = load_account()
     let revoked = true
     if !account.refresh_token.is_empty() {

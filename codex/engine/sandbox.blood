@@ -1,0 +1,610 @@
+// macOS command sandbox, matching `codex sandbox` 0.180.0.
+//
+// The seatbelt policy text below (base, network and preference parts) is ported
+// from OpenAI Codex (https://github.com/openai/codex), Copyright OpenAI,
+// licensed under the Apache License, Version 2.0
+// (https://www.apache.org/licenses/LICENSE-2.0), and taken from the profile the
+// 0.180.0 binary hands to sandbox-exec. Codex notes that parts are inspired by
+// Chrome's sandbox policy. Changes: the codex-daemon rules cover every uid.
+
+pub struct SandboxSpec {
+    /// "read-only", "workspace-write" or "danger-full-access". Anything else is read-only.
+    mode: str
+    cwd: str
+    writable_roots: Vec<str>
+    network: bool
+    exclude_tmpdir: bool
+    exclude_slash_tmp: bool
+    tmpdir: str
+    /// Folders no sandboxed command may read or write: where our sign-in token lives.
+    secret_dirs: Vec<str> = []
+}
+
+struct SandboxRoot {
+    path: str
+    is_file: bool
+    /// Paths this root may not write, with everything under them.
+    excluded: Vec<str>
+    /// Metadata names denied by path even when they do not exist yet.
+    named: Vec<str>
+}
+
+struct SandboxPolicy {
+    /// Codex will not run here (a symlinked writable root, or a quote in a root's path).
+    refused: bool = false
+    roots: Vec<SandboxRoot> = []
+    /// Directories that must not be moved or removed, or protection would move with them.
+    ancestors: Vec<str> = []
+}
+
+priv fn sandbox_add(mut list: Vec<str>, value: str) {
+    if !list.contains(value) { list.push(value.clone()) }
+}
+
+priv fn sandbox_under(dir: str, path: str) -> bool {
+    if path == dir || dir == "/" { return path.starts_with("/") }
+    let prefix = "$dir/"
+    path.starts_with(prefix)
+}
+
+priv fn sandbox_join(dir: str, name: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    std.path.join(dir, name)
+}
+
+/// The parent of an absolute path, by text.
+priv fn sandbox_parent(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 && std.text.byte(path, i - 1u64) != 47u8 { i -= 1u64 }
+    if i <= 1u64 { return "/" }
+    path[0u64..i - 1u64].clone()
+}
+
+/// Case folding as the default macOS volume sees these names (long s is "s").
+priv fn sandbox_fold(text: str) -> str {
+    let plain = text.replace("ſ", "s")
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < plain.len() {
+        let c = std.text.byte(plain, i)
+        out.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// "device:inode" without following a final link, or "" when nothing is there.
+priv fn sandbox_identity(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let dev = st.dev
+        let ino = st.inode
+        "$dev:$ino"
+    } catch {
+        std.sys.IoError { .. } => ""
+    }
+}
+
+/// The name `dir` really stores for `name`: seatbelt matches the on-disk spelling.
+priv fn sandbox_disk_name(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let wanted = sandbox_identity(sandbox_join(dir, name))
+    if wanted.is_empty() { return name.clone() }
+    try {
+        let entries = std.sys.Fs.list(dir)?
+        for entry in entries {
+            if entry.name == name { return name.clone() }
+        }
+        let folded = sandbox_fold(name)
+        for entry in entries {
+            if sandbox_fold(entry.name) == folded && sandbox_identity(sandbox_join(dir, entry.name)) == wanted {
+                return entry.name.clone()
+            }
+        }
+        for entry in entries {
+            if sandbox_identity(sandbox_join(dir, entry.name)) == wanted { return entry.name.clone() }
+        }
+        name.clone()
+    } catch {
+        std.sys.IoError { .. } => name.clone()
+    }
+}
+
+/// Follows every link and `..` as the kernel would (missing tails are kept).
+priv fn sandbox_resolve(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn sandbox_real(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved = sandbox_resolve(path)?
+    let out = "/"
+    for part in std.text.split(resolved, "/") {
+        if part.is_empty() { continue }
+        let name = sandbox_disk_name(out, part)
+        out = sandbox_join(out, name)
+    }
+    .Some(out)
+}
+
+/// The system's own links, which a writable root may go through.
+priv fn sandbox_alias(path: str) -> str {
+    for top in ["/tmp", "/var", "/etc"] {
+        if sandbox_under(top, path) { return "/private$path" }
+    }
+    path.clone()
+}
+
+/// A configured root or TMPDIR, or nothing when it goes through a symlink.
+priv fn sandbox_root_path(cwd: str, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let wanted = sandbox_alias(std.path.normalize(sandbox_join(cwd, raw)))
+    let resolved = sandbox_resolve(wanted)?
+    if sandbox_fold(resolved) != sandbox_fold(wanted) { return .None }
+    sandbox_real(wanted)
+}
+
+/// Where a `.git` pointer file leads (worktrees and submodules).
+priv fn sandbox_gitdir(dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(dot_git)? } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+    let line = text.trim()
+    if !line.starts_with("gitdir:") { return .None }
+    let raw = line[7u64..line.len()].trim()
+    if raw.is_empty() { return .None }
+    let target = sandbox_real(sandbox_join(sandbox_parent(dot_git), raw))?
+    if sandbox_identity(target).is_empty() { return .None }
+    .Some(target)
+}
+
+priv fn sandbox_policy(spec: SandboxSpec) -> SandboxPolicy needs { std.sys.Fs } {
+    if spec.mode != "workspace-write" { return SandboxPolicy {} }
+    let refused = SandboxPolicy { refused: true }
+    if sandbox_real(spec.cwd) is .Some(cwd) {
+        let paths: Vec<str> = [cwd.clone()]
+        for raw in spec.writable_roots {
+            if raw.is_empty() { continue }
+            if sandbox_root_path(cwd, raw) is .Some(path) { sandbox_add(mut paths, path) } else { return refused }
+        }
+        // The first `explicit` roots also get their existing metadata protected.
+        let explicit = paths.len()
+        let every: Vec<str> = paths.slice(0u64, explicit)
+        if !spec.exclude_slash_tmp { every.push("/private/tmp") }
+        if !spec.exclude_tmpdir && !spec.tmpdir.is_empty() {
+            if sandbox_root_path(cwd, spec.tmpdir) is .Some(path) { every.push(path) } else { return refused }
+        }
+
+        let named: Vec<str> = []
+        let protected: Vec<str> = []
+        let own: Vec<Vec<str>> = []
+        let index: u64 = 0u64
+        while index < every.len() {
+            let mine: Vec<str> = []
+            for name in [".git", ".agents", ".codex", ".aws"] {
+                let link = sandbox_join(every[index], name)
+                // A root the caller named is writable even if it is metadata.
+                if !every.contains(link) { sandbox_add(mut named, link) }
+                if index >= explicit { continue }
+                let candidates: Vec<str> = [link.clone()]
+                if name == ".git" {
+                    if sandbox_gitdir(link) is .Some(store) { candidates.push(move store) }
+                }
+                for candidate in candidates {
+                    // Naming the metadata itself as a root opens it. Naming what
+                    // a link leads to does not, so targets are added unfiltered.
+                    if every.contains(candidate) { continue }
+                    sandbox_add(mut mine, candidate)
+                    sandbox_add(mut protected, candidate)
+                    if sandbox_real(candidate) is .Some(target) {
+                        sandbox_add(mut mine, target)
+                        sandbox_add(mut protected, target)
+                    }
+                }
+            }
+            own.push(move mine)
+            index += 1u64
+        }
+
+        // Codex's own profile does not compile when a path regex holds a quote, so
+        // nothing runs there; refusing also keeps paths from ever ending a string.
+        for item in named {
+            if item.contains("\"") { return refused }
+        }
+
+        let policy = SandboxPolicy {}
+        let position: u64 = 0u64
+        while position < every.len() {
+            let path = every[position].clone()
+            let excluded: Vec<str> = []
+            for item in own[position] { sandbox_add(mut excluded, item) }
+            for item in protected {
+                if sandbox_under(path, item) { sandbox_add(mut excluded, item) }
+            }
+            let inside: Vec<str> = []
+            for item in named {
+                if item != path && sandbox_under(path, item) { sandbox_add(mut inside, item) }
+            }
+            let is_file = try { std.sys.Fs.stat(path)?.kind != std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+            policy.roots.push(SandboxRoot { path: move path, is_file, excluded: move excluded, named: move inside })
+            position += 1u64
+        }
+
+        for item in protected {
+            let at = item.clone()
+            while at != "/" {
+                at = sandbox_parent(at)
+                for root in every {
+                    if sandbox_under(root, at) {
+                        sandbox_add(mut policy.ancestors, at)
+                        break
+                    }
+                }
+            }
+        }
+        return policy
+    }
+    refused
+}
+
+/// A path as the body of a seatbelt `#"..."` regex.
+priv fn sandbox_regex(path: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c = std.text.byte(path, i)
+        // $ ( ) * + . ? [ \ ] ^ { | }
+        if c == 36u8 || c == 40u8 || c == 41u8 || c == 42u8 || c == 43u8 || c == 46u8 || c == 63u8 || c == 91u8 || c == 92u8 || c == 93u8 || c == 94u8 || c == 123u8 || c == 124u8 || c == 125u8 {
+            out.push(92u8)
+        }
+        out.push(c)
+        i += 1u64
+    }
+    let body = std.text.from_utf8_lossy(out.view_of())
+    "^$body(/.*)?$$"
+}
+
+const SANDBOX_BASE: str = r##"(version 1)
+
+; inspired by Chrome's sandbox policy:
+; https://source.chromium.org/chromium/chromium/src/+/main:sandbox/policy/mac/common.sb;l=273-319;drc=7b3962fe2e5fc9e2ee58000dc8fbf3429d84d3bd
+; https://source.chromium.org/chromium/chromium/src/+/main:sandbox/policy/mac/renderer.sb;l=64;drc=7b3962fe2e5fc9e2ee58000dc8fbf3429d84d3bd
+
+; start with closed-by-default
+(deny default)
+
+; child processes inherit the policy of their parent
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+
+; process-info
+(allow process-info* (target same-sandbox))
+
+(allow file-write-data
+  (require-all
+    (path "/dev/null")
+    (vnode-type CHARACTER-DEVICE)))
+
+; sysctls permitted.
+(allow sysctl-read
+  (sysctl-name "hw.activecpu")
+  (sysctl-name "hw.busfrequency_compat")
+  (sysctl-name "hw.byteorder")
+  (sysctl-name "hw.cacheconfig")
+  (sysctl-name "hw.cachelinesize_compat")
+  (sysctl-name "hw.cpufamily")
+  (sysctl-name "hw.cpufrequency_compat")
+  (sysctl-name "hw.cputype")
+  (sysctl-name "hw.l1dcachesize_compat")
+  (sysctl-name "hw.l1icachesize_compat")
+  (sysctl-name "hw.l2cachesize_compat")
+  (sysctl-name "hw.l3cachesize_compat")
+  (sysctl-name "hw.logicalcpu_max")
+  (sysctl-name "hw.machine")
+  (sysctl-name "hw.model")
+  (sysctl-name "hw.memsize")
+  (sysctl-name "hw.ncpu")
+  (sysctl-name "hw.nperflevels")
+  ; Chrome locks these CPU feature detection down a bit more tightly,
+  ; but mostly for fingerprinting concerns which isn't an issue for codex.
+  (sysctl-name-prefix "hw.optional.arm.")
+  (sysctl-name-prefix "hw.optional.armv8_")
+  (sysctl-name "hw.packages")
+  (sysctl-name "hw.pagesize_compat")
+  (sysctl-name "hw.pagesize")
+  (sysctl-name "hw.physicalcpu")
+  (sysctl-name "hw.physicalcpu_max")
+  (sysctl-name "hw.logicalcpu")
+  (sysctl-name "hw.cpufrequency")
+  (sysctl-name "hw.tbfrequency_compat")
+  (sysctl-name "hw.vectorunit")
+  (sysctl-name "machdep.cpu.brand_string")
+  (sysctl-name "kern.argmax")
+  (sysctl-name "kern.hostname")
+  (sysctl-name "kern.maxfilesperproc")
+  (sysctl-name "kern.maxproc")
+  (sysctl-name "kern.osproductversion")
+  (sysctl-name "kern.osrelease")
+  (sysctl-name "kern.ostype")
+  (sysctl-name "kern.osvariant_status")
+  (sysctl-name "kern.osversion")
+  (sysctl-name "kern.secure_kernel")
+  ; Python's ProcessPoolExecutor queries this through sysconf(_SC_SEM_NSEMS_MAX).
+  (sysctl-name "kern.sysv.semmns")
+  (sysctl-name "kern.usrstack64")
+  (sysctl-name "kern.version")
+  (sysctl-name "sysctl.proc_cputype")
+  (sysctl-name "vm.loadavg")
+  (sysctl-name-prefix "hw.perflevel")
+  (sysctl-name-prefix "kern.proc.pgrp.")
+  (sysctl-name-prefix "kern.proc.pid.")
+  (sysctl-name-prefix "net.routetable.")
+)
+
+; Allow Java to read some CPU info. This is misclassified as a "write" because
+; userspace passes a memory buffer to the sysctl, but conceptually it is a read.
+(allow sysctl-write
+  (sysctl-name "kern.grade_cputype"))
+
+; IOKit
+(allow iokit-open
+  (iokit-registry-entry-class "RootDomainUserClient")
+)
+
+; needed to look up user info, see https://crbug.com/792228
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+)
+
+; Needed for python multiprocessing on MacOS for the SemLock
+(allow ipc-posix-sem)
+
+; Needed for PyTorch/libomp on macOS to register OpenMP runtimes.
+(allow ipc-posix-shm-read-data
+  ipc-posix-shm-write-create
+  ipc-posix-shm-write-unlink
+  (ipc-posix-name-regex #"^/__KMP_REGISTERED_LIB_[0-9]+$"))
+
+(allow mach-lookup
+  (global-name "com.apple.PowerManagement.control")
+)
+
+; allow openpty()
+(allow pseudo-tty)
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))
+(allow file-read* file-write*
+  (require-all
+    (regex #"^/dev/ttys[0-9]+")
+    (extension "com.apple.sandbox.pty")))
+; PTYs created before entering seatbelt may lack the extension; allow ioctl
+; on those slave ttys so interactive shells detect a TTY and remain functional.
+(allow file-ioctl (regex #"^/dev/ttys[0-9]+"))
+
+; allow read-only file operations
+(allow file-read*)
+"##
+
+const SANDBOX_NETWORK: str = r##"(allow network-outbound)
+(allow network-inbound)
+; when network access is enabled, these policies are added after those in seatbelt_base_policy.sbpl
+; proxy-specific allow rules are injected by codex-core based on environment.
+; Ref https://source.chromium.org/chromium/chromium/src/+/main:sandbox/policy/mac/network.sb;drc=f8f264d5e4e7509c913f4c60c2639d15905a07e4
+
+; allow only safe AF_SYSTEM sockets used for local platform services.
+(allow system-socket
+  (require-all
+    (socket-domain AF_SYSTEM)
+    (socket-protocol 2)
+  )
+)
+
+(allow mach-lookup
+    ; Used by platform helpers that resolve user directory locations.
+    (global-name "com.apple.bsd.dirhelper")
+    (global-name "com.apple.system.opendirectoryd.membership")
+
+    ; Communicate with the security server for TLS certificate information.
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.networkd")
+    (global-name "com.apple.ocspd")
+    (global-name "com.apple.trustd.agent")
+
+    ; Read network configuration.
+    (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+    (global-name "com.apple.SystemConfiguration.configd")
+)
+
+(allow sysctl-read
+  (sysctl-name-regex #"^net.routetable")
+)
+(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))
+
+"##
+
+const SANDBOX_PREFERENCES: str = r##"; Preferences IPC can expose data outside the filesystem read roots.
+; Include this policy only when filesystem reads are unrestricted.
+(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+(allow mach-lookup
+  (global-name "com.apple.cfprefsd.daemon")
+  (global-name "com.apple.cfprefsd.agent")
+  (local-name "com.apple.cfprefsd.agent"))
+(allow user-preference-read)
+
+"##
+
+const SANDBOX_GUARDS: str = r##"(deny file-read* file-write* (regex #"^/private/tmp/codex-daemon-[0-9]+(/.*)?$"))
+(deny network-outbound (remote unix-socket (path-regex #"^/private/tmp/codex-daemon-[0-9]+(/.*)?$")))
+(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal "/private/tmp")))
+(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal "/private")))
+(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal "/")))
+(deny mach-lookup (xpc-service-name-prefix ""))
+"##
+
+/// The full command line that runs `argv` under the sandbox `spec` describes.
+/// A spec Codex would refuse gets a profile under which nothing can start.
+pub fn sandbox_argv(spec: SandboxSpec, argv: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if spec.mode == "danger-full-access" {
+        for arg in argv { out.push(arg.clone()) }
+        return out
+    }
+    let policy = sandbox_policy(spec)
+    let defines: Vec<str> = []
+    let profile = SANDBOX_BASE.clone()
+
+    if policy.refused {
+        profile = "(version 1)\n(deny default)\n; refused: Codex cannot run with these writable roots\n"
+    } else {
+        let writes = ""
+        let unlinks = ""
+        let index: u64 = 0u64
+        while index < policy.roots.len() {
+            let name = "WRITABLE_ROOT_$index"
+            let path = policy.roots[index].path.clone()
+            defines.push("-D$name=$path")
+            let how = if policy.roots[index].is_file { "literal" } else { "subpath" }
+            writes.push("(require-all ($how (param \"$name\")) ")
+            let skip: u64 = 0u64
+            for item in policy.roots[index].excluded {
+                let hole = "${name}_EXCLUDED_$skip"
+                defines.push("-D$hole=$item")
+                writes.push("(require-not (literal (param \"$hole\"))) (require-not (subpath (param \"$hole\"))) ")
+                skip += 1u64
+            }
+            for item in policy.roots[index].named {
+                let pattern = sandbox_regex(item)
+                writes.push("(require-not (regex #\"$pattern\")) ")
+            }
+            writes.push(") ")
+            unlinks.push("(deny file-write-unlink (require-all (literal (param \"$name\")) (vnode-type DIRECTORY)))\n")
+            index += 1u64
+        }
+        if !policy.roots.is_empty() {
+            profile.push("(allow file-write*\n")
+            profile.push(writes)
+            profile.push("\n)\n")
+            profile.push(unlinks)
+        }
+        if spec.network { profile.push(SANDBOX_NETWORK) }
+        profile.push("\n")
+        profile.push(SANDBOX_PREFERENCES)
+        profile.push(SANDBOX_GUARDS)
+        let number: u64 = 0u64
+        for path in policy.ancestors {
+            let name = "PROTECTED_ANCESTOR_$number"
+            defines.push("-D$name=$path")
+            profile.push("(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal (param \"$name\"))))\n")
+            number += 1u64
+        }
+        let secret: u64 = 0u64
+        for dir in spec.secret_dirs {
+            if sandbox_real(dir) is .Some(real) {
+                let name = "SECRET_$secret"
+                defines.push("-D$name=$real")
+                profile.push("(deny file-read* file-write* (subpath (param \"$name\")))\n")
+                profile.push("(deny file-write-unlink (require-all (literal (param \"$name\")) (vnode-type DIRECTORY)))\n")
+                secret += 1u64
+            }
+        }
+        profile.push("(deny system-fcntl (fcntl-command 80 110))\n(deny file-ioctl (ioctl-command 2147578994))\n")
+    }
+
+    out.push("/usr/bin/sandbox-exec")
+    out.push("-p")
+    out.push(move profile)
+    for item in defines { out.push(item.clone()) }
+    out.push("--")
+    for arg in argv { out.push(arg.clone()) }
+    out
+}
+
+priv fn sandbox_hits(item: str, folded: str, seen: [str]) -> bool needs { std.sys.Fs } {
+    if sandbox_under(sandbox_fold(item), folded) { return true }
+    let id = sandbox_identity(item)
+    if id.is_empty() { return false }
+    for other in seen {
+        if other == id { return true }
+    }
+    false
+}
+
+/// Whether the profile would let a write to this already resolved path through.
+priv fn sandbox_covers(policy: SandboxPolicy, path: str) -> bool needs { std.sys.Fs } {
+    // Identities of the path and its parents, to catch other spellings of a protected entry.
+    let seen: Vec<str> = []
+    let at = path.clone()
+    while true {
+        let id = sandbox_identity(at)
+        if !id.is_empty() { seen.push(move id) }
+        if at == "/" { break }
+        at = sandbox_parent(at)
+    }
+    let folded = sandbox_fold(path)
+    for root in policy.roots {
+        let inside = if root.is_file { path == root.path } else { sandbox_under(root.path, path) }
+        if !inside { continue }
+        let denied = false
+        for item in root.excluded {
+            if sandbox_hits(item, folded, seen.view_of()) { denied = true }
+        }
+        for item in root.named {
+            if sandbox_hits(item, folded, seen.view_of()) { denied = true }
+        }
+        if !denied { return true }
+    }
+    false
+}
+
+/// The same decision for an in-process edit. A relative path is taken from
+/// `spec.cwd`. Both the file a link leads to and the link's own place must be
+/// writable, so neither writing through it nor replacing or removing it escapes.
+pub fn sandbox_allows_write(spec: SandboxSpec, path: str) -> bool needs { std.sys.Fs } {
+    if spec.mode == "danger-full-access" { return true }
+    if path.is_empty() { return false }
+    let policy = sandbox_policy(spec)
+    if policy.refused || policy.roots.is_empty() { return false }
+    let full = sandbox_join(policy.roots[0u64].path, path)
+    if sandbox_real(full) is .Some(target) {
+        for dir in spec.secret_dirs {
+            if sandbox_real(dir) is .Some(real) {
+                if sandbox_under(sandbox_fold(real), sandbox_fold(target)) { return false }
+            }
+        }
+        if !sandbox_covers(policy, target) { return false }
+    } else {
+        return false
+    }
+    let end = full.len()
+    while end > 1u64 && std.text.byte(full, end - 1u64) == 47u8 { end -= 1u64 }
+    let trimmed = full[0u64..end].clone()
+    let parent = sandbox_parent(trimmed)
+    let skip = if parent == "/" { 1u64 } else { parent.len() + 1u64 }
+    if skip > trimmed.len() { return true }
+    let leaf = trimmed[skip..trimmed.len()].clone()
+    if leaf == "." || leaf == ".." { return true }
+    if sandbox_real(parent) is .Some(folder) {
+        let name = sandbox_disk_name(folder, leaf)
+        return sandbox_covers(policy, sandbox_join(folder, name))
+    }
+    false
+}
+
+/// Codex's rule for blaming a failed command on the sandbox (macOS: the output
+/// names a denial; an exit code alone never does).
+pub fn sandbox_looks_denied(exit_code: i64, output: str) -> bool {
+    if exit_code == 0i64 { return false }
+    let text = sandbox_fold(output)
+    for word in ["operation not permitted", "permission denied", "read-only file system", "seccomp", "sandbox", "landlock", "failed to write file"] {
+        if text.contains(word) { return true }
+    }
+    false
+}
+
+test "sandbox denial words" {
+    assert sandbox_looks_denied(1i64, "cp: x: Operation not permitted")
+    assert !sandbox_looks_denied(0i64, "operation not permitted")
+    assert !sandbox_looks_denied(127i64, "command not found")
+}
+
+test "sandbox regex escaping" {
+    assert sandbox_regex("/a.b/(c)") == "^/a\\.b/\\(c\\)(/.*)?$$"
+}

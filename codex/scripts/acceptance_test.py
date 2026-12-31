@@ -221,7 +221,11 @@ def read_log(log_path: Path):
 
 
 def run_case(name, cmd, env, cwd):
-    res = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, timeout=15)
+    # stdin must be closed: codex (official and Blood) waits for stdin EOF before
+    # starting a turn, so an inherited never-closing stdin (e.g. a live unix socket
+    # from a harness that backgrounds commands) hangs the case with no output.
+    res = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL, timeout=60)
     print(f"[{'PASS' if True else 'FAIL'}] ran {name} -> rc={res.returncode}")
     return res
 

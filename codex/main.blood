@@ -369,7 +369,12 @@ pub fn main() -> u8 {
     } {
         let raw = std.os.args()
         let here = process_cwd()
-        match parse_args(raw.view_of()) {
+        let chosen = with_engine(raw.view_of())
+        if chosen.is_empty() && !raw.is_empty() {
+            std.sys.Stdio.eprintln("Error: --engine takes `codex` (the official program) or `blood` (our own engine, built in engine/).")
+            return 2u8
+        }
+        match parse_args(chosen.view_of()) {
             Parsed.Bad { message } => {
                 std.sys.Stdio.eprintln("Error: $message")
                 2u8
@@ -383,6 +388,33 @@ pub fn main() -> u8 {
             Parsed.Ours { args, codex_opts, images } => run_ours(args, codex_opts, images, here),
         }
     }
+}
+
+/// `--engine blood` (or BLOOD_CODEX_ENGINE=blood) runs our own engine instead of the
+/// official program, by naming it as `--codex-bin`. Empty result: the request was wrong.
+priv fn with_engine(raw: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let engine = std.sys.Env.var_non_empty("BLOOD_CODEX_ENGINE") ?? ""
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == "--engine" && i + 1u64 < raw.len() {
+            engine = raw[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        out.push(raw[i].clone())
+        i += 1u64
+    }
+    if engine.is_empty() || engine == "codex" { return out }
+    if engine != "blood" { return [] }
+    let own = std.os.self_path() catch { _ => return [] }
+    let parts = std.text.split(own, "/")
+    let dir = std.text.join(parts.view_of()[0u64..parts.len() - 1u64].to_vec(), "/")
+    let path = "$dir/engine/blood-engine"
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let full: Vec<str> = ["--codex-bin", path]
+    for a in out { full.push(a.clone()) }
+    full
 }
 
 priv fn codex_path(flag: str, here: str) -> str needs { std.sys.Env } {

@@ -1,0 +1,262 @@
+// Threads, the shared board between the server and its workers, and saved sessions.
+
+pub struct Tokens {
+    input: u64 = 0u64
+    cached: u64 = 0u64
+    output: u64 = 0u64
+    reasoning: u64 = 0u64
+    total: u64 = 0u64
+}
+
+/// A command still running after its tool call returned.
+pub struct Running {
+    proc: ExecProc
+    item_id: str = ""
+    shown: str = ""
+    collected: Vec<u8> = []
+    started_ms: u64 = 0u64
+}
+
+pub struct Thread {
+    id: str = ""
+    cwd: str = ""
+    model: str = ""
+    provider: str = "openai"
+    base_url: str = ""
+    env_key: str = ""
+    effort: str = ""
+    summary: str = ""
+    approval: str = "on-request"
+    sandbox: str = "read-only"
+    writable_roots: Vec<str> = []
+    network: bool = false
+    collaboration: str = "default"
+    developer_instructions: str = ""
+    base_instructions: str = ""
+    history: Vec<str> = []
+    turns: Vec<str> = []
+    name: str = ""
+    preview: str = ""
+    created_at: u64 = 0u64
+    updated_at: u64 = 0u64
+    archived: bool = false
+    ephemeral: bool = false
+    forked_from: str = ""
+    parent: str = ""
+    goal: str = ""
+    goal_status: str = ""
+    goal_budget: u64 = 0u64
+    goal_used: u64 = 0u64
+    goal_started: u64 = 0u64
+    approved: Vec<str> = []
+    prefixes: Vec<str> = []
+    tokens: Tokens
+    last_tokens: Tokens
+    running: Vec<Running> = []
+    next_proc: u64 = 1000u64
+    context_key: str = ""
+    profile: str = ""
+    overrides: Vec<str> = []
+    sessions_note: str = ""
+    hooks_started: bool = false
+}
+
+pub struct Job {
+    kind: str // "turn" | "compact" | "shell"
+    turn_id: str
+    input: str = "[]" // app-server input array
+    extra: str = ""
+    thread: Thread
+}
+
+pub enum Msg {
+    Line { text: str }
+    Eof,
+    Finished { thread: Thread }
+}
+
+pub struct McpJob {
+    key: str
+    kind: str // "start" | "call" | "resource" | "stop"
+    name: str = ""
+    args: str = ""
+    server: str = ""
+}
+
+pub struct Board {
+    interrupts: Vec<str> = []
+    steers: Vec<(str, str)> = [] // (turn id, input json)
+    replies: Vec<(str, str)> = [] // (key, json)
+    next_request: u64 = 0u64
+    mcp_states: str = "[]"
+    mcp_specs: Vec<str> = []
+    partial: Vec<(str, str)> = [] // (turn id, finished output item)
+    mcp_readonly: Vec<str> = []
+    mcp_ready: bool = false
+}
+
+pub struct Bus {
+    out: std.sync.Channel<str>
+    inbox: std.sync.Channel<Msg>
+    jobs: std.sync.Channel<Job>
+    mcp: std.sync.Channel<McpJob>
+    board: std.sync.Mutex<Board>
+}
+
+pub fn emit_raw(bus: Bus, line: str) {
+    let sent = bus.out.try_send(line.clone())
+}
+
+pub fn emit(bus: Bus, method: str, params: str) needs { std.sys.Clock } {
+    let now = now_ms()
+    emit_raw(bus, jo([("method", js(method)), ("params", params.clone()), ("emittedAtMs", jn(now))]))
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    (t.ns / 1_000_000).to_u64()
+}
+
+pub fn interrupted(bus: Bus, turn_id: str) -> bool {
+    bus.board.with { mut b => b.interrupts.contains(turn_id.clone()) }
+}
+
+pub fn post_reply(bus: Bus, key: str, value: str) {
+    bus.board.with { mut b => { b.replies.push((key.clone(), value.clone())); } }
+}
+
+priv fn take_reply(mut board: Board, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    let keep: Vec<(str, str)> = []
+    for (k, v) in board.replies {
+        if k == key && found.is_none() { found = .Some(v.clone()) } else { keep.push((k.clone(), v.clone())) }
+    }
+    board.replies = keep
+    found
+}
+
+pub fn nap(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch { std.tasks.Cancelled { .. } => false }
+}
+
+/// Waits for the answer to `key`; "" when the turn is interrupted first.
+pub fn wait_reply(bus: Bus, key: str, turn_id: str) -> str needs { std.tasks.Tasks } {
+    while true {
+        let found = bus.board.with { mut b => take_reply(mut b, key) }
+        if found is .Some(value) { return value.clone() }
+        if interrupted(bus, turn_id) { break }
+        if !nap(10u64) { break }
+    }
+    ""
+}
+
+pub fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let ms = now_ms()
+    let random = std.sys.Random.bytes(10u64) catch { _ => Vec.filled<u8>(10u64, 7u8) }
+    let raw: Vec<u8> = []
+    for shift in 0..6u64 {
+        let s = ((5u64 - shift) * 8u64).to_u32()
+        raw.push(((ms >> s) & 255u64).to_u8())
+    }
+    for b in random { raw.push(b) }
+    let hex = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0..16u64 {
+        let b = raw[i]
+        if i == 6u64 { b = (b & 15u8) | 112u8 }
+        if i == 8u64 { b = (b & 63u8) | 128u8 }
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push(45u8) }
+        out.push(std.text.byte(hex, (b >> 4u8).to_u64()))
+        out.push(std.text.byte(hex, (b & 15u8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn sessions_dir() -> str needs { ExecSys } {
+    let dir = config_dir()
+    "$dir/sessions"
+}
+
+pub fn session_path(id: str) -> str needs { ExecSys } {
+    let dir = sessions_dir()
+    "$dir/$id.json"
+}
+
+priv fn tokens_json(t: Tokens) -> str {
+    jo([("input", jn(t.input)), ("cached", jn(t.cached)), ("output", jn(t.output)), ("reasoning", jn(t.reasoning)), ("total", jn(t.total))])
+}
+
+priv fn tokens_from(v: std.json.Value) -> Tokens {
+    Tokens { input: json_u64(v, "input"), cached: json_u64(v, "cached"), output: json_u64(v, "output"), reasoning: json_u64(v, "reasoning"), total: json_u64(v, "total") }
+}
+
+pub fn save_thread(t: Thread) needs { ExecSys, std.sys.Fs } {
+    if t.ephemeral || !t.parent.is_empty() { return }
+    let dir = sessions_dir()
+    std.sys.Fs.make_dir_all(dir) catch { _ => return }
+    let turns = ja(t.turns.view_of())
+    let history = ja(t.history.view_of())
+    let text = jo([
+        ("id", js(t.id)), ("cwd", js(t.cwd)), ("model", js(t.model)), ("provider", js(t.provider)),
+        ("base_url", js(t.base_url)), ("env_key", js(t.env_key)), ("effort", js(t.effort)), ("summary", js(t.summary)),
+        ("approval", js(t.approval)), ("sandbox", js(t.sandbox)), ("writable_roots", jstrs(t.writable_roots.view_of())),
+        ("network", jb(t.network)), ("collaboration", js(t.collaboration)), ("developer_instructions", js(t.developer_instructions)),
+        ("base_instructions", js(t.base_instructions)), ("name", js(t.name)), ("preview", js(t.preview)),
+        ("created_at", jn(t.created_at)), ("updated_at", jn(t.updated_at)), ("archived", jb(t.archived)),
+        ("forked_from", js(t.forked_from)), ("goal", js(t.goal)), ("goal_status", js(t.goal_status)),
+        ("goal_budget", jn(t.goal_budget)), ("goal_used", jn(t.goal_used)), ("goal_started", jn(t.goal_started)),
+        ("tokens", tokens_json(t.tokens)), ("last_tokens", tokens_json(t.last_tokens)), ("context_key", js(t.context_key)),
+        ("profile", js(t.profile)), ("overrides", jstrs(t.overrides.view_of())),
+        ("turns", turns), ("history", history),
+    ])
+    let target = session_path(t.id)
+    let temp = "$target.tmp"
+    std.sys.write_text(temp, text) catch { _ => return }
+    std.sys.Fs.rename(temp, target) catch { _ => return }
+}
+
+pub fn raw_items(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_items(json_field(v, key)) { out.push(item.encode()) }
+    out
+}
+
+pub fn str_items(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_items(json_field(v, key)) {
+        if item.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub fn load_thread(id: str) -> Option<Thread> needs { ExecSys, std.sys.Fs } {
+    if id.is_empty() || id.contains("/") || id.contains("..") { return .None }
+    let text = std.sys.Fs.read_text(session_path(id)) catch { _ => return .None }
+    let v = json_value(text)
+    if json_str(v, "id") != id { return .None }
+    .Some(Thread {
+        id: id.clone(), cwd: json_str(v, "cwd"), model: json_str(v, "model"), provider: json_str(v, "provider"),
+        base_url: json_str(v, "base_url"), env_key: json_str(v, "env_key"), effort: json_str(v, "effort"), summary: json_str(v, "summary"),
+        approval: json_str(v, "approval"), sandbox: json_str(v, "sandbox"), writable_roots: str_items(v, "writable_roots"),
+        network: json_bool(v, "network", false), collaboration: json_str(v, "collaboration"),
+        developer_instructions: json_str(v, "developer_instructions"), base_instructions: json_str(v, "base_instructions"),
+        name: json_str(v, "name"), preview: json_str(v, "preview"), created_at: json_u64(v, "created_at"), updated_at: json_u64(v, "updated_at"),
+        archived: json_bool(v, "archived", false), forked_from: json_str(v, "forked_from"), goal: json_str(v, "goal"),
+        goal_status: json_str(v, "goal_status"), goal_budget: json_u64(v, "goal_budget"), goal_used: json_u64(v, "goal_used"),
+        goal_started: json_u64(v, "goal_started"), tokens: tokens_from(json_field(v, "tokens")), last_tokens: tokens_from(json_field(v, "last_tokens")),
+        context_key: json_str(v, "context_key"), profile: json_str(v, "profile"), overrides: str_items(v, "overrides"),
+        turns: raw_items(v, "turns"), history: raw_items(v, "history"),
+    })
+}
+
+pub fn saved_thread_ids() -> Vec<str> needs { ExecSys, std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(sessions_dir()) catch { _ => return out }
+    for entry in entries {
+        let name = entry.name.clone()
+        if name.ends_with(".json") { out.push(name[0u64..name.len() - 5u64].clone()) }
+    }
+    out
+}

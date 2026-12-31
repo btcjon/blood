@@ -1,0 +1,85 @@
+// Small JSON builders: values are already-encoded strings.
+
+pub fn jo(fields: [(str, str)]) -> str {
+    let out = "{"
+    for (key, value) in fields {
+        if out.len() > 1u64 { out.push(",") }
+        out.push(quote(key))
+        out.push(":")
+        out.push(value)
+    }
+    out.push("}")
+    out
+}
+
+pub fn ja(items: [str]) -> str {
+    let out = "["
+    for item in items {
+        if out.len() > 1u64 { out.push(",") }
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+pub fn js(text: str) -> str { quote(text) }
+
+pub fn jn(n: u64) -> str { "$n" }
+
+pub fn ji(n: i64) -> str { "$n" }
+
+pub fn jb(value: bool) -> str { if value { "true" } else { "false" } }
+
+pub fn js_or_null(text: str) -> str { if text.is_empty() { "null" } else { quote(text) } }
+
+pub fn jstrs(items: [str]) -> str {
+    let out: Vec<str> = []
+    for item in items { out.push(quote(item)) }
+    ja(out.view_of())
+}
+
+pub fn json_value(text: str) -> std.json.Value {
+    parse_json(text) catch { _ => std.json.Value.Null }
+}
+
+pub fn json_field(object: std.json.Value, key: str) -> std.json.Value {
+    try { object.get(key)? } catch { std.NotFound { .. } => std.json.Value.Null }
+}
+
+pub fn json_keys(object: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if object is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys[i].clone()) }
+    }
+    out
+}
+
+pub fn json_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0u64
+    while true {
+        let item: Option<std.json.Value> = try { .Some(value.at(i)?) } catch { std.NotFound { .. } => .None }
+        match item {
+            .Some(found) => out.push(found),
+            .None => break,
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn json_bool(object: std.json.Value, key: str, fallback: bool) -> bool {
+    if object.get_view(key) is .Some(value) {
+        let raw = value.encode()
+        if raw == "true" { return true }
+        if raw == "false" { return false }
+    }
+    fallback
+}
+
+pub fn b64_encode(data: [u8]) -> str {
+    let url = b64url_encode(data)
+    let text = url.replace("-", "+").replace("_", "/")
+    while text.len() % 4u64 != 0u64 { text.push("=") }
+    text
+}

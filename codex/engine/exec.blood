@@ -1,0 +1,125 @@
+// Commands run by the model: one process group each, pipe or pseudo-terminal.
+
+pub shareable extern service ExecSys {
+    fn bx_spawn(argv_flat: [u8], cwd: [u8], env_flat: [u8], tty: i32, @ptr mut out_fds: [i32]) -> i64 = "bx_spawn"
+    fn bx_read(fd: i32, mut buf: [u8], timeout_ms: i32) -> i64 = "bx_read"
+    fn bx_write(fd: i32, buf: [u8]) -> i32 = "bx_write"
+    fn bx_close(fd: i32) -> i32 = "bx_close"
+    fn bx_exit(pid: i64) -> i32 = "bx_exit"
+    fn bx_kill(pid: i64, sig: i32) = "bx_kill"
+    fn bx_isatty(fd: i32) -> i32 = "bx_isatty"
+    fn bx_getcwd(mut buf: [u8]) -> i64 = "bx_getcwd"
+    fn bx_getenv(name: [u8], mut buf: [u8]) -> i64 = "bx_getenv"
+    fn bx_exec(argv_flat: [u8]) -> i32 = "bx_exec"
+}
+
+pub struct ExecProc {
+    id: u64 = 0u64
+    pid: i64 = 0
+    input: i32 = -1i32
+    output: i32 = -1i32
+    command: str = ""
+    cwd: str = ""
+    tty: bool = false
+}
+
+pub struct ExecRead {
+    text: str
+    ended: bool
+}
+
+priv fn nul_join(items: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in items {
+        let bytes = std.bytes.of_str(item)
+        for b in bytes { out.push(b) }
+        out.push(0u8)
+    }
+    out
+}
+
+pub struct ExecStart {
+    ok: bool
+    error: i64
+    proc: ExecProc
+}
+
+pub fn exec_spawn(argv: [str], cwd: str, env: [str], tty: bool) -> ExecStart needs { ExecSys } {
+    let flat = nul_join(argv)
+    let envs = nul_join(env)
+    let dir = std.bytes.of_str(cwd)
+    let fds: Vec<i32> = [-1i32, -1i32]
+    let pid = ExecSys.bx_spawn(flat.view_of(), dir.view_of(), envs.view_of(), if tty { 1i32 } else { 0i32 }, mut fds.slice_mut(0u64, 2u64))
+    if pid < 0 { return ExecStart { ok: false, error: 0 - pid, proc: ExecProc {} } }
+    ExecStart { ok: true, error: 0, proc: ExecProc { pid: pid, input: fds[0u64], output: fds[1u64], tty: tty } }
+}
+
+/// Becomes another program, keeping the terminal. Returns only if that failed.
+pub fn exec_replace(argv: [str]) -> i32 needs { ExecSys } {
+    let flat = nul_join(argv)
+    0i32 - ExecSys.bx_exec(flat.view_of())
+}
+
+/// Whatever is ready within `timeout_ms`. `ended` means the output is closed.
+pub fn exec_read(proc: ExecProc, mut into: Vec<u8>, timeout_ms: i32) -> bool needs { ExecSys } {
+    let chunk: Vec<u8> = Vec.filled<u8>(16384u64, 0u8)
+    let n = ExecSys.bx_read(proc.output, mut chunk.slice_mut(0u64, 16384u64), timeout_ms)
+    if n < 0 { return true }
+    let count = n.to_u64()
+    for i in 0..count {
+        // Keep the newest output when a command floods.
+        into.push(chunk[i])
+    }
+    false
+}
+
+pub fn exec_write(proc: ExecProc, text: str) -> bool needs { ExecSys } {
+    if proc.input < 0i32 { return false }
+    let bytes = std.bytes.of_str(text)
+    ExecSys.bx_write(proc.input, bytes.view_of()) == 0i32
+}
+
+/// -1000 while running.
+pub fn exec_exit(proc: ExecProc) -> i32 needs { ExecSys } {
+    ExecSys.bx_exit(proc.pid)
+}
+
+pub fn exec_close(proc: ExecProc) needs { ExecSys } {
+    let a = ExecSys.bx_close(proc.input)
+    let b = ExecSys.bx_close(proc.output)
+}
+
+pub fn exec_kill(proc: ExecProc) needs { ExecSys } {
+    ExecSys.bx_kill(proc.pid, 9i32)
+}
+
+/// The variable's value, unless it is unset or empty. Read through our own service
+/// because `std.sys.Env` cannot cross into worker threads.
+pub fn env_var(name: str) -> Option<str> needs { ExecSys } {
+    let key = std.bytes.of_str(name)
+    let buf: Vec<u8> = Vec.filled<u8>(32768u64, 0u8)
+    let n = ExecSys.bx_getenv(key.view_of(), mut buf.slice_mut(0u64, 32768u64))
+    if n <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0u64..n.to_u64()]))
+}
+
+/// A child we both write to and read from.
+pub fn exec_pipe(argv: [str], cwd: str) -> ExecStart needs { ExecSys } {
+    let flat = nul_join(argv)
+    let envs: Vec<u8> = []
+    let dir = std.bytes.of_str(cwd)
+    let fds: Vec<i32> = [-1i32, -1i32]
+    let pid = ExecSys.bx_spawn(flat.view_of(), dir.view_of(), envs.view_of(), 2i32, mut fds.slice_mut(0u64, 2u64))
+    if pid < 0 { return ExecStart { ok: false, error: 0 - pid, proc: ExecProc {} } }
+    ExecStart { ok: true, error: 0, proc: ExecProc { pid: pid, input: fds[0u64], output: fds[1u64] } }
+}
+
+pub fn is_terminal(fd: i32) -> bool needs { ExecSys } { ExecSys.bx_isatty(fd) == 1i32 }
+
+/// Where this process is. `$PWD` is not enough: a parent may start us elsewhere.
+pub fn process_cwd() -> str needs { ExecSys } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let n = ExecSys.bx_getcwd(mut buf.slice_mut(0u64, 4096u64))
+    if n <= 0 { return "." }
+    std.text.from_utf8_lossy(buf.view_of()[0u64..n.to_u64()])
+}

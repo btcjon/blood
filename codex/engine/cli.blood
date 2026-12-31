@@ -1,0 +1,487 @@
+// The command line that is not the app server: `exec`, `login status`, `features list`, `mcp list`.
+
+pub struct ExecOptions {
+    json: bool = false
+    skip_git_check: bool = false
+    cwd: str = ""
+    sandbox: str = ""
+    model: str = ""
+    effort: str = ""
+    resume: bool = false
+    fork: bool = false
+    last: bool = false
+    resume_id: str = ""
+    review: str = "" // review target as JSON
+    prompt: str = ""
+    images: Vec<str> = []
+    child: Vec<str> = [] // options handed to the app server
+    profile: str = ""
+    error: str = ""
+}
+
+pub fn parse_exec(args: [str]) -> ExecOptions {
+    let o = ExecOptions {}
+    let words: Vec<str> = []
+    let roots: Vec<str> = []
+    let i: u64 = 0u64
+    let options_over = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        let value = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        i += 1u64
+        if options_over || arg == "-" || !arg.starts_with("-") {
+            if (arg == "resume" || arg == "fork") && words.is_empty() && !o.resume && o.review.is_empty() {
+                o.resume = true
+                o.fork = arg == "fork"
+            } else if arg == "review" && words.is_empty() && !o.resume && o.review.is_empty() {
+                o.review = jo([("type", js("uncommittedChanges"))])
+            } else {
+                words.push(arg)
+            }
+            continue
+        }
+        if arg == "--" {
+            options_over = true
+        } else if arg == "--json" {
+            o.json = true
+        } else if arg == "--skip-git-repo-check" {
+            o.skip_git_check = true
+        } else if arg == "--last" {
+            o.last = true
+        } else if arg == "--uncommitted" {
+            o.review = jo([("type", js("uncommittedChanges"))])
+        } else if arg == "--base" {
+            o.review = jo([("type", js("baseBranch")), ("branch", js(value))])
+            i += 1u64
+        } else if arg == "--commit" {
+            o.review = jo([("type", js("commit")), ("sha", js(value))])
+            i += 1u64
+        } else if arg == "-C" || arg == "--cd" {
+            o.cwd = value
+            i += 1u64
+        } else if arg == "-s" || arg == "--sandbox" {
+            o.sandbox = value
+            i += 1u64
+        } else if arg == "-m" || arg == "--model" {
+            o.model = value
+            i += 1u64
+        } else if arg == "--effort" {
+            o.effort = value
+            i += 1u64
+        } else if arg == "-c" || arg == "--config" {
+            o.child.push("-c")
+            o.child.push(value)
+            i += 1u64
+        } else if arg == "--enable" || arg == "--disable" {
+            o.child.push(arg)
+            o.child.push(value)
+            i += 1u64
+        } else if arg == "-p" || arg == "--profile" {
+            o.profile = value.clone()
+            o.child.push("--profile")
+            o.child.push(value)
+            i += 1u64
+        } else if arg == "--add-dir" {
+            roots.push(value)
+            i += 1u64
+        } else if arg == "--search" {
+            o.child.push("-c")
+            o.child.push("web_search=\"live\"")
+        } else if arg == "-i" || arg == "--image" {
+            o.images.push(value)
+            i += 1u64
+        } else if arg.starts_with("--image=") {
+            o.images.push(arg[8u64..arg.len()].clone())
+        } else {
+            o.error = "unexpected argument '$arg'"
+        }
+    }
+    if !roots.is_empty() {
+        let listed = jstrs(roots.view_of())
+        o.child.push("-c")
+        o.child.push("sandbox_workspace_write.writable_roots=$listed")
+    }
+    let first: u64 = 0u64
+    if o.resume && !o.last && !words.is_empty() {
+        o.resume_id = words[0u64].clone()
+        first = 1u64
+    }
+    if words.len() > first { o.prompt = std.text.join(words.view_of()[first..words.len()].to_vec(), " ") }
+    o
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let all: Vec<u8> = []
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        for b in chunk.view_of() { all.push(b) }
+    }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+priv fn in_git_repo(dir: str) -> bool needs { std.sys.Fs } {
+    let at = dir.clone()
+    while at.len() > 1u64 {
+        if std.sys.Fs.exists("$at/.git") catch { _ => false } { return true }
+        let parts = std.text.split(at, "/")
+        at = std.text.join(parts.view_of()[0u64..parts.len() - 1u64].to_vec(), "/")
+    }
+    false
+}
+
+struct Client {
+    proc: ExecProc
+    pending: Vec<u8> = []
+    next: u64 = 1u64
+    closed: bool = false
+}
+
+priv fn send(c: Client, line: str) needs { ExecSys } {
+    let ok = exec_write(c.proc, "$line\n")
+}
+
+priv fn request(mut c: Client, method: str, params: str) -> u64 needs { ExecSys } {
+    let id = c.next
+    c.next += 1u64
+    send(c, jo([("id", jn(id)), ("method", js(method)), ("params", params.clone())]))
+    id
+}
+
+/// The next message from the server; Null once it has gone.
+priv fn receive(mut c: Client) -> std.json.Value needs { ExecSys } {
+    while true {
+        let cut: Option<u64> = .None
+        for i in 0..c.pending.len() {
+            if c.pending[i] == 10u8 {
+                cut = .Some(i)
+                break
+            }
+        }
+        if cut is .Some(at) {
+            let line = std.text.from_utf8_lossy(c.pending.view_of()[0u64..at])
+            let rest: Vec<u8> = []
+            for i in (at + 1u64)..c.pending.len() { rest.push(c.pending[i]) }
+            c.pending = rest
+            if !line.starts_with("{") { continue }
+            return json_value(line)
+        }
+        if c.closed { break }
+        c.closed = exec_read(c.proc, mut c.pending, 200i32)
+    }
+    std.json.Value.Null
+}
+
+priv fn reply_to(mut c: Client, id: u64) -> std.json.Value needs { ExecSys } {
+    while true {
+        let message = receive(mut c)
+        if message is .Null { break }
+        if json_u64(message, "id") == id && message.get_view("method").is_none() { return message }
+    }
+    std.json.Value.Null
+}
+
+priv fn snake_status(status: str) -> str {
+    if status == "inProgress" { "in_progress" } else { status.clone() }
+}
+
+/// An app-server item in `codex exec --json` form; "" for items exec does not report.
+priv fn exec_item(item: std.json.Value, id: str) -> str {
+    let kind = json_str(item, "type")
+    let status = snake_status(json_str(item, "status"))
+    let fields: Vec<(str, str)> = [("id", js(id))]
+    if kind == "agentMessage" {
+        fields.push(("type", js("agent_message")))
+        fields.push(("text", js(shown_answer(item))))
+    } else if kind == "reasoning" {
+        let summary = str_items(item, "summary")
+        if summary.is_empty() { return "" }
+        fields.push(("type", js("reasoning")))
+        fields.push(("text", js(std.text.join(summary, "\n"))))
+    } else if kind == "commandExecution" {
+        let exit = json_field(item, "exitCode").encode()
+        fields.push(("type", js("command_execution")))
+        fields.push(("command", js(json_str(item, "command"))))
+        fields.push(("aggregated_output", js(json_str(item, "aggregatedOutput"))))
+        fields.push(("exit_code", exit))
+        fields.push(("status", js(status)))
+    } else if kind == "fileChange" {
+        let changes: Vec<str> = []
+        for change in json_items(json_field(item, "changes")) {
+            changes.push(jo([("path", js(json_str(change, "path"))), ("kind", js(json_str(json_field(change, "kind"), "type")))]))
+        }
+        fields.push(("type", js("file_change")))
+        fields.push(("changes", ja(changes.view_of())))
+        fields.push(("status", js(status)))
+    } else if kind == "mcpToolCall" {
+        fields.push(("type", js("mcp_tool_call")))
+        fields.push(("server", js(json_str(item, "server"))))
+        fields.push(("tool", js(json_str(item, "tool"))))
+        fields.push(("arguments", json_field(item, "arguments").encode()))
+        fields.push(("result", json_field(item, "result").encode()))
+        fields.push(("error", json_field(item, "error").encode()))
+        fields.push(("status", js(status)))
+    } else {
+        return ""
+    }
+    jo(fields.view_of())
+}
+
+/// Runs one turn without a screen. Approval requests are refused, as `codex exec` does.
+pub fn run_exec(args: [str]) -> u8 needs { ExecSys, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let o = parse_exec(args)
+    if !o.error.is_empty() {
+        std.sys.Stdio.eprintln("error: ${o.error}")
+        return 2u8
+    }
+    let cwd = if o.cwd.is_empty() { process_cwd() } else { o.cwd.clone() }
+    let missing = !o.cwd.is_empty() && !(std.sys.Fs.exists(o.cwd) catch { _ => false })
+    if missing {
+        std.sys.Stdio.eprintln("error: no such directory: ${o.cwd}")
+        return 1u8
+    }
+    let failed = cfg_check(cwd, o.profile, [])
+    if !failed.is_empty() {
+        std.sys.Stdio.eprintln("Error: $failed")
+        return 1u8
+    }
+    let config = cfg_load(cwd, o.profile, [])
+    let trusted = config.trusted_projects.contains(cwd.clone())
+    if !o.skip_git_check && !trusted && !in_git_repo(cwd) {
+        std.sys.Stdio.eprintln("Not inside a trusted directory and --skip-git-repo-check was not specified.")
+        return 1u8
+    }
+    let prompt = o.prompt.clone()
+    let piped = !is_terminal(0i32)
+    if prompt == "-" || (prompt.is_empty() && piped) {
+        prompt = read_stdin()
+    } else if piped {
+        let extra = read_stdin()
+        if !std.text.trim(extra).is_empty() {
+            let gap = if extra.ends_with("\n") { "" } else { "\n" }
+            prompt = "$prompt\n\n<stdin>\n$extra$gap</stdin>"
+        }
+    }
+    if std.text.trim(prompt).is_empty() && o.review.is_empty() {
+        std.sys.Stdio.eprintln("No prompt provided via stdin.")
+        return 1u8
+    }
+    let self_bin = std.sys.Process.self_path() catch { _ => "blood-engine" }
+    let argv: Vec<str> = [self_bin, "app-server"]
+    for a in o.child { argv.push(a.clone()) }
+    let started = exec_pipe(argv.view_of(), cwd)
+    if !started.ok {
+        std.sys.Stdio.eprintln("Error: could not start the app server")
+        return 1u8
+    }
+    let c = Client { proc: started.proc.clone() }
+    let code = drive(mut c, o, cwd, prompt)
+    exec_close(c.proc)
+    code
+}
+
+priv fn drive(mut c: Client, o: ExecOptions, cwd: str, prompt: str) -> u8 needs { ExecSys, std.sys.Stdio } {
+    let hello = request(mut c, "initialize", jo([("clientInfo", jo([("name", js("blood-engine-exec")), ("version", js(ENGINE_VERSION))]))]))
+    let ready = reply_to(mut c, hello)
+    let params: Vec<(str, str)> = [("cwd", js(cwd))]
+    if !o.model.is_empty() { params.push(("model", js(o.model))) }
+    if !o.sandbox.is_empty() { params.push(("sandbox", js(o.sandbox))) }
+    if !o.effort.is_empty() { params.push(("effort", js(o.effort))) }
+    let method = "thread/start"
+    if o.resume {
+        let target = o.resume_id.clone()
+        if target.is_empty() {
+            let asked = request(mut c, "thread/list", jo([("cwd", js(cwd)), ("limit", "1")]))
+            let found = json_items(json_field(json_field(reply_to(mut c, asked), "result"), "data"))
+            if !found.is_empty() { target = json_str(found[0u64], "id") }
+        }
+        // As codex does, `resume --last` with nothing to resume starts fresh.
+        if !target.is_empty() {
+            method = if o.fork { "thread/fork" } else { "thread/resume" }
+            params.push(("threadId", js(target)))
+        }
+    }
+    let asked = request(mut c, method, jo(params.view_of()))
+    let opened = reply_to(mut c, asked)
+    if opened.get_view("error").is_some() {
+        std.sys.Stdio.eprintln("Error: ${json_str(json_field(opened, "error"), "message")}")
+        return 1u8
+    }
+    let thread = json_str(json_field(json_field(opened, "result"), "thread"), "id")
+    if o.json {
+        emit_line(jo([("type", js("thread.started")), ("thread_id", js(thread))]))
+    } else {
+        std.sys.Stdio.eprintln("session id: $thread")
+    }
+    let input: Vec<str> = [jo([("type", js("text")), ("text", js(prompt))])]
+    for path in o.images {
+        let full = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+        input.push(jo([("type", js("localImage")), ("path", js(full))]))
+    }
+    let turn = if o.review.is_empty() {
+        request(mut c, "turn/start", jo([("threadId", js(thread)), ("input", ja(input.view_of()))]))
+    } else {
+        let target = if prompt.is_empty() { o.review.clone() } else { jo([("type", js("custom")), ("instructions", js(prompt))]) }
+        request(mut c, "review/start", jo([("threadId", js(thread)), ("target", target)]))
+    }
+    follow(mut c, o.json)
+}
+
+priv fn follow(mut c: Client, json: bool) -> u8 needs { ExecSys, std.sys.Stdio } {
+    let ids: Vec<str> = []
+    let answer = ""
+    let usage = ""
+    while true {
+        let message = receive(mut c)
+        if message is .Null {
+            std.sys.Stdio.eprintln("Error: the app server stopped")
+            return 1u8
+        }
+        let method = json_str(message, "method")
+        let p = json_field(message, "params")
+        if method.is_empty() {
+            if message.get_view("error").is_some() {
+                std.sys.Stdio.eprintln("Error: ${json_str(json_field(message, "error"), "message")}")
+                return 1u8
+            }
+            continue
+        }
+        if message.get_view("id") is .Some(id) {
+            let result = if method == "mcpServer/elicitation/request" {
+                jo([("action", js("decline"))])
+            } else if method == "item/tool/requestUserInput" {
+                "{}"
+            } else {
+                jo([("decision", js("decline"))])
+            }
+            send(c, jo([("id", id.encode()), ("result", result)]))
+            continue
+        }
+        if method == "turn/started" {
+            if json { emit_line("{\"type\":\"turn.started\"}") }
+        } else if method == "item/started" || method == "item/completed" {
+            let item = json_field(p, "item")
+            let real = json_str(item, "id")
+            let done = method == "item/completed"
+            let kind = json_str(item, "type")
+            if !done && kind != "commandExecution" && kind != "fileChange" && kind != "mcpToolCall" { continue }
+            let at: Option<u64> = .None
+            for i in 0..ids.len() {
+                if ids[i] == real { at = .Some(i) }
+            }
+            let number = at ?? ids.len()
+            let shown = exec_item(item, "item_$number")
+            if shown.is_empty() { continue }
+            if at.is_none() { ids.push(real) }
+            if kind == "agentMessage" { answer = shown_answer(item) }
+            if json {
+                let event = if done { "item.completed" } else { "item.started" }
+                emit_line(jo([("type", js(event)), ("item", shown)]))
+            } else if kind == "commandExecution" && !done {
+                std.sys.Stdio.eprintln("exec ${json_str(item, "command")}")
+            }
+        } else if method == "thread/tokenUsage/updated" {
+            let total = json_field(json_field(p, "tokenUsage"), "total")
+            usage = jo([("input_tokens", jn(json_u64(total, "inputTokens"))), ("cached_input_tokens", jn(json_u64(total, "cachedInputTokens"))), ("cache_write_input_tokens", "0"), ("output_tokens", jn(json_u64(total, "outputTokens"))), ("reasoning_output_tokens", jn(json_u64(total, "reasoningOutputTokens")))])
+        } else if method == "error" {
+            if json_bool(p, "willRetry", false) { continue }
+            let text = json_str(json_field(p, "error"), "message")
+            if json {
+                emit_line(jo([("type", js("error")), ("message", js(text))]))
+            } else {
+                std.sys.Stdio.eprintln("ERROR: $text")
+            }
+        } else if method == "turn/completed" {
+            let turn = json_field(p, "turn")
+            let status = json_str(turn, "status")
+            if status == "completed" {
+                if json {
+                    emit_line(jo([("type", js("turn.completed")), ("usage", if usage.is_empty() { "null" } else { usage.clone() })]))
+                } else if !answer.is_empty() {
+                    emit_line(answer)
+                }
+                return 0u8
+            }
+            let text = json_str(json_field(turn, "error"), "message")
+            if json {
+                emit_line(jo([("type", js("turn.failed")), ("error", jo([("message", js(text))]))]))
+            }
+            return 1u8
+        }
+    }
+    1u8
+}
+
+pub fn list_features() -> str {
+    let out: Vec<str> = []
+    for name in ["shell_tool", "unified_exec", "multi_agent", "goals", "hooks", "plan_tool", "web_search", "mcp"] {
+        out.push("$name  stable  true")
+    }
+    std.text.join(out, "\n")
+}
+
+/// Columns padded to their widest cell, as `codex mcp list` draws them.
+priv fn table(rows: [Vec<str>]) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            let n = row[i].len()
+            if i >= widths.len() { widths.push(n) } else { if n > widths[i] { widths[i] = n } }
+        }
+    }
+    let out: Vec<str> = []
+    for row in rows {
+        let line = ""
+        for i in 0..row.len() {
+            if i > 0u64 { line.push("  ") }
+            line.push(row[i])
+            for k in row[i].len()..widths[i] { line.push(" ") }
+        }
+        out.push(line)
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn list_mcp() -> str needs { ExecSys, std.sys.Fs } {
+    let config = cfg_load(process_cwd(), "", [])
+    let servers = json_value(config.mcp_servers_json)
+    let local: Vec<Vec<str>> = [["Name", "Command", "Args", "Env", "Cwd", "Status", "Auth"]]
+    let remote: Vec<Vec<str>> = [["Name", "Url", "Bearer Token Env Var", "Status", "Auth"]]
+    for name in json_keys(servers) {
+        let server = json_field(servers, name)
+        let url = json_str(server, "url")
+        let status = if json_bool(server, "enabled", true) { "enabled" } else { "disabled" }
+        if url.is_empty() {
+            let args = std.text.join(str_items(server, "args"), " ")
+            let hidden: Vec<str> = []
+            for key in json_keys(json_field(server, "env")) { hidden.push("$key=*****") }
+            let env = if hidden.is_empty() { "-" } else { std.text.join(hidden, ", ") }
+            let cwd = json_str(server, "cwd")
+            let shown_args = if args.is_empty() { "-" } else { args }
+            let shown_cwd = if cwd.is_empty() { "-" } else { cwd }
+            local.push([name.clone(), json_str(server, "command"), shown_args, env, shown_cwd, status.clone(), "Unsupported"])
+        } else {
+            let token = json_str(server, "bearer_token_env_var")
+            let auth = if token.is_empty() { "Unsupported" } else { "Bearer token" }
+            let shown = if token.is_empty() { "-" } else { token }
+            remote.push([name.clone(), url, shown, status.clone(), auth.clone()])
+        }
+    }
+    let parts: Vec<str> = []
+    if local.len() > 1u64 { parts.push(table(local.view_of())) }
+    if remote.len() > 1u64 { parts.push(table(remote.view_of())) }
+    if parts.is_empty() { return "No MCP servers configured yet. Try `blood-engine mcp add my-tool -- my-command`." }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn shown_answer(item: std.json.Value) -> str {
+    let raw = json_str(item, "reviewAnswer")
+    if raw.is_empty() { json_str(item, "text") } else { raw }
+}
+
+priv fn emit_line(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$text\n")
+    std.sys.Stdio.write_out(bytes.view_of()) catch { _ => {} }
+}

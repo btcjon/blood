@@ -1,0 +1,370 @@
+// Subagents, MCP tool calls, hooks, notify and goal continuation.
+
+/// Queues a job for another worker.
+priv fn queue(bus: Bus, move job: Job) {
+    let sent = bus.jobs.try_send(move job)
+}
+
+priv fn child_reply(agent: str) -> str { "agent:$agent" }
+
+const NICKNAMES: str = "Euclid Archimedes Ptolemy Hypatia Avicenna Aquinas Copernicus Kepler Galileo Bacon Descartes Pascal Fermat Huygens Leibniz Newton Halley Euler Lagrange Laplace Gauss Ampere Faraday Noether"
+
+/// A short name for the screen, fixed by the agent's id.
+priv fn nickname(agent: str) -> str {
+    let names = std.text.split(NICKNAMES, " ")
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < agent.len() {
+        sum += std.text.byte(agent, i).to_u64()
+        i += 1u64
+    }
+    names[sum % names.len()].clone()
+}
+
+/// What an agent last reported: `{"completed": answer}`, or "running".
+priv fn agent_status(agent: str) -> str needs { ExecSys, std.sys.Fs } {
+    let dir = config_dir()
+    let text = std.sys.Fs.read_text("$dir/agents/$agent.json") catch { _ => return js("running") }
+    jo([("completed", js(last_answer(raw_items(json_value(text), "history").view_of())))])
+}
+
+priv fn last_answer(history: [str]) -> str {
+    let answer = ""
+    for raw in history {
+        let v = json_value(raw)
+        if json_str(v, "type") == "message" && json_str(v, "role") == "assistant" {
+            answer = ""
+            for part in json_items(json_field(v, "content")) { answer.push(json_str(part, "text")) }
+        }
+    }
+    answer
+}
+
+priv fn agent_input(args: std.json.Value) -> str {
+    let message = json_str(args, "message")
+    if !message.is_empty() { return ja([jo([("type", js("text")), ("text", js(message))])]) }
+    json_field(args, "items").encode()
+}
+
+priv fn collab_item(turn: TurnState, call_id: str, tool: str, agent: str, prompt: str, status: str) -> str {
+    let receivers: Vec<str> = []
+    if !agent.is_empty() { receivers.push(agent.clone()) }
+    jo([("type", js("collabAgentToolCall")), ("id", js(call_id)), ("tool", js(tool)), ("status", js(status)), ("senderThreadId", js(turn.thread.id)), ("receiverThreadIds", jstrs(receivers.view_of())), ("prompt", js_or_null(prompt)), ("agentsStates", "{}")])
+}
+
+priv fn start_child(bus: Bus, turn: TurnState, agent: str, input: str) needs { std.sys.Random, std.sys.Clock, ExecSys, std.sys.Fs } {
+    let child = load_child(bus, agent) ?? {
+        let t = turn.thread.clone()
+        t.id = agent.clone()
+        t.parent = turn.thread.id.clone()
+        t.history = []
+        t.turns = []
+        t.context_key = ""
+        t.preview = ""
+        t.goal = ""
+        t.goal_status = ""
+        t.running = []
+        t.tokens = Tokens {}
+        t.last_tokens = Tokens {}
+        t.ephemeral = true
+        t.collaboration = "default"
+        t
+    }
+    queue(bus, Job { kind: "child", turn_id: new_id(), input: input.clone(), thread: child })
+}
+
+/// Children keep their history on the board between messages.
+priv fn load_child(bus: Bus, agent: str) -> Option<Thread> needs { ExecSys, std.sys.Fs } {
+    let dir = config_dir()
+    let text = std.sys.Fs.read_text("$dir/agents/$agent.json") catch { _ => return .None }
+    let v = json_value(text)
+    let parent = load_thread(json_str(v, "parent"))
+    let history = raw_items(v, "history")
+    match parent {
+        .Some(p) => {
+            let t = p.clone()
+            t.id = agent.clone()
+            t.parent = json_str(v, "parent")
+            t.history = history
+            t.turns = []
+            t.context_key = json_str(v, "context_key")
+            t.ephemeral = true
+            .Some(t)
+        }
+        .None => .None,
+    }
+}
+
+pub fn finish_child(bus: Bus, t: Thread) needs { ExecSys, std.sys.Fs } {
+    let dir = config_dir()
+    std.sys.Fs.make_dir_all("$dir/agents") catch { _ => {} }
+    let text = jo([("parent", js(t.parent)), ("context_key", js(t.context_key)), ("history", ja(t.history.view_of()))])
+    std.sys.write_text("$dir/agents/${t.id}.json", text) catch { _ => {} }
+    let answer = last_answer(t.history.view_of())
+    post_reply(bus, child_reply(t.id), jo([("completed", js(answer))]))
+}
+
+pub fn agent_tool(bus: Bus, mut turn: TurnState, call_id: str, name: str, raw: str) -> str needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs } {
+    let args = json_value(raw)
+    if name == "spawn_agent" {
+        let agent = new_id()
+        let input = agent_input(args)
+        let prompt = json_str(args, "message")
+        start_item(bus, turn, collab_item(turn, call_id, "spawnAgent", agent, prompt, "inProgress"))
+        start_child(bus, turn, agent, input)
+        done_item(bus, mut turn, collab_item(turn, call_id, "spawnAgent", agent, prompt, "completed"))
+        return jo([("agent_id", js(agent)), ("nickname", js(nickname(agent)))])
+    }
+    let target = json_str(args, "target")
+    if target.is_empty() { target = json_str(args, "id") }
+    if name == "send_input" {
+        start_child(bus, turn, target, agent_input(args))
+        return jo([("submission_id", js(new_id()))])
+    }
+    if name == "close_agent" { return jo([("previous_status", agent_status(target))]) }
+    if name == "resume_agent" { return jo([("status", js("running"))]) }
+    let targets = str_items(args, "targets")
+    let asked = json_u64(args, "timeout_ms")
+    let timeout = std.num.clamp(if asked == 0u64 { 30000u64 } else { asked }, 10000u64, 3_600_000u64)
+    let began = now_ms()
+    start_item(bus, turn, collab_item(turn, call_id, "wait", "", "", "inProgress"))
+    let statuses: Vec<(str, str)> = []
+    while statuses.is_empty() && now_ms() < began + timeout && !interrupted(bus, turn.id) {
+        for agent in targets {
+            let found = bus.board.with { mut b => {
+                let value = ""
+                let keep: Vec<(str, str)> = []
+                for (k, v) in b.replies {
+                    if k == child_reply(agent) && value.is_empty() { value = v.clone() } else { keep.push((k.clone(), v.clone())) }
+                }
+                b.replies = keep
+                value
+            } }
+            if !found.is_empty() { statuses.push((agent.clone(), found)) }
+        }
+        if statuses.is_empty() && !nap(20u64) { break }
+    }
+    done_item(bus, mut turn, collab_item(turn, call_id, "wait", "", "", "completed"))
+    jo([("status", jo(statuses.view_of())), ("timed_out", jb(statuses.is_empty()))])
+}
+
+priv fn mcp_item(call_id: str, server: str, tool: str, arguments: str, status: str, result: str, error: str) -> str {
+    jo([("type", js("mcpToolCall")), ("id", js(call_id)), ("server", js(server)), ("tool", js(tool)), ("status", js(status)), ("arguments", json_value(arguments).encode()), ("result", result.clone()), ("error", error.clone())])
+}
+
+pub fn mcp_tool(bus: Bus, mut turn: TurnState, call_id: str, name: str, raw: str) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let parts = std.text.split(name, "__")
+    let server = if parts.len() > 2u64 { parts[1u64].clone() } else { "" }
+    let tool = if parts.len() > 2u64 { std.text.join(parts.view_of()[2u64..parts.len()].to_vec(), "__") } else { name.clone() }
+    let arguments = if raw.is_empty() { "{}" } else { raw.clone() }
+    start_item(bus, turn, mcp_item(call_id, server, tool, arguments, "inProgress", "null", "null"))
+    let harmless = bus.board.with { mut b => b.mcp_readonly.contains(name) }
+    let open = turn.thread.approval == "never" && turn.thread.sandbox == "danger-full-access"
+    if !harmless && !open && !turn.thread.approved.contains("mcp:$name") {
+        if turn.thread.approval == "never" {
+            let why = "MCP tool call requires approval, but approval policy is never"
+            done_item(bus, mut turn, mcp_item(call_id, server, tool, arguments, "failed", "null", jo([("message", js(why))])))
+            return mcp_output(0u64, why)
+        }
+        let schema = jo([("type", js("object")), ("properties", "{}")])
+        let meta = jo([("codex_approval_kind", js("mcp_tool_call")), ("persist", jstrs(["session", "always"])), ("tool_name", js(tool)), ("tool_params", json_value(arguments).encode())])
+        let params = jo([("threadId", js(turn.thread.id)), ("turnId", js(turn.id)), ("serverName", js(server)), ("environmentId", "null"), ("mode", js("form")), ("_meta", meta), ("message", js("Allow the $server MCP server to run tool \"$tool\"?")), ("requestedSchema", schema)])
+        let answer = ask_client(bus, turn, "mcpServer/elicitation/request", params)
+        if json_str(answer, "action") != "accept" {
+            done_item(bus, mut turn, mcp_item(call_id, server, tool, arguments, "failed", "null", jo([("message", js("user rejected MCP tool call"))])))
+            return mcp_output(0u64, "user rejected MCP tool call")
+        }
+        if !json_str(json_field(answer, "_meta"), "persist").is_empty() { turn.thread.approved.push("mcp:$name") }
+    }
+    let began = now_ms()
+    let key = "mcp:$call_id"
+    let sent = bus.mcp.try_send(McpJob { key: key.clone(), kind: "call", name: name.clone(), args: arguments.clone() })
+    let reply = wait_reply(bus, key, turn.id)
+    if reply.is_empty() {
+        done_item(bus, mut turn, mcp_item(call_id, server, tool, arguments, "failed", "null", jo([("message", js("interrupted"))])))
+        return "aborted by user"
+    }
+    let v = json_value(reply)
+    let text = json_str(v, "text")
+    let elapsed = now_ms() - began
+    if json_bool(v, "ok", false) {
+        let raw = json_value(json_str(v, "result"))
+        let content = json_field(raw, "content").encode()
+        let structured = json_field(raw, "structuredContent").encode()
+        let result = jo([("content", content), ("structuredContent", structured), ("_meta", json_field(raw, "_meta").encode())])
+        done_item(bus, mut turn, mcp_item(call_id, server, tool, arguments, "completed", result, "null"))
+    } else {
+        done_item(bus, mut turn, mcp_item(call_id, server, tool, arguments, "failed", "null", jo([("message", js(text))])))
+    }
+    let limit: u64 = 40000u64
+    if text.len() <= limit { return mcp_output(elapsed, text) }
+    let cut = text.floor_char_boundary(limit)
+    let head = text[0u64..cut].clone()
+    mcp_output(elapsed, "$head\n[output truncated]")
+}
+
+priv fn mcp_output(elapsed_ms: u64, text: str) -> str {
+    let seconds = elapsed_ms / 1000u64
+    let fraction = elapsed_ms % 1000u64
+    let pad = if fraction < 10u64 { "00" } else if fraction < 100u64 { "0" } else { "" }
+    ja([input_text("Wall time: $seconds.$pad${fraction}0 seconds\nOutput:"), input_text(text)])
+}
+
+struct HookRun {
+    blocked: bool = false
+    reason: str = ""
+    context: str = ""
+}
+
+pub fn hook_event_key(event: str) -> str {
+    match event {
+        "PreToolUse" => "pre_tool_use",
+        "PostToolUse" => "post_tool_use",
+        "SessionStart" => "session_start",
+        "UserPromptSubmit" => "user_prompt_submit",
+        "Stop" => "stop",
+        _ => event.clone(),
+    }
+}
+
+/// codex's identity for a hook: SHA-256 of its canonical JSON, keys sorted.
+pub fn hook_hash(event: str, matcher: str, command: str, timeout: u64) -> str {
+    let seconds = if timeout == 0u64 { 600u64 } else { timeout }
+    let hook = jo([("async", "false"), ("command", js(command)), ("timeout", jn(seconds)), ("type", js("command"))])
+    let fields: Vec<(str, str)> = [("event_name", js(hook_event_key(event))), ("hooks", ja([hook]))]
+    if !matcher.is_empty() { fields.push(("matcher", js(matcher))) }
+    let identity = jo(fields.view_of())
+    let raw = std.bytes.of_str(identity)
+    let digest = std.crypto.sha256(raw.view_of())
+    let hex = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for b in digest {
+        out.push(std.text.byte(hex, (b >> 4u8).to_u64()))
+        out.push(std.text.byte(hex, (b & 15u8).to_u64()))
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    "sha256:$text"
+}
+
+pub fn hook_trusted(raw_config: str, hash: str) -> bool {
+    let state = json_field(json_field(json_value(raw_config), "hooks"), "state")
+    for key in json_keys(state) {
+        let entry = json_field(state, key)
+        if json_str(entry, "trusted_hash") == hash && json_bool(entry, "enabled", true) { return true }
+    }
+    false
+}
+
+priv fn hook_commands(hooks: str, trusted: str, event: str, subject: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in json_items(json_field(json_value(hooks), event)) {
+        let matcher = json_str(group, "matcher")
+        let matches = matcher.is_empty() || matcher == "*" || std.text.split(matcher, "|").contains(subject.clone())
+        if !matches { continue }
+        for hook in json_items(json_field(group, "hooks")) {
+            if json_str(hook, "type") != "command" { continue }
+            let command = json_str(hook, "command")
+            if !command.is_empty() && hook_trusted(trusted, hook_hash(event, matcher, command, json_u64(hook, "timeout"))) { out.push(command) }
+        }
+    }
+    out
+}
+
+priv fn run_hooks(t: Thread, event: str, subject: str, extra: [(str, str)]) -> HookRun needs { ExecSys, std.sys.Fs, std.sys.Process } {
+    let result = HookRun {}
+    let config = cfg_load(t.cwd, t.profile, t.overrides.view_of())
+    let commands = hook_commands(config.hooks_json, config.raw_json, event, subject)
+    if commands.is_empty() { return result }
+    let fields: Vec<(str, str)> = [("session_id", js(t.id)), ("cwd", js(t.cwd)), ("hook_event_name", js(event)), ("model", js(t.model))]
+    for (k, v) in extra { fields.push((k.clone(), v.clone())) }
+    let payload = jo(fields.view_of())
+    let dir = config_dir()
+    let input = "$dir/hook-input.json"
+    std.sys.write_text(input, payload) catch { _ => return result }
+    for command in commands {
+        // The payload arrives on the hook's stdin.
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "( $command ) < \"$$1\"; printf '\\n%s' \"$$?\"")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, input)
+        let output = std.sys.Process.run(cmd) catch { _ => continue }
+        let out = std.text.from_utf8_lossy(output.stdout)
+        let err = std.text.from_utf8_lossy(output.stderr)
+        let lines = std.text.split(out, "\n")
+        let code = lines[lines.len() - 1u64].clone()
+        let body = std.text.trim(std.text.join(lines.view_of()[0u64..lines.len() - 1u64].to_vec(), "\n")).clone()
+        if code == "2" {
+            result.blocked = true
+            result.reason = std.text.trim(err).clone()
+            break
+        }
+        if code != "0" { continue }
+        let v = json_value(body)
+        if json_str(v, "decision") == "block" {
+            result.blocked = true
+            result.reason = json_str(v, "reason")
+            break
+        }
+        let extra_context = json_str(json_field(v, "hookSpecificOutput"), "additionalContext")
+        if !extra_context.is_empty() {
+            result.context.push(extra_context)
+        } else if !body.starts_with("{") && (event == "SessionStart" || event == "UserPromptSubmit") {
+            result.context.push(body)
+        }
+    }
+    result
+}
+
+/// "" to go ahead, else what the model is told instead of running the tool.
+pub fn hook_pre_tool(t: Thread, name: str, args: str) -> str needs { ExecSys, std.sys.Fs, std.sys.Process } {
+    let subject = if name == "exec_command" { "Bash" } else { name.clone() }
+    let run = run_hooks(t, "PreToolUse", subject, [("tool_name", js(subject)), ("tool_input", json_value(args).encode())])
+    if run.blocked {
+        let reason = run.reason.clone()
+        return "Command blocked by PreToolUse hook: $reason"
+    }
+    ""
+}
+
+pub fn hook_post_tool(t: Thread, name: str, args: str, output: str) needs { ExecSys, std.sys.Fs, std.sys.Process } {
+    let subject = if name == "exec_command" { "Bash" } else { name.clone() }
+    let run = run_hooks(t, "PostToolUse", subject, [("tool_name", js(subject)), ("tool_input", json_value(args).encode()), ("tool_response", js(output))])
+}
+
+/// Runs session-start and prompt hooks; "" to go ahead, else why not.
+pub fn hook_prompt(mut t: Thread, prompt: str) -> str needs { ExecSys, std.sys.Fs, std.sys.Process } {
+    if !t.hooks_started {
+        t.hooks_started = true
+        let start = run_hooks(t, "SessionStart", "startup", [("source", js("startup"))])
+        if !start.context.is_empty() { t.history.push(developer_message([input_text(start.context)])) }
+    }
+    let run = run_hooks(t, "UserPromptSubmit", "", [("prompt", js(prompt))])
+    if run.blocked { return "Prompt blocked by hook: ${run.reason}" }
+    if !run.context.is_empty() { t.history.push(developer_message([input_text(run.context)])) }
+    ""
+}
+
+/// "" to let the turn end, else the reason to keep going.
+pub fn hook_stop(t: Thread) -> str needs { ExecSys, std.sys.Fs, std.sys.Process } {
+    let run = run_hooks(t, "Stop", "", [])
+    if run.blocked { return run.reason.clone() }
+    ""
+}
+
+/// The user's `notify` program gets one JSON argument after each turn.
+pub fn notify_after(config: EngineConfig, t: Thread, prompt: str) needs { std.sys.Process } {
+    if config.notify.is_empty() || !t.parent.is_empty() { return }
+    let cmd = std.sys.command(config.notify[0u64])
+    for i in 1..config.notify.len() { std.sys.arg(mut cmd, config.notify[i]) }
+    let payload = jo([("type", js("agent-turn-complete")), ("thread-id", js(t.id)), ("cwd", js(t.cwd)), ("input-messages", jstrs([prompt.clone()]))])
+    std.sys.arg(mut cmd, payload)
+    let ran = std.sys.Process.run(cmd) catch { _ => return }
+}
+
+pub fn continue_goal(bus: Bus, t: Thread) needs { std.sys.Random, std.sys.Clock } {
+    if t.goal_budget > 0u64 && t.goal_used >= t.goal_budget { return }
+    let text = "Continue working toward the active goal. When it is achieved, call update_goal with status complete.\n\nGoal: ${t.goal}"
+    let input = ja([jo([("type", js("text")), ("text", js(text))])])
+    queue(bus, Job { kind: "goal", turn_id: new_id(), input: input, thread: t.clone() })
+}

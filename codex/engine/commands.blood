@@ -1,0 +1,324 @@
+// The command-line subcommands that do not run a model turn themselves.
+
+priv fn out_line(text: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$text\n")
+    std.sys.Stdio.write_out(bytes.view_of()) catch { _ => {} }
+}
+
+priv fn current_config() -> EngineConfig needs { ExecSys, std.sys.Fs } {
+    cfg_load(process_cwd(), "", [])
+}
+
+// ---- sandbox ----
+
+/// `sandbox [--] CMD ...`: runs one command under the configured sandbox.
+pub fn sandbox_command(args: [str]) -> u8 needs { ExecSys, std.sys.Fs, std.sys.Stdio } {
+    let from: u64 = if !args.is_empty() && args[0u64] == "--" { 1u64 } else { 0u64 }
+    if from >= args.len() {
+        std.sys.Stdio.eprintln("Usage: blood-engine sandbox [--] <command> [args...]")
+        return 2u8
+    }
+    let config = current_config()
+    let spec = SandboxSpec {
+        mode: config.sandbox_mode.clone()
+        cwd: process_cwd()
+        writable_roots: config.writable_roots.clone()
+        network: config.network_access
+        exclude_tmpdir: config.exclude_tmpdir
+        exclude_slash_tmp: config.exclude_slash_tmp
+        tmpdir: env_var("TMPDIR") ?? ""
+        secret_dirs: [config_dir()]
+    }
+    let argv = args[from..args.len()]
+    let full = if config.sandbox_mode == "danger-full-access" { argv.to_vec() } else { sandbox_argv(spec, argv) }
+    let code = exec_replace(full.view_of())
+    std.sys.Stdio.eprintln("Error: could not run the command (errno $code)")
+    1u8
+}
+
+// ---- mcp ----
+
+priv fn toml_key(name: str) -> str {
+    if name.contains(".") || name.contains(" ") { "mcp_servers.\"$name\"" } else { "mcp_servers.$name" }
+}
+
+priv fn mcp_lines(name: str, server: std.json.Value) -> str {
+    let url = json_str(server, "url")
+    let out = "$name\n  enabled: ${json_bool(server, "enabled", true)}\n"
+    if url.is_empty() {
+        let args = std.text.join(str_items(server, "args"), " ")
+        let hidden: Vec<str> = []
+        for key in json_keys(json_field(server, "env")) { hidden.push("$key=*****") }
+        let env = if hidden.is_empty() { "-" } else { std.text.join(hidden, ", ") }
+        let cwd = json_str(server, "cwd")
+        let dir = if cwd.is_empty() { "-" } else { cwd }
+        out.push("  transport: stdio\n  command: ${json_str(server, "command")}\n  args: $args\n  cwd: $dir\n  env: $env\n")
+    } else {
+        let token = json_str(server, "bearer_token_env_var")
+        let shown = if token.is_empty() { "-" } else { token }
+        out.push("  transport: streamable_http\n  url: $url\n  bearer_token_env_var: $shown\n  http_headers: -\n  env_http_headers: -\n  http_headers_helper: -\n")
+    }
+    out.push("  remove: blood-engine mcp remove $name")
+    out
+}
+
+priv fn mcp_add(args: [str]) -> u8 needs { ExecSys, std.sys.Fs, std.sys.Stdio } {
+    let name = ""
+    let url = ""
+    let token = ""
+    let env: Vec<(str, str)> = []
+    let command: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        let value = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        if arg == "--" {
+            for k in (i + 1u64)..args.len() { command.push(args[k].clone()) }
+            break
+        } else if arg == "--url" {
+            url = value
+            i += 2u64
+        } else if arg == "--bearer-token-env-var" {
+            token = value
+            i += 2u64
+        } else if arg == "--env" {
+            let at = value.find("=") catch { _ => {
+                std.sys.Stdio.eprintln("Error: --env needs KEY=VALUE")
+                return 2u8
+            } }
+            env.push((value[0u64..at].clone(), js(value[at + 1u64..value.len()].clone())))
+            i += 2u64
+        } else if name.is_empty() && !arg.starts_with("-") {
+            name = arg
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("Error: unexpected argument '$arg'")
+            return 2u8
+        }
+    }
+    if name.is_empty() || url.is_empty() == command.is_empty() {
+        std.sys.Stdio.eprintln("Usage: blood-engine mcp add <name> (--url <url> | -- <command>...)")
+        return 2u8
+    }
+    let fields: Vec<(str, str)> = []
+    if url.is_empty() {
+        fields.push(("command", js(command[0u64])))
+        if command.len() > 1u64 { fields.push(("args", jstrs(command.view_of()[1u64..command.len()]))) }
+        if !env.is_empty() { fields.push(("env", jo(env.view_of()))) }
+    } else {
+        fields.push(("url", js(url)))
+        if !token.is_empty() { fields.push(("bearer_token_env_var", js(token))) }
+    }
+    let failed = cfg_write_value(toml_key(name), jo(fields.view_of()))
+    if !failed.is_empty() {
+        std.sys.Stdio.eprintln("Error: $failed")
+        return 1u8
+    }
+    out_line("Added global MCP server '$name'.")
+    0u8
+}
+
+pub fn mcp_command(args: [str]) -> u8 needs { ExecSys, std.sys.Fs, std.sys.Stdio } {
+    let verb = if args.is_empty() { "" } else { args[0u64].clone() }
+    if verb == "add" { return mcp_add(args[1u64..args.len()]) }
+    if verb == "list" {
+        out_line(list_mcp())
+        return 0u8
+    }
+    if (verb == "get" || verb == "remove") && args.len() > 1u64 {
+        let name = args[1u64].clone()
+        let servers = json_value(current_config().mcp_servers_json)
+        if !json_keys(servers).contains(name) {
+            if verb == "remove" {
+                out_line("No MCP server named '$name' found.")
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("Error: No MCP server named '$name' found.")
+            return 1u8
+        }
+        if verb == "get" {
+            let server = json_field(servers, name)
+            if args.to_vec().contains("--json") { out_line(server.encode()) } else { out_line(mcp_lines(name, server)) }
+            return 0u8
+        }
+        let failed = cfg_write_value(toml_key(name), "null")
+        if !failed.is_empty() {
+            std.sys.Stdio.eprintln("Error: $failed")
+            return 1u8
+        }
+        out_line("Removed global MCP server '$name'.")
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("Usage: blood-engine mcp <list | get NAME | add NAME ... | remove NAME>\nMCP sign-in (`mcp login`) is not supported; use --bearer-token-env-var.")
+    2u8
+}
+
+// ---- saved sessions ----
+
+/// A session by id, or by the name it was given.
+priv fn find_session(wanted: str) -> Option<Thread> needs { ExecSys, std.sys.Fs } {
+    if wanted.is_empty() { return .None }
+    if !wanted.contains("/") {
+        if load_thread(wanted) is .Some(t) { return .Some(t) }
+    }
+    for id in saved_thread_ids() {
+        if load_thread(id) is .Some(t) {
+            if t.name == wanted { return .Some(t) }
+        }
+    }
+    .None
+}
+
+priv fn latest_session() -> Option<Thread> needs { ExecSys, std.sys.Fs } {
+    let here = process_cwd()
+    let best = ""
+    let when: u64 = 0u64
+    for id in saved_thread_ids() {
+        if load_thread(id) is .Some(t) {
+            if t.cwd == here && !t.archived && t.parent.is_empty() && t.updated_at >= when {
+                when = t.updated_at
+                best = t.id.clone()
+            }
+        }
+    }
+    if best.is_empty() { .None } else { load_thread(best) }
+}
+
+/// `archive`, `unarchive` and `delete`.
+pub fn session_command(verb: str, args: [str]) -> u8 needs { ExecSys, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Usage: blood-engine $verb <session id or name>")
+        return 2u8
+    }
+    let wanted = args[0u64].clone()
+    let .Some(t) = find_session(wanted) else {
+        let kind = if verb == "unarchive" { "archived" } else { "active" }
+        std.sys.Stdio.eprintln("Error: No $kind session found matching '$wanted'.")
+        return 1u8
+    }
+    let id = t.id.clone()
+    if verb == "delete" {
+        std.sys.Fs.remove(session_path(id)) catch { _ => {
+            std.sys.Stdio.eprintln("Error: could not delete session $id")
+            return 1u8
+        } }
+        out_line("Deleted session $id.")
+    } else {
+        t.archived = verb == "archive"
+        save_thread(t)
+        let done = if t.archived { "Archived" } else { "Unarchived" }
+        out_line("$done session $id.")
+    }
+    0u8
+}
+
+/// The screen binary that sits next to the engine's folder.
+priv fn screen_path(own: str) -> str {
+    let parts = std.text.split(own, "/")
+    if parts.len() < 3u64 { return "blood-codex" }
+    let dir = std.text.join(parts.view_of()[0u64..parts.len() - 2u64].to_vec(), "/")
+    "$dir/blood-codex"
+}
+
+/// `resume` and `fork` open the screen on a saved session, with this engine behind it.
+pub fn open_command(verb: str, args: [str]) -> u8 needs { ExecSys, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let wanted = ""
+    let prompt = ""
+    let last = false
+    for arg in args {
+        if arg == "--last" {
+            last = true
+        } else if !arg.starts_with("-") {
+            if wanted.is_empty() && !last { wanted = arg.clone() } else { prompt = arg.clone() }
+        }
+    }
+    let found: Option<Thread> = if last { latest_session() } else { find_session(wanted) }
+    let .Some(t) = found else {
+        if last || !wanted.is_empty() {
+            std.sys.Stdio.eprintln("Error: No saved session found.")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("Name a session (blood-engine $verb <id>) or use --last. Saved here:")
+        let here = process_cwd()
+        for id in saved_thread_ids() {
+            if load_thread(id) is .Some(saved) {
+                if saved.cwd == here && !saved.archived { out_line("${saved.id}  ${saved.preview}") }
+            }
+        }
+        return 2u8
+    }
+    let target = t.id.clone()
+    if verb == "fork" {
+        t.forked_from = t.id.clone()
+        t.id = new_id()
+        t.name = ""
+        t.archived = false
+        t.updated_at = now_ms() / 1000u64
+        save_thread(t)
+        target = t.id.clone()
+    }
+    let own = std.os.self_path() catch { _ => return 1u8 }
+    let argv: Vec<str> = [screen_path(own), "--codex-bin", own.clone(), "resume", target]
+    if !prompt.is_empty() { argv.push(prompt) }
+    let code = exec_replace(argv.view_of())
+    std.sys.Stdio.eprintln("Error: could not open the screen (errno $code); build blood-codex first")
+    1u8
+}
+
+// ---- doctor ----
+
+pub fn doctor_command(args: [str]) -> u8 needs {
+    http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.sys.Stdio, std.os.Libc
+} {
+    let checks: Vec<(str, str, str)> = []
+    let problem = cfg_check(process_cwd(), "", [])
+    if problem.is_empty() { checks.push(("config", "ok", "loaded from ${cfg_home()}")) } else { checks.push(("config", "fail", problem)) }
+    let account = load_account()
+    if account.refresh_token.is_empty() {
+        checks.push(("auth", "warn", "not signed in; run `blood-engine login`"))
+    } else {
+        checks.push(("auth", "ok", "signed in with ChatGPT"))
+        let reached: str = try {
+            let names = list_models(fresh_account()?.access_token)?
+            let n = names.len()
+            "ok $n models offered"
+        } catch { AuthError.Bad { message } => message.clone() }
+        if reached.starts_with("ok ") { checks.push(("api", "ok", reached[3u64..reached.len()].clone())) } else { checks.push(("api", "fail", reached)) }
+    }
+    let sandboxed = std.sys.Fs.exists("/usr/bin/sandbox-exec") catch { _ => false }
+    if sandboxed { checks.push(("sandbox", "ok", "/usr/bin/sandbox-exec")) } else { checks.push(("sandbox", "fail", "/usr/bin/sandbox-exec is missing")) }
+    let servers = json_keys(json_value(current_config().mcp_servers_json)).len()
+    checks.push(("mcp", "ok", "$servers servers configured"))
+
+    let failed: u64 = 0u64
+    let rows: Vec<str> = []
+    for (name, status, detail) in checks {
+        if status == "fail" { failed += 1u64 }
+        if args.to_vec().contains("--json") {
+            rows.push(jo([("name", js(name)), ("status", js(status)), ("detail", js(detail))]))
+        } else {
+            out_line("$status  $name: $detail")
+        }
+    }
+    if args.to_vec().contains("--json") { out_line(jo([("version", js(ENGINE_VERSION)), ("checks", ja(rows.view_of()))])) }
+    if failed == 0u64 { 0u8 } else { 1u8 }
+}
+
+// ---- completion ----
+
+const COMMANDS: str = "app-server archive ask completion delete doctor exec features fork login logout mcp models resume review sandbox status unarchive"
+
+pub fn completion_command(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let shell = if args.is_empty() { "bash" } else { args[0u64].clone() }
+    if shell == "bash" {
+        out_line("_blood_engine() {\n  if [ \"$$COMP_CWORD\" -eq 1 ]; then\n    COMPREPLY=($$(compgen -W \"$COMMANDS\" -- \"$${COMP_WORDS[1]}\"))\n  fi\n}\ncomplete -o default -F _blood_engine blood-engine")
+    } else if shell == "zsh" {
+        out_line("#compdef blood-engine\n_blood_engine() {\n  if (( CURRENT == 2 )); then\n    compadd $COMMANDS\n  else\n    _files\n  fi\n}\ncompdef _blood_engine blood-engine")
+    } else if shell == "fish" {
+        out_line("complete -c blood-engine -n __fish_use_subcommand -f -a \"$COMMANDS\"")
+    } else {
+        std.sys.Stdio.eprintln("Error: supported shells are bash, zsh and fish")
+        return 2u8
+    }
+    0u8
+}

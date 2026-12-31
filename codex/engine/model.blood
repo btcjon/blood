@@ -1,0 +1,237 @@
+// One streamed request to the Responses API, forwarded to the screen as it arrives.
+
+pub struct ModelOut {
+    items: Vec<str> = [] // completed output items, as the server sent them
+    done_json: Vec<str> = [] // app-server items completed by this response
+    input_tokens: u64 = 0u64
+    cached_tokens: u64 = 0u64
+    output_tokens: u64 = 0u64
+    reasoning_tokens: u64 = 0u64
+    total_tokens: u64 = 0u64
+    error: str = ""
+    error_info: str = "other"
+    retryable: bool = false
+    cancelled: bool = false
+}
+
+pub struct ModelCall {
+    url: str
+    bearer: str
+    body: str
+    thread_id: str
+    turn_id: str
+    quiet: bool = false // compaction: forward nothing
+}
+
+priv fn ids(call: ModelCall) -> [(str, str); 2] {
+    [("threadId", js(call.thread_id)), ("turnId", js(call.turn_id))]
+}
+
+pub fn item_event(bus: Bus, method: str, thread_id: str, turn_id: str, item: str) needs { std.sys.Clock } {
+    let stamp = if method == "item/started" { "startedAtMs" } else { "completedAtMs" }
+    emit(bus, method, jo([("item", item.clone()), ("threadId", js(thread_id)), ("turnId", js(turn_id)), (stamp, jn(now_ms()))]))
+}
+
+priv fn delta_event(bus: Bus, method: str, call: ModelCall, item_id: str, delta: str, index_key: str, index: u64) needs { std.sys.Clock } {
+    let fields: Vec<(str, str)> = [("threadId", js(call.thread_id)), ("turnId", js(call.turn_id)), ("itemId", js(item_id)), ("delta", js(delta))]
+    if !index_key.is_empty() { fields.push((index_key.clone(), jn(index))) }
+    emit(bus, method, jo(fields.view_of()))
+}
+
+pub fn agent_message_json(id: str, text: str) -> str {
+    jo([("type", js("agentMessage")), ("id", js(id)), ("text", js(text)), ("phase", "null")])
+}
+
+priv fn texts(value: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in json_items(json_field(value, key)) { out.push(json_str(part, "text")) }
+    out
+}
+
+priv fn web_item(item: std.json.Value) -> str {
+    let action = json_field(item, "action")
+    let kind = json_str(action, "type")
+    let shaped = if kind == "search" {
+        jo([("type", js("search")), ("query", js_or_null(json_str(action, "query"))), ("queries", "null")])
+    } else if kind == "open_page" {
+        jo([("type", js("openPage")), ("url", js_or_null(json_str(action, "url")))])
+    } else if kind == "find_in_page" {
+        jo([("type", js("findInPage")), ("url", js_or_null(json_str(action, "url"))), ("pattern", js_or_null(json_str(action, "pattern")))])
+    } else {
+        jo([("type", js("other"))])
+    }
+    jo([("type", js("webSearch")), ("id", js(json_str(item, "id"))), ("query", js(json_str(action, "query"))), ("action", shaped)])
+}
+
+priv fn item_added(bus: Bus, call: ModelCall, item: std.json.Value) needs { std.sys.Clock } {
+    let kind = json_str(item, "type")
+    let id = json_str(item, "id")
+    if kind == "message" {
+        item_event(bus, "item/started", call.thread_id, call.turn_id, agent_message_json(id, ""))
+    } else if kind == "reasoning" {
+        item_event(bus, "item/started", call.thread_id, call.turn_id, jo([("type", js("reasoning")), ("id", js(id)), ("summary", "[]"), ("content", "[]")]))
+    } else if kind == "web_search_call" {
+        item_event(bus, "item/started", call.thread_id, call.turn_id, web_item(item))
+    }
+}
+
+priv fn item_done(bus: Bus, call: ModelCall, item: std.json.Value, mut out: ModelOut) needs { std.sys.Clock } {
+    let kind = json_str(item, "type")
+    let id = json_str(item, "id")
+    out.items.push(item.encode())
+    let turn = call.turn_id.clone()
+    let raw = item.encode()
+    bus.board.with { mut b => { b.partial.push((turn.clone(), raw.clone())); } }
+    if call.quiet { return }
+    let shown = if kind == "message" {
+        let text = ""
+        for part in texts(item, "content") { text.push(part) }
+        agent_message_json(id, text)
+    } else if kind == "reasoning" {
+        let summary = texts(item, "summary")
+        let content = texts(item, "content")
+        jo([("type", js("reasoning")), ("id", js(id)), ("summary", jstrs(summary.view_of())), ("content", jstrs(content.view_of()))])
+    } else if kind == "web_search_call" {
+        web_item(item)
+    } else {
+        ""
+    }
+    if !shown.is_empty() {
+        out.done_json.push(shown.clone())
+        item_event(bus, "item/completed", call.thread_id, call.turn_id, shown)
+    }
+}
+
+/// True when the response is over.
+priv fn take_event(bus: Bus, call: ModelCall, event: std.json.Value, mut out: ModelOut) -> bool needs { std.sys.Clock } {
+    let kind = json_str(event, "type")
+    if kind == "response.output_text.delta" {
+        if !call.quiet { delta_event(bus, "item/agentMessage/delta", call, json_str(event, "item_id"), json_str(event, "delta"), "", 0u64) }
+    } else if kind == "response.output_item.added" {
+        if !call.quiet { item_added(bus, call, json_field(event, "item")) }
+    } else if kind == "response.output_item.done" {
+        item_done(bus, call, json_field(event, "item"), mut out)
+    } else if kind == "response.reasoning_summary_part.added" {
+        if !call.quiet {
+            let fields = [("threadId", js(call.thread_id)), ("turnId", js(call.turn_id)), ("itemId", js(json_str(event, "item_id"))), ("summaryIndex", jn(json_u64(event, "summary_index")))]
+            emit(bus, "item/reasoning/summaryPartAdded", jo(fields))
+        }
+    } else if kind == "response.reasoning_summary_text.delta" {
+        if !call.quiet { delta_event(bus, "item/reasoning/summaryTextDelta", call, json_str(event, "item_id"), json_str(event, "delta"), "summaryIndex", json_u64(event, "summary_index")) }
+    } else if kind == "response.reasoning_text.delta" {
+        if !call.quiet { delta_event(bus, "item/reasoning/textDelta", call, json_str(event, "item_id"), json_str(event, "delta"), "contentIndex", json_u64(event, "content_index")) }
+    } else if kind == "response.completed" {
+        let usage = json_field(json_field(event, "response"), "usage")
+        out.input_tokens = json_u64(usage, "input_tokens")
+        out.output_tokens = json_u64(usage, "output_tokens")
+        out.total_tokens = json_u64(usage, "total_tokens")
+        out.cached_tokens = json_u64(json_field(usage, "input_tokens_details"), "cached_tokens")
+        out.reasoning_tokens = json_u64(json_field(usage, "output_tokens_details"), "reasoning_tokens")
+        return true
+    } else if kind == "response.failed" || kind == "response.incomplete" || kind == "error" {
+        let error = json_field(json_field(event, "response"), "error")
+        let code = json_str(error, "code")
+        out.error = json_str(error, "message")
+        if out.error.is_empty() { out.error = json_str(event, "message") }
+        if out.error.is_empty() { out.error = "the response did not complete ($kind)" }
+        if code.contains("usage_limit") { out.error_info = "usageLimitExceeded" }
+        if code == "context_length_exceeded" { out.error_info = "contextWindowExceeded" }
+        out.retryable = code == "server_error" || code == "rate_limit_exceeded"
+        return true
+    }
+    false
+}
+
+priv fn stream_model(bus: Bus, call: ModelCall) -> ModelOut needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = ModelOut {}
+    let opened = try { open_request(call.url, call.bearer, "application/json", call.body)? } catch {
+        AuthError.Bad { message } => {
+            out.error = "stream disconnected before completion: $message"
+            out.retryable = true
+            out.error_info = "responseStreamDisconnected"
+            return out
+        }
+    }
+    let stream = opened
+    let status = http.HttpStream.status(stream)
+    let pending: Vec<u8> = []
+    let body: Vec<u8> = []
+    let done = false
+    while !done {
+        let chunk = http.HttpStream.next_chunk(mut stream) catch {
+            e => {
+                out.error = "stream disconnected before completion: ${std.text.show(e)}"
+                out.retryable = true
+                out.error_info = "responseStreamDisconnected"
+                Option<Vec<u8>>.None
+            }
+        }
+        let data = match chunk {
+            .Some(d) => d,
+            .None => break,
+        }
+        for b in data {
+            if status != 200u16 {
+                if body.len() < 65536u64 { body.push(b) }
+                continue
+            }
+            if b != 10u8 {
+                if pending.len() < 16_000_000u64 { pending.push(b) }
+                continue
+            }
+            let line = std.text.from_utf8_lossy(pending.view_of())
+            pending = []
+            if done || !line.starts_with("data:") { continue }
+            let payload = std.text.trim(line[5u64..line.len()])
+            if payload == "[DONE]" { continue }
+            done = take_event(bus, call, json_value(payload), mut out)
+        }
+    }
+    http.HttpStream.close(move stream)
+    if status != 200u16 {
+        let text = std.text.from_utf8_lossy(body.view_of())
+        let error = json_field(json_value(text), "error")
+        let message = json_str(error, "message")
+        let code = json_str(error, "code")
+        out.error = if message.is_empty() { "unexpected status $status" } else { "unexpected status $status: $message" }
+        out.retryable = (status == 429u16 || status >= 500u16) && !code.contains("usage_limit")
+        out.error_info = if code.contains("usage_limit") { "usageLimitExceeded" } else if status == 401u16 { "unauthorized" } else { "httpConnectionFailed" }
+    } else if !done && out.error.is_empty() {
+        out.error = "stream disconnected before completion"
+        out.error_info = "responseStreamDisconnected"
+        out.retryable = true
+    }
+    out
+}
+
+priv fn take_partial(bus: Bus, turn_id: str) -> Vec<str> {
+    bus.board.with { mut b => {
+        let mine: Vec<str> = []
+        let keep: Vec<(str, str)> = []
+        for (id, item) in b.partial {
+            if id == turn_id { mine.push(item.clone()) } else { keep.push((id.clone(), item.clone())) }
+        }
+        b.partial = keep
+        mine
+    } }
+}
+
+priv fn until_interrupted(bus: Bus, turn_id: str) -> ModelOut needs { std.tasks.Tasks } {
+    while !interrupted(bus, turn_id) {
+        if !nap(20u64) { break }
+    }
+    ModelOut { cancelled: true }
+}
+
+/// Streams one response, dropping the connection as soon as the turn is interrupted.
+pub fn call_model(bus: Bus, call: ModelCall) -> ModelOut needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let turn = call.turn_id.clone()
+    let before = take_partial(bus, turn)
+    let out = race {
+        stream_model(bus, call),
+        until_interrupted(bus, turn),
+    }
+    let arrived = take_partial(bus, turn)
+    if out.cancelled { out.items = arrived }
+    out
+}

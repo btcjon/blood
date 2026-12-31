@@ -1,0 +1,61 @@
+// Pictures bound for the model are checked and, when large, shrunk as codex does:
+// at most 2048 pixels a side and 2500 patches of 32 pixels.
+
+priv fn square_root(x: f64) -> f64 {
+    let guess = if x > 1.0 { x } else { 1.0 }
+    for k in 0..40u64 { guess = 0.5 * (guess + x / guess) }
+    guess
+}
+
+priv fn image_size(path: str) -> (u64, u64) needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/sips")
+    for arg in ["-g", "pixelWidth", "-g", "pixelHeight", path.clone()] { command.args.push(arg.clone()) }
+    let text = try { std.text.from_utf8_lossy(std.sys.Process.run(command)?.stdout) } catch { _ => "" }
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    for line in std.text.split(text, "\n") {
+        let parts = std.text.split(std.text.trim(line).clone(), ": ")
+        if parts.len() != 2u64 { continue }
+        let n = json_u64(json_value("{\"n\":${parts[1u64]}}"), "n")
+        if parts[0u64] == "pixelWidth" { width = n }
+        if parts[0u64] == "pixelHeight" { height = n }
+    }
+    (width, height)
+}
+
+/// The size to send, or the same size when it already fits.
+priv fn fitted(width: u64, height: u64) -> (u64, u64) {
+    let patches = ((width + 31u64) / 32u64) * ((height + 31u64) / 32u64)
+    let longest = std.num.max(width, height)
+    if longest <= 2048u64 && patches <= 2500u64 { return (width, height) }
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let by_side = 2048.0 / longest.to_f64()
+    let scale = if by_side < 1.0 { by_side } else { 1.0 }
+    w = w * scale
+    h = h * scale
+    let by_area = square_root(2560000.0 / (w * h))
+    if by_area < 1.0 {
+        let across = w * by_area / 32.0
+        let down = h * by_area / 32.0
+        let a = std.f64.floor(across) / across
+        let b = std.f64.floor(down) / down
+        let trim = if a < b { a } else { b }
+        w = w * by_area * trim
+        h = h * by_area * trim
+    }
+    (std.f64.floor(w + 0.001).to_u64(), std.f64.floor(h + 0.001).to_u64())
+}
+
+/// The path to read the picture from: itself, or a smaller copy. "" when it is not a picture.
+pub fn image_prepared(path: str, scratch: str) -> str needs { std.sys.Process } {
+    let (width, height) = image_size(path)
+    if width == 0u64 || height == 0u64 { return "" }
+    let (w, h) = fitted(width, height)
+    if w == width && h == height { return path.clone() }
+    let command = std.sys.command("/usr/bin/sips")
+    for arg in ["-z", "$h", "$w", path.clone(), "--out", scratch.clone()] { command.args.push(arg.clone()) }
+    let ran = try { let done = std.sys.Process.run(command)?
+        true } catch { _ => false }
+    if ran { scratch.clone() } else { path.clone() }
+}

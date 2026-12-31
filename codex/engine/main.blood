@@ -1,7 +1,7 @@
-// Phase 0 of the Blood engine: sign in with ChatGPT and stream one reply.
+// Blood engine: a Codex-compatible agent signed in with ChatGPT.
 
 priv fn usage() -> str {
-    "blood-engine (phase 0)\n\n  login                 sign in with ChatGPT in your browser\n  status                who is signed in\n  models                models your account offers\n  ask [-m MODEL] TEXT   one streamed reply\n  logout [--forget]     end the session\n"
+    "blood-engine\n\n  app-server            serve the Codex app-server protocol on stdio\n  exec | review         run without the screen\n  resume | fork         open a saved session in the screen\n  archive | delete      manage saved sessions\n  mcp                   list, add and remove MCP servers\n  sandbox -- CMD        run a command in the sandbox\n  doctor | completion   check the setup, shell completion\n  login                 sign in with ChatGPT in your browser\n  status                who is signed in\n  models                models your account offers\n  ask [-m MODEL] TEXT   one streamed reply\n  logout [--forget]     end the session\n"
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } {
@@ -9,13 +9,42 @@ priv fn say(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(bytes.view_of()) catch { _ => {} }
 }
 
+/// Codex also takes shared options ahead of the subcommand: `-c k=v exec ...`.
+priv fn subcommand_first(args: [str]) -> Vec<str> {
+    let lead: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        let takes_value = arg == "-c" || arg == "--config" || arg == "-p" || arg == "--profile" || arg == "--enable" || arg == "--disable" || arg == "--add-dir" || arg == "-m" || arg == "--model"
+        if takes_value && i + 1u64 < args.len() {
+            lead.push(arg)
+            lead.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--search" {
+            lead.push(arg)
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let out: Vec<str> = []
+    if i >= args.len() { return args.to_vec() }
+    out.push(args[i].clone())
+    for a in lead { out.push(a.clone()) }
+    for k in (i + 1u64)..args.len() { out.push(args[k].clone()) }
+    out
+}
+
 priv fn run(args: [str]) -> u8 needs {
     http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs,
-    std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio
+    std.os.Libc, std.sys.Random, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ExecSys, McpProcSys
 } fails { AuthError } {
     let command = if args.len() > 0u64 { args[0u64].clone() } else { "" }
     match command {
-        "login" => {
+        "login" => if args.len() > 1u64 && args[1u64] == "status" {
+            say(if load_account().refresh_token.is_empty() { "Not logged in\n" } else { "Logged in using ChatGPT\n" })
+            0u8
+        } else {
             let account = login()?
             let email = account.email.clone()
             say("Signed in as $email. ChatGPT plan use is enabled.\n")
@@ -63,6 +92,50 @@ priv fn run(args: [str]) -> u8 needs {
             let used_out = turn.output_tokens
             std.sys.Stdio.eprintln("[$model] in=$used_in out=$used_out")
         }
+        "exec" | "e" => return run_exec(args[1u64..args.len()]),
+        "--version" | "-V" => {
+            say("codex-cli $ENGINE_VERSION (blood-engine)\n")
+            0u8
+        }
+        "features" => {
+            say("${list_features()}\n")
+            0u8
+        }
+        "mcp" => return mcp_command(args[1u64..args.len()]),
+        "sandbox" => return sandbox_command(args[1u64..args.len()]),
+        "doctor" => return doctor_command(args[1u64..args.len()]),
+        "completion" => return completion_command(args[1u64..args.len()]),
+        "archive" | "unarchive" | "delete" => return session_command(command, args[1u64..args.len()]),
+        "resume" | "fork" => return open_command(command, args[1u64..args.len()]),
+        "review" => {
+            let forwarded: Vec<str> = ["review"]
+            for a in args[1u64..args.len()] { forwarded.push(a.clone()) }
+            return run_exec(forwarded.view_of())
+        }
+        "app-server" => {
+            let overrides: Vec<str> = []
+            let profile = ""
+            let i: u64 = 1u64
+            while i < args.len() {
+                let flag = args[i].clone()
+                let value = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+                if flag == "-c" || flag == "--config" {
+                    overrides.push(value)
+                    i += 1u64
+                } else if flag == "--enable" || flag == "--disable" {
+                    let on = flag == "--enable"
+                    overrides.push("features.$value=$on")
+                    i += 1u64
+                } else if flag == "--profile" || flag == "-p" {
+                    profile = value
+                    i += 1u64
+                } else if flag == "--listen" {
+                    i += 1u64
+                }
+                i += 1u64
+            }
+            serve(overrides.view_of(), profile)
+        }
         "logout" => {
             let forget = args.len() > 1u64 && args[1u64] == "--forget"
             if logout(forget)? {
@@ -81,9 +154,10 @@ priv fn run(args: [str]) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks, ExecSys, McpProcSys } {
         let args = std.os.args()
-        try { run(args.view_of())? } catch {
+        let ordered = subcommand_first(args.view_of())
+        try { run(ordered.view_of())? } catch {
             AuthError.Bad { message } => {
                 std.sys.Stdio.eprintln("Error: $message")
                 1u8

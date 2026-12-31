@@ -1,0 +1,4 @@
+The Blood engine contains text ported from OpenAI Codex (https://github.com/openai/codex),
+Copyright OpenAI, licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0): the sandbox policy (sandbox.blood), the
+auto-reviewer policy (guardian_text.blood), and prompt and tool text sent to the model.

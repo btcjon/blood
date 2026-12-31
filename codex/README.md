@@ -7,6 +7,18 @@ An independent **Blood (`v0.0.26`)** CLI and interactive TUI client built on the
 
 **Official Codex owns authentication, tools, sandboxing, and approval policy enforcement.** This project does not read `~/.codex/auth.json`, does not call OAuth refresh endpoints, and does not talk to private ChatGPT backend URLs.
 
+## Our own engine (optional)
+
+`engine/` is a Blood replacement for the official program, signed in with "Sign in with ChatGPT".
+Official `codex` stays the default. What matches and what does not: `PARITY_PLAN.md`.
+
+```bash
+(cd engine && blood build . -o blood-engine)
+engine/blood-engine login        # opens your browser once
+./blood-codex --engine blood     # or BLOOD_CODEX_ENGINE=blood
+engine/blood-engine help         # exec, review, resume, fork, mcp, sandbox, doctor, ...
+```
+
 ## Architecture
 
 - `c_src/stdio_proc.c` + `stdio_proc.blood`: minimal POSIX subprocess stdio pipe shim (`spawn`, timeout-aware `read`, `write`, `close`, `poll_exit`, `kill_wait`, `bc_getcwd`) exposed to Blood as a `shareable extern service` with no `std.Unsafe`; buffers raw bytes (`Vec<u8>`) until `\n` and decodes complete records via `std.text.from_utf8_lossy` (zero `Builder.push_byte` traps on multibyte UTF-8 or split scalars). `main.blood` uses `process_cwd()` (POSIX `getcwd()`) when `-C` / `--cwd` is omitted instead of relying on `env("PWD")`.
@@ -24,7 +36,7 @@ In the screen, `!command` runs in the shell, `@name` lists files, Shift+Tab swit
 The command line matches `codex`: its subcommands (`exec`, `login`, `mcp`, `review`, ...) run the official program unchanged, and `blood-codex "question"`, `resume [--last|ID]`, `-m`, `-p` (profile), `-s`, `-a`, `-C`, `--add-dir`, `-i`, `-c`, `--enable`, `--search` and `--oss` work as they do there. One-shot runs of our own use `--prompt`.
 
 ```bash
-cd /opt/blood/codex
+cd /Users/jonbennett/Projects/blood-codex
 
 # Interactive TUI (spawns `codex app-server --listen stdio://`)
 ./blood-codex
@@ -49,7 +61,7 @@ Requires the official `codex` CLI installed and signed in (e.g., via `codex logi
 ## Build, Unit Tests & Acceptance Suite
 
 ```bash
-BLOOD=/Users/you/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood
+BLOOD=/Users/jonbennett/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood
 
 # Typecheck, ownership check, unit tests, and native build
 BLOOD_TOOLCHAIN=local "$BLOOD" check
@@ -89,7 +101,7 @@ Older results (before the 2026-12-30 fixes):
 - `python3 scripts/policy_pty_test.py`: **12/12 passed** (durable regression suite covering `80×24` narrow header visibility with long `cwd`, `110×32`→`80×24` resize, `/permissions` + `/config set approval_policy|sandbox_mode` + `/auto-approve` ON→OFF under `never`, next-turn `turn/start` `sandboxPolicy`/`approvalPolicy` enforcement on the existing thread, `/new` (`thread/start`) and `/resume` (`thread/resume`) sync, explicit `--auto-approve` vs `never`, and `Esc` modal cancellation). **Unsupported transition:** Codex `0.180.0` `turn/start` accepts `sandboxPolicy`/`approvalPolicy` per turn, so interactive policy changes apply on the next turn and on new/resumed threads; retroactive policy changes to an already in-flight turn are not supported.
 - Isolated `CODEX_HOME/config.toml` precedence & resume sync PTY probe: **passed** (`FROM_CONFIG`: `model='gpt-6.3-astra'`, `sandbox='read-only'`, `approvalPolicy='never'`; `CLI_OVERRIDE`: `model='gpt-5.4-codex'`, `sandbox='workspace-write'`, `approvalPolicy='on-request'`; `RESUME_SYNC_OK: True` syncing `gpt-6-luna` / `high`)
 - Live read-only `/opt/homebrew/bin/codex` (`0.180.0`) check from `/tmp`: `/model` opened `MODEL PICKER` with `[default]`, `efforts:...`, and `xhigh`; `/sessions` printed rich thread summaries (`- 01a2c734-d2ba-7f12-9f5f-2e7d5a028236 [notLoaded] (gpt-5.4-codex) —`, `- 01a2c732-bb12-7c42-8006-3dd9af84471f [notLoaded] (gpt-5.4-codex) —`); clean exit `rc=0`.
-- **Host proofs (`~/.local/bin/blood-codex`, symlink to `/opt/blood/codex/blood-codex`)**:
+- **Host proofs (`~/.local/bin/blood-codex`, symlink to `/Users/jonbennett/Projects/blood-codex/blood-codex`)**:
   - From `/tmp`: `/pwd` returned `/private/tmp` with stale `PWD` and with `PWD` unset (uses POSIX `getcwd()`).
   - From temp git repo: `blood-codex -p ...` returned `LIVE_TMP_OK` on thread `01a2c738-2206-7411-b881-5cbfc88a4f54`.
   - Resume of same thread: `~/.local/bin/blood-codex --resume-id 01a2c738-2206-7411-b881-5cbfc88a4f54 -p 'Reply with exactly: LIVE_RESUME_OK'` returned `LIVE_RESUME_OK`.

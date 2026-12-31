@@ -1,0 +1,953 @@
+// `blood-engine app-server`: the JSON-RPC protocol codex speaks, over stdio.
+
+pub const ENGINE_VERSION: str = "0.180.0"
+
+@derive(std.Default)
+pub struct Queued {
+    id: str
+    thread_id: str
+    input: str
+    client_id: str
+}
+
+pub struct Server {
+    threads: Vec<Thread> = []
+    running: Vec<(str, str)> = [] // (thread id, turn id)
+    queue: Vec<Queued> = []
+    overrides: Vec<str> = []
+    profile: str = ""
+    mcp_key: str = ""
+    features: Vec<(str, bool)> = []
+}
+
+priv fn result_line(bus: Bus, id: str, result: str) {
+    emit_raw(bus, jo([("id", id.clone()), ("result", result.clone())]))
+}
+
+priv fn error_line(bus: Bus, id: str, code: i64, message: str) {
+    emit_raw(bus, jo([("id", id.clone()), ("error", jo([("code", ji(code)), ("message", js(message))]))]))
+}
+
+priv fn find_thread(s: Server, id: str) -> Option<u64> {
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn running_turn(s: Server, thread_id: str) -> str {
+    for (t, turn) in s.running {
+        if t == thread_id { return turn.clone() }
+    }
+    ""
+}
+
+/// Loads a saved thread into memory; .None when there is no such thread.
+priv fn open_thread(mut s: Server, id: str) -> Option<u64> needs { ExecSys, std.sys.Fs } {
+    if find_thread(s, id) is .Some(i) { return .Some(i) }
+    match load_thread(id) {
+        .Some(t) => {
+            s.threads.push(t.clone())
+            .Some(s.threads.len() - 1u64)
+        }
+        .None => .None,
+    }
+}
+
+priv fn thread_sandbox(t: Thread) -> str {
+    if t.sandbox == "danger-full-access" { return jo([("type", js("dangerFullAccess"))]) }
+    if t.sandbox == "read-only" { return jo([("type", js("readOnly")), ("networkAccess", jb(t.network))]) }
+    jo([("type", js("workspaceWrite")), ("writableRoots", jstrs(t.writable_roots.view_of())), ("networkAccess", jb(t.network)), ("excludeTmpdirEnvVar", "false"), ("excludeSlashTmp", "false")])
+}
+
+priv fn thread_json(s: Server, t: Thread, with_turns: bool) -> str needs { ExecSys } {
+    let status = if running_turn(s, t.id).is_empty() { jo([("type", js("idle"))]) } else { jo([("type", js("active")), ("activeFlags", "[]")]) }
+    let turns = if with_turns { ja(t.turns.view_of()) } else { "[]" }
+    jo([
+        ("id", js(t.id)), ("sessionId", js(t.id)), ("forkedFromId", js_or_null(t.forked_from)), ("parentThreadId", js_or_null(t.parent)),
+        ("preview", js(t.preview)), ("ephemeral", jb(t.ephemeral)), ("modelProvider", js(t.provider)), ("model", js(t.model)),
+        ("reasoningEffort", js_or_null(t.effort)), ("createdAt", jn(t.created_at)), ("updatedAt", jn(t.updated_at)), ("recencyAt", jn(t.updated_at)),
+        ("status", status), ("path", js(session_path(t.id))), ("cwd", js(t.cwd)), ("cliVersion", js(ENGINE_VERSION)),
+        ("originator", js("blood-engine")), ("source", js("vscode")), ("gitInfo", "null"), ("name", js_or_null(t.name)), ("turns", turns), ("environments", ja([jo([("environmentId", js("local")), ("cwd", js(t.cwd)), ("runtimeWorkspaceRoots", jstrs([t.cwd.clone()]))])])), ("extra", "null"), ("attachedToThreadId", "null"), ("section", "null"), ("sectionEnteredAt", "null"), ("projectId", "null"), ("historyMode", js("paginated")),
+        ("canAcceptDirectInput", "true"), ("threadSource", "null"), ("agentNickname", "null"), ("agentRole", "null"), ("daybreakEnabled", "null"), ("daybreakProgramPropagationEnrolled", "false"),
+    ])
+}
+
+priv fn session_json(s: Server, t: Thread, with_turns: bool) -> str needs { ExecSys } {
+    jo([
+        ("thread", thread_json(s, t, with_turns)), ("model", js(t.model)), ("modelProvider", js(t.provider)), ("serviceTier", "null"),
+        ("cwd", js(t.cwd)), ("runtimeWorkspaceRoots", jstrs([t.cwd.clone()])), ("instructionSources", "[]"),
+        ("approvalPolicy", js(t.approval)), ("approvalsReviewer", js("user")), ("sandbox", thread_sandbox(t)), ("reasoningEffort", js_or_null(t.effort)),
+    ])
+}
+
+priv fn toml_value(value: std.json.Value) -> str { value.encode() }
+
+/// Applies the request's settings on top of the thread.
+priv fn apply_params(mut t: Thread, p: std.json.Value) {
+    let model = json_str(p, "model")
+    if !model.is_empty() { t.model = model }
+    let cwd = json_str(p, "cwd")
+    if !cwd.is_empty() { t.cwd = cwd }
+    let effort = json_str(p, "effort")
+    if !effort.is_empty() { t.effort = effort }
+    let summary = json_str(p, "summary")
+    if !summary.is_empty() { t.summary = summary }
+    let approval = json_str(p, "approvalPolicy")
+    if !approval.is_empty() { t.approval = approval }
+    let mode = json_str(p, "sandbox")
+    if !mode.is_empty() { t.sandbox = mode }
+    let developer = json_str(p, "developerInstructions")
+    if !developer.is_empty() { t.developer_instructions = developer }
+    let base = json_str(p, "baseInstructions")
+    if !base.is_empty() { t.base_instructions = base }
+    let policy = json_field(p, "sandboxPolicy")
+    let kind = json_str(policy, "type")
+    if !kind.is_empty() {
+        t.sandbox = if kind == "dangerFullAccess" { "danger-full-access" } else if kind == "readOnly" { "read-only" } else { "workspace-write" }
+        t.network = json_bool(policy, "networkAccess", false)
+        if kind == "workspaceWrite" { t.writable_roots = str_items(policy, "writableRoots") }
+    }
+    let collab = json_field(p, "collaborationMode")
+    let collab_mode = json_str(collab, "mode")
+    if !collab_mode.is_empty() {
+        t.collaboration = collab_mode
+        let settings = json_field(collab, "settings")
+        let m = json_str(settings, "model")
+        if !m.is_empty() { t.model = m }
+        let e = json_str(settings, "reasoning_effort")
+        if !e.is_empty() { t.effort = e }
+    }
+}
+
+priv fn new_thread(s: Server, p: std.json.Value) -> Thread needs { ExecSys, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cwd = json_str(p, "cwd")
+    if cwd.is_empty() { cwd = process_cwd() }
+    let overrides = s.overrides.clone()
+    if true {
+        let keys = json_keys(json_field(p, "config"))
+        for key in keys {
+            let value = toml_value(json_field(json_field(p, "config"), key))
+            overrides.push("$key=$value")
+        }
+    }
+    let config = cfg_load(cwd, s.profile, overrides.view_of())
+    let base_url = ""
+    let env_key = ""
+    if config.model_provider != "openai" {
+        let provider = json_field(json_field(json_value(config.raw_json), "model_providers"), config.model_provider)
+        base_url = json_str(provider, "base_url")
+        env_key = json_str(provider, "env_key")
+    }
+    let now = now_ms() / 1000u64
+    let t = Thread {
+        id: new_id(), cwd: cwd, model: config.model.clone(), provider: config.model_provider.clone(), base_url: base_url, env_key: env_key,
+        effort: config.effort.clone(), summary: config.reasoning_summary.clone(), approval: config.approval_policy.clone(),
+        sandbox: config.sandbox_mode.clone(), writable_roots: config.writable_roots.clone(), network: config.network_access,
+        created_at: now, updated_at: now, ephemeral: json_bool(p, "ephemeral", false), profile: s.profile.clone(), overrides: overrides,
+        tokens: Tokens {}, last_tokens: Tokens {},
+    }
+    apply_params(mut t, p)
+    t
+}
+
+priv fn mcp_specs_for(states: [McpTool]) -> Vec<str> {
+    let out: Vec<str> = []
+    for tool in states {
+        let schema = if tool.input_schema.is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { tool.input_schema.clone() }
+        out.push(jo([("type", js("function")), ("name", js(tool.function_name)), ("description", js(tool.description)), ("strict", "false"), ("parameters", schema)]))
+    }
+    out
+}
+
+priv fn pairs(value: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if true {
+        let keys = json_keys(value)
+        for key in keys { out.push((key.clone(), json_str(value, key))) }
+    }
+    out
+}
+
+priv fn mcp_configs(servers: str) -> Vec<McpServerConfig> {
+    let out: Vec<McpServerConfig> = []
+    let root = json_value(servers)
+    if true {
+        let names = json_keys(root)
+        for name in names {
+            let v = json_field(root, name)
+            out.push(McpServerConfig {
+                name: name.clone(), command: json_str(v, "command"), args: str_items(v, "args"), env: pairs(json_field(v, "env")),
+                cwd: json_str(v, "cwd"), url: json_str(v, "url"), bearer_token_env_var: json_str(v, "bearer_token_env_var"),
+                headers: pairs(json_field(v, "http_headers")), enabled: json_bool(v, "enabled", true),
+                startup_timeout_ms: json_u64(v, "startup_timeout_sec") * 1000u64, tool_timeout_ms: json_u64(v, "tool_timeout_sec") * 1000u64,
+                enabled_tools: str_items(v, "enabled_tools"), disabled_tools: str_items(v, "disabled_tools"),
+            })
+        }
+    }
+    out
+}
+
+priv fn state_json(state: McpServerState) -> str {
+    let tools: Vec<(str, str)> = []
+    for tool in state.tools {
+        let schema = if tool.input_schema.is_empty() { "{}" } else { tool.input_schema.clone() }
+        tools.push((tool.name.clone(), jo([("name", js(tool.name)), ("description", js(tool.description)), ("inputSchema", schema)])))
+    }
+    let status = if state.ready { "connected" } else { "failed" }
+    jo([
+        ("name", js(state.name)), ("runtimeStatus", js(status)), ("pluginId", "null"), ("httpOrigin", "null"), ("serverInfo", "null"),
+        ("serverCapabilities", "null"), ("toolListMeta", "null"), ("tools", jo(tools.view_of())), ("toolsError", js_or_null(state.error)),
+        ("resources", state.resources_json.clone()), ("resourceTemplates", "[]"), ("authStatus", js("unsupported")),
+    ])
+}
+
+/// Owns the MCP connections; everyone else talks to it through jobs.
+priv fn mcp_worker(bus: Bus) needs { McpProcSys, ExecSys, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hub = mcp_start([])
+    while true {
+        let job = try { bus.mcp.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if job.kind == "start" {
+            let configs = mcp_configs(job.args)
+            for c in configs {
+                emit(bus, "mcpServer/startupStatus/updated", jo([("name", js(c.name)), ("status", js("starting")), ("error", "null")]))
+            }
+            let old = std.mem.replace(mut hub, mcp_start(configs.view_of()))
+            mcp_stop(move old)
+            let tools = mcp_tools(hub)
+            let states: Vec<str> = []
+            for state in mcp_states(hub) {
+                let status = if state.ready { "ready" } else { "failed" }
+                emit(bus, "mcpServer/startupStatus/updated", jo([("name", js(state.name)), ("status", js(status)), ("error", js_or_null(state.error))]))
+                states.push(state_json(state))
+            }
+            let specs = mcp_specs_for(tools.view_of())
+            let listed = ja(states.view_of())
+            let harmless: Vec<str> = []
+            for tool in tools {
+                if tool.read_only { harmless.push(tool.function_name.clone()) }
+            }
+            bus.board.with { mut b => {
+                b.mcp_readonly = harmless.clone()
+                b.mcp_specs = specs.clone()
+                b.mcp_states = listed.clone()
+                b.mcp_ready = true
+            } }
+        } else if job.kind == "resource" {
+            let out = mcp_read_resource(mut hub, job.server, job.name)
+            post_reply(bus, job.key, jo([("ok", jb(out.ok)), ("text", js(out.text)), ("result", js(out.result_json))]))
+        } else {
+            let out = mcp_call(mut hub, job.name, job.args)
+            post_reply(bus, job.key, jo([("ok", jb(out.ok)), ("text", js(out.text)), ("result", js(out.result_json))]))
+        }
+    }
+    mcp_stop(move hub)
+}
+
+priv fn worker(bus: Bus) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.sys.Process, std.sys.Random, std.os.Libc } {
+    while true {
+        let job = try { bus.jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        // MCP tools should be known before the first request.
+        let waited: u64 = 0u64
+        while waited < 3000u64 && !(bus.board.with { mut b => b.mcp_ready }) {
+            if !nap(10u64) { break }
+            waited += 1u64
+        }
+        let child = job.kind == "child"
+        let done = run_job(bus, job)
+        if child {
+            finish_child(bus, done)
+        } else {
+            let sent = bus.inbox.try_send(Msg.Finished { thread: done })
+        }
+    }
+}
+
+priv fn start_job(bus: Bus, mut s: Server, index: u64, kind: str, input: str, extra: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let turn_id = new_id()
+    let t = s.threads[index].clone()
+    s.running.push((t.id.clone(), turn_id.clone()))
+    let sent = bus.jobs.try_send(Job { kind: kind.clone(), turn_id: turn_id.clone(), input: input.clone(), extra: extra.clone(), thread: t })
+    turn_id
+}
+
+priv fn turn_started_json(id: str) -> str {
+    jo([("turn", jo([("id", js(id)), ("items", "[]"), ("itemsView", js("notLoaded")), ("status", js("inProgress")), ("error", "null"), ("startedAt", "null"), ("completedAt", "null"), ("durationMs", "null")]))])
+}
+
+priv fn queued_json(q: Queued) -> str {
+    jo([("id", js(q.id)), ("input", q.input.clone()), ("clientUserMessageId", js(q.client_id)), ("responsesapiClientMetadata", "null")])
+}
+
+priv fn queue_list(s: Server, thread_id: str) -> str {
+    let out: Vec<str> = []
+    for q in s.queue {
+        if q.thread_id == thread_id { out.push(queued_json(q)) }
+    }
+    ja(out.view_of())
+}
+
+priv fn queue_changed(bus: Bus, s: Server, thread_id: str) needs { std.sys.Clock } {
+    emit(bus, "thread/queue/changed", jo([("threadId", js(thread_id)), ("queuedSubmissions", queue_list(s, thread_id))]))
+}
+
+priv fn finished(bus: Bus, mut s: Server, done: Thread) needs { std.sys.Random, std.sys.Clock, ExecSys, std.sys.Fs } {
+    let id = done.id.clone()
+    let keep: Vec<(str, str)> = []
+    for (t, turn) in s.running {
+        if t != id { keep.push((t.clone(), turn.clone())) }
+    }
+    s.running = keep
+    let .Some(i) = find_thread(s, id) else { return }
+    // Settings changed while the turn ran stay as the user left them.
+    let now = s.threads[i].clone()
+    let merged = done.clone()
+    merged.model = now.model.clone()
+    merged.cwd = now.cwd.clone()
+    merged.effort = now.effort.clone()
+    merged.approval = now.approval.clone()
+    merged.sandbox = now.sandbox.clone()
+    merged.writable_roots = now.writable_roots.clone()
+    merged.network = now.network
+    merged.collaboration = now.collaboration.clone()
+    merged.name = now.name.clone()
+    merged.archived = now.archived
+    s.threads[i] = merged
+    save_thread(s.threads[i])
+    let next: Option<u64> = .None
+    for k in 0..s.queue.len() {
+        if next.is_none() && s.queue[k].thread_id == id { next = .Some(k) }
+    }
+    if next is .Some(at) {
+        let q = try { std.Vec.take(mut s.queue, at)? } catch { std.NotFound { .. } => return }
+        queue_changed(bus, s, id)
+        let started = start_job(bus, mut s, i, "turn", q.input, "")
+    }
+}
+
+priv fn effort_json(name: str) -> str {
+    jo([("reasoningEffort", js(name)), ("description", js("$name reasoning"))])
+}
+
+priv fn model_entry(slug: str, display: str, first: bool) -> str {
+    let efforts = ja([effort_json("low"), effort_json("medium"), effort_json("high"), effort_json("xhigh")])
+    jo([("id", js(slug)), ("model", js(slug)), ("displayName", js(display)), ("description", js("")), ("hidden", "false"), ("supportedReasoningEfforts", efforts), ("defaultReasoningEffort", js("medium")), ("isDefault", jb(first)), ("upgrade", "null")])
+}
+
+priv fn model_list(s: Server) -> str needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.os.Libc } {
+    let out: Vec<str> = []
+    let names: Vec<str> = try { list_models(fresh_account()?.access_token)? } catch { AuthError.Bad { .. } => [] }
+    for name in names { out.push(model_entry(name, name, out.is_empty())) }
+    if out.is_empty() {
+        let config = cfg_load(".", s.profile, s.overrides.view_of())
+        out.push(model_entry(config.model, config.model, true))
+    }
+    jo([("data", ja(out.view_of())), ("nextCursor", "null")])
+}
+
+priv fn feature(name: str, enabled: bool) -> str {
+    jo([("name", js(name)), ("stage", js("stable")), ("displayName", "null"), ("description", "null"), ("announcement", "null"), ("enabled", jb(enabled)), ("defaultEnabled", "true")])
+}
+
+priv fn skills_json(cwd: str) -> str needs { ExecSys, std.sys.Fs } {
+    let skills: Vec<str> = []
+    for skill in ctx_skills(cwd) {
+        skills.push(jo([("name", js(skill.name)), ("description", js(skill.description)), ("path", js(skill.path)), ("scope", js(skill.scope)), ("enabled", jb(skill.enabled)), ("pluginId", "null")]))
+    }
+    jo([("cwd", js(cwd)), ("skills", ja(skills.view_of())), ("errors", "[]")])
+}
+
+priv fn hooks_json(cwd: str, s: Server) -> str needs { ExecSys, std.sys.Fs } {
+    let config = cfg_load(cwd, s.profile, s.overrides.view_of())
+    let root = json_value(config.hooks_json)
+    let hooks: Vec<str> = []
+    if true {
+        let events = json_keys(root)
+        for event in events {
+            for group in json_items(json_field(root, event)) {
+                for hook in json_items(json_field(group, "hooks")) {
+                    let first = std.text.lower(event)
+                    let order = hooks.len()
+                    let command = json_str(hook, "command")
+                    let matcher = json_str(group, "matcher")
+                    let hash = hook_hash(event, matcher, command, json_u64(hook, "timeout"))
+                    let trust = if hook_trusted(config.raw_json, hash) { "trusted" } else { "untrusted" }
+                    let home = cfg_home()
+                    let name = "${first[0u64..1u64]}${event[1u64..event.len()]}"
+                    hooks.push(jo([("key", js("$home/config.toml:${hook_event_key(event)}:$order:0")), ("eventName", js(name)), ("matcher", js_or_null(json_str(group, "matcher"))), ("handlerType", js("command")), ("command", js(json_str(hook, "command"))), ("async", "false"), ("timeoutSec", "600"), ("statusMessage", "null"), ("sourcePath", js(cfg_home())), ("source", js("user")), ("displayOrder", jn(order)), ("enabled", "true"), ("isManaged", "false"), ("currentHash", js(hash)), ("trustStatus", js(trust))]))
+                }
+            }
+        }
+    }
+    jo([("cwd", js(cwd)), ("hooks", ja(hooks.view_of())), ("warnings", "[]"), ("errors", "[]")])
+}
+
+priv fn cwd_list(s: Server, p: std.json.Value) -> Vec<str> needs { ExecSys } {
+    let cwds = str_items(p, "cwds")
+    if cwds.is_empty() {
+        let one = json_str(p, "cwd")
+        if one.is_empty() {
+            one = if s.threads.is_empty() { process_cwd() } else { s.threads[s.threads.len() - 1u64].cwd.clone() }
+        }
+        cwds.push(one)
+    }
+    cwds
+}
+
+priv fn list_threads(s: Server, p: std.json.Value) -> str needs { ExecSys, std.sys.Fs } {
+    let archived = json_bool(p, "archived", false)
+    let search = std.text.lower(json_str(p, "searchTerm"))
+    let cwd = json_str(p, "cwd")
+    let all: Vec<Thread> = []
+    let seen: Vec<str> = []
+    for t in s.threads {
+        seen.push(t.id.clone())
+        all.push(t.clone())
+    }
+    for id in saved_thread_ids() {
+        if seen.contains(id) { continue }
+        if load_thread(id) is .Some(t) { all.push(t.clone()) }
+    }
+    let wanted: Vec<Thread> = []
+    for t in all {
+        if t.archived != archived || t.ephemeral || !t.parent.is_empty() || t.preview.is_empty() { continue }
+        if !cwd.is_empty() && t.cwd != cwd { continue }
+        let name = std.text.lower(t.name)
+        let preview = std.text.lower(t.preview)
+        if !search.is_empty() && !name.contains(search) && !preview.contains(search) { continue }
+        // Newest first.
+        let at: u64 = 0u64
+        while at < wanted.len() && wanted[at].updated_at >= t.updated_at { at += 1u64 }
+        try { std.Vec.insert(mut wanted, at, t.clone())? } catch { std.NotFound { .. } => {} }
+    }
+    let asked = json_u64(p, "limit")
+    let limit = if asked == 0u64 { 25u64 } else { asked }
+    let out: Vec<str> = []
+    for t in wanted {
+        if out.len() >= limit { break }
+        let shown = thread_json(s, t, false)
+        out.push(if search.is_empty() { shown } else { jo([("thread", shown), ("snippet", js(t.preview))]) })
+    }
+    jo([("data", ja(out.view_of())), ("nextCursor", "null"), ("backwardsCursor", "null")])
+}
+
+/// Handles one request. Returns false for a method this engine does not offer.
+priv fn handle(bus: Bus, mut s: Server, id: str, method: str, p: std.json.Value) -> bool needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Process } {
+    let thread_id = json_str(p, "threadId")
+    match method {
+        "initialize" => {
+            let home = cfg_home()
+            result_line(bus, id, jo([("userAgent", js("blood-engine/$ENGINE_VERSION")), ("codexHome", js(home)), ("platformFamily", js("unix")), ("platformOs", js("macos"))]))
+        }
+        "thread/start" => {
+            let t = new_thread(s, p)
+            let config = cfg_load(t.cwd, t.profile, t.overrides.view_of())
+            if config.mcp_servers_json != s.mcp_key && config.mcp_servers_json.len() > 2u64 {
+                s.mcp_key = config.mcp_servers_json.clone()
+                bus.board.with { mut b => { b.mcp_ready = false; } }
+                let sent = bus.mcp.try_send(McpJob { key: "start", kind: "start", args: config.mcp_servers_json.clone() })
+            }
+            s.threads.push(t)
+            let at = s.threads.len() - 1u64
+            result_line(bus, id, session_json(s, s.threads[at], false))
+            emit(bus, "thread/started", jo([("thread", thread_json(s, s.threads[at], false))]))
+        }
+        "thread/resume" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "no rollout found for thread id $thread_id")
+                return true
+            }
+            apply_params(mut s.threads[i], p)
+            result_line(bus, id, session_json(s, s.threads[i], !json_bool(p, "excludeTurns", false)))
+        }
+        "thread/fork" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            let fork = s.threads[i].clone()
+            fork.forked_from = fork.id.clone()
+            fork.id = new_id()
+            fork.running = []
+            fork.name = ""
+            fork.archived = false
+            fork.updated_at = now_ms() / 1000u64
+            apply_params(mut fork, p)
+            save_thread(fork)
+            s.threads.push(fork)
+            let at = s.threads.len() - 1u64
+            result_line(bus, id, session_json(s, s.threads[at], true))
+            emit(bus, "thread/started", jo([("thread", thread_json(s, s.threads[at], false))]))
+        }
+        "thread/list" | "thread/search" => result_line(bus, id, list_threads(s, p)),
+        "thread/loaded/list" => {
+            let ids: Vec<str> = []
+            for t in s.threads { ids.push(t.id.clone()) }
+            result_line(bus, id, jo([("data", jstrs(ids.view_of())), ("nextCursor", "null")]))
+        }
+        "thread/read" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            result_line(bus, id, jo([("thread", thread_json(s, s.threads[i], json_bool(p, "includeTurns", false)))]))
+        }
+        "thread/name/set" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            s.threads[i].name = json_str(p, "name")
+            save_thread(s.threads[i])
+            result_line(bus, id, "{}")
+            emit(bus, "thread/name/updated", jo([("threadId", js(thread_id)), ("threadName", js(s.threads[i].name))]))
+        }
+        "thread/archive" | "thread/unarchive" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            s.threads[i].archived = method == "thread/archive"
+            save_thread(s.threads[i])
+            if method == "thread/archive" {
+                result_line(bus, id, "{}")
+                emit(bus, "thread/archived", jo([("threadId", js(thread_id))]))
+            } else {
+                // codex answers for a stored thread here, which leaves these two unset.
+                let stored = thread_json(s, s.threads[i], false).replace("\"canAcceptDirectInput\":true", "\"canAcceptDirectInput\":null").replace("\"daybreakProgramPropagationEnrolled\":false", "\"daybreakProgramPropagationEnrolled\":null")
+                let at = stored.find("\"environments\":") catch { _ => stored.len() }
+                let after = stored.find(",\"extra\"") catch { _ => stored.len() }
+                if at < after { stored = "${stored[0u64..at]}\"environments\":null${stored[after..stored.len()]}" }
+                result_line(bus, id, jo([("thread", stored)]))
+                emit(bus, "thread/unarchived", jo([("threadId", js(thread_id))]))
+            }
+        }
+        "thread/delete" => {
+            let kept: Vec<Thread> = []
+            for t in s.threads {
+                if t.id != thread_id { kept.push(t.clone()) }
+            }
+            s.threads = kept
+            if !thread_id.is_empty() && !thread_id.contains("/") { std.sys.Fs.remove(session_path(thread_id)) catch { _ => {} } }
+            result_line(bus, id, "{}")
+            emit(bus, "thread/deleted", jo([("threadId", js(thread_id))]))
+        }
+        "thread/unsubscribe" => result_line(bus, id, jo([("status", js("unsubscribed"))])),
+        "thread/settings/update" => {
+            if find_thread(s, thread_id) is .Some(i) { apply_params(mut s.threads[i], p) }
+            result_line(bus, id, "{}")
+        }
+        "thread/revert" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            // Drop the named turn and everything after it.
+            let target = json_str(p, "turnId")
+            let kept: Vec<str> = []
+            for turn in s.threads[i].turns {
+                if json_str(json_value(turn), "id") == target { break }
+                kept.push(turn.clone())
+            }
+            let users: u64 = 0u64
+            for turn in kept {
+                for item in json_items(json_field(json_value(turn), "items")) {
+                    if json_str(item, "type") == "userMessage" { users += 1u64 }
+                }
+            }
+            let history: Vec<str> = []
+            let count: u64 = 0u64
+            for raw in s.threads[i].history {
+                let v = json_value(raw)
+                if json_str(v, "type") == "message" && json_str(v, "role") == "user" {
+                    let first = json_items(json_field(v, "content"))
+                    let text = if first.is_empty() { "" } else { json_str(first[0u64], "text") }
+                    if !text.starts_with("<environment_context>") && !text.starts_with("# AGENTS.md") {
+                        if count >= users { break }
+                        count += 1u64
+                    }
+                }
+                history.push(raw.clone())
+            }
+            s.threads[i].history = history
+            s.threads[i].turns = kept
+            save_thread(s.threads[i])
+            result_line(bus, id, jo([("thread", thread_json(s, s.threads[i], true))]))
+            emit(bus, "thread/reverted", jo([("threadId", js(thread_id))]))
+        }
+        "thread/goal/set" | "thread/goal/get" | "thread/goal/clear" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            if method == "thread/goal/get" {
+                result_line(bus, id, jo([("goal", goal_json(s.threads[i]))]))
+            } else if method == "thread/goal/clear" {
+                let had = !s.threads[i].goal.is_empty()
+                s.threads[i].goal = ""
+                s.threads[i].goal_status = ""
+                save_thread(s.threads[i])
+                result_line(bus, id, jo([("cleared", jb(had))]))
+                emit(bus, "thread/goal/cleared", jo([("threadId", js(thread_id))]))
+            } else {
+                let objective = json_str(p, "objective")
+                if !objective.is_empty() {
+                    s.threads[i].goal = objective.clone()
+                    s.threads[i].goal_status = "active"
+                    s.threads[i].goal_used = 0u64
+                    s.threads[i].goal_started = now_ms() / 1000u64
+                }
+                let status = json_str(p, "status")
+                if !status.is_empty() { s.threads[i].goal_status = status }
+                let budget = json_u64(p, "tokenBudget")
+                if budget > 0u64 { s.threads[i].goal_budget = budget }
+                save_thread(s.threads[i])
+                result_line(bus, id, jo([("goal", goal_json(s.threads[i]))]))
+                goal_event(bus, s.threads[i], "")
+                if !objective.is_empty() && running_turn(s, thread_id).is_empty() {
+                    let input = ja([jo([("type", js("text")), ("text", js("Work toward this goal. When it is achieved, call update_goal with status complete.\n\nGoal: $objective"))])])
+                    let started = start_job(bus, mut s, i, "turn", input, "")
+                }
+            }
+        }
+        "thread/compact/start" | "thread/shellCommand" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            if !running_turn(s, thread_id).is_empty() {
+                error_line(bus, id, -32600, "a turn is already running")
+                return true
+            }
+            result_line(bus, id, "{}")
+            let kind = if method == "thread/compact/start" { "compact" } else { "shell" }
+            let started = start_job(bus, mut s, i, kind, "[]", json_str(p, "command"))
+        }
+        "turn/start" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            apply_params(mut s.threads[i], p)
+            let input = json_field(p, "input").encode()
+            let active = running_turn(s, thread_id)
+            if !active.is_empty() {
+                bus.board.with { mut b => { b.steers.push((active.clone(), input.clone())); } }
+                result_line(bus, id, turn_started_json(active))
+                return true
+            }
+            let turn = start_job(bus, mut s, i, "turn", input, "")
+            result_line(bus, id, turn_started_json(turn))
+        }
+        "turn/steer" => {
+            let active = running_turn(s, thread_id)
+            if active.is_empty() {
+                error_line(bus, id, -32600, "no active turn to steer")
+            } else if active != json_str(p, "expectedTurnId") {
+                error_line(bus, id, -32600, "expected turn id does not match the active turn")
+            } else {
+                let input = json_field(p, "input").encode()
+                bus.board.with { mut b => { b.steers.push((active.clone(), input.clone())); } }
+                result_line(bus, id, jo([("turnId", js(active))]))
+            }
+        }
+        "turn/interrupt" => {
+            let active = running_turn(s, thread_id)
+            if !active.is_empty() { bus.board.with { mut b => { b.interrupts.push(active.clone()); } } }
+            result_line(bus, id, "{}")
+        }
+        "thread/approveGuardianDeniedAction" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            let event = json_field(p, "event")
+            if json_str(event, "id").is_empty() {
+                error_line(bus, id, -32600, "invalid Guardian denial event: missing field `id`")
+            } else {
+                s.threads[i].history.push(denied_action_approval(event))
+                result_line(bus, id, "{}")
+            }
+        }
+        "review/start" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            let target = json_field(p, "target")
+            let input = ja([jo([("type", js("text")), ("text", js(review_prompt(target))), ("text_elements", "[]")])])
+            let turn = start_job(bus, mut s, i, "review", input, review_hint(target))
+            let asked = jo([("type", js("userMessage")), ("id", js(turn)), ("clientId", "null"), ("content", ja([jo([("type", js("text")), ("text", js(review_prompt(target))), ("text_elements", "[]")])])), ("startedAtMs", "null"), ("completedAtMs", "null")])
+            let started = jo([("id", js(turn)), ("clientTurnId", "null"), ("rootTurnId", "null"), ("items", ja([asked])), ("itemsView", js("notLoaded")), ("status", js("inProgress")), ("error", "null"), ("startedAt", "null"), ("completedAt", "null"), ("durationMs", "null")])
+            result_line(bus, id, jo([("turn", started), ("reviewThreadId", js(thread_id))]))
+        }
+        "thread/queue/add" => {
+            let .Some(i) = open_thread(mut s, thread_id) else {
+                error_line(bus, id, -32600, "thread not found: $thread_id")
+                return true
+            }
+            let q = Queued { id: new_id(), thread_id: thread_id.clone(), input: json_field(p, "input").encode(), client_id: json_str(p, "clientUserMessageId") }
+            result_line(bus, id, jo([("queuedSubmission", queued_json(q))]))
+            if running_turn(s, thread_id).is_empty() {
+                let started = start_job(bus, mut s, i, "turn", q.input, "")
+            } else {
+                s.queue.push(q)
+                queue_changed(bus, s, thread_id)
+            }
+        }
+        "thread/queue/list" => result_line(bus, id, jo([("data", queue_list(s, thread_id)), ("nextCursor", "null")])),
+        "thread/queue/delete" => {
+            let target = json_str(p, "queuedSubmissionId")
+            let keep: Vec<Queued> = []
+            let found = false
+            for q in s.queue {
+                if q.id == target { found = true } else { keep.push(q.clone()) }
+            }
+            s.queue = keep
+            result_line(bus, id, jo([("deleted", jb(found))]))
+            queue_changed(bus, s, thread_id)
+        }
+        "thread/backgroundTerminals/list" => {
+            let out: Vec<str> = []
+            if find_thread(s, thread_id) is .Some(i) {
+                for run in s.threads[i].running {
+                    let pid = run.proc.id
+                    out.push(jo([("itemId", js(run.item_id)), ("processId", js("$pid")), ("command", js(run.shown)), ("cwd", js(run.proc.cwd))]))
+                }
+            }
+            result_line(bus, id, jo([("data", ja(out.view_of())), ("nextCursor", "null")]))
+        }
+        "thread/backgroundTerminals/clean" => {
+            if find_thread(s, thread_id) is .Some(i) {
+                for run in s.threads[i].running {
+                    exec_kill(run.proc)
+                    let code = exec_exit(run.proc)
+                    exec_close(run.proc)
+                }
+                s.threads[i].running = []
+            }
+            result_line(bus, id, "{}")
+        }
+        "model/list" => result_line(bus, id, model_list(s)),
+        "account/read" => {
+            let account = load_account()
+            let shown = if account.refresh_token.is_empty() { "null" } else { jo([("type", js("chatgpt")), ("email", js(account.email)), ("planType", js("unknown"))]) }
+            result_line(bus, id, jo([("account", shown), ("userId", "null"), ("workspaceRouting", "null"), ("requiresOpenaiAuth", jb(account.refresh_token.is_empty()))]))
+        }
+        "account/logout" => {
+            let done = try { logout(false)? } catch { AuthError.Bad { .. } => false }
+            result_line(bus, id, "{}")
+            emit(bus, "account/updated", jo([("authMode", "null"), ("planType", "null")]))
+        }
+        "account/login/start" => error_line(bus, id, -32600, "sign in from a terminal with `blood-engine login`"),
+        "account/rateLimits/read" => error_line(bus, id, -32600, "rate limits are not reported on this route; see ChatGPT Settings, Usage"),
+        "config/read" => {
+            let cwds = cwd_list(s, p)
+            let config = cfg_load(cwds[0u64], s.profile, s.overrides.view_of())
+            let fields: Vec<(str, str)> = [("config", config.raw_json.clone()), ("origins", "{}")]
+            if json_bool(p, "includeLayers", false) { fields.push(("layers", "null")) }
+            result_line(bus, id, jo(fields.view_of()))
+        }
+        "config/value/write" | "config/batchWrite" => {
+            let edits: Vec<std.json.Value> = if method == "config/value/write" { [p.clone()] } else { json_items(json_field(p, "edits")) }
+            let failure = ""
+            for edit in edits {
+                if failure.is_empty() { failure = cfg_write_value(json_str(edit, "keyPath"), json_field(edit, "value").encode()) }
+            }
+            if failure.is_empty() {
+                let home = cfg_home()
+                result_line(bus, id, jo([("status", js("ok")), ("version", js("1")), ("filePath", js("$home/config.toml")), ("overriddenMetadata", "null")]))
+            } else {
+                error_line(bus, id, -32600, failure)
+            }
+        }
+        "skills/list" => {
+            let out: Vec<str> = []
+            for cwd in cwd_list(s, p) { out.push(skills_json(cwd)) }
+            result_line(bus, id, jo([("data", ja(out.view_of()))]))
+        }
+        "hooks/list" => {
+            let out: Vec<str> = []
+            for cwd in cwd_list(s, p) { out.push(hooks_json(cwd, s)) }
+            result_line(bus, id, jo([("data", ja(out.view_of()))]))
+        }
+        "mcpServerStatus/list" => {
+            let waited: u64 = 0u64
+            while waited < 500u64 && !(bus.board.with { mut b => b.mcp_ready }) {
+                std.sys.Clock.sleep(std.time.millis(20))
+                waited += 1u64
+            }
+            let states = bus.board.with { mut b => b.mcp_states.clone() }
+            result_line(bus, id, jo([("data", states), ("nextCursor", "null")]))
+        }
+        "config/mcpServer/reload" => {
+            if !s.mcp_key.is_empty() { let sent = bus.mcp.try_send(McpJob { key: "start", kind: "start", args: s.mcp_key.clone() }) }
+            result_line(bus, id, "{}")
+        }
+        "experimentalFeature/list" => {
+            let out: Vec<str> = []
+            for name in ["shell_tool", "unified_exec", "multi_agent", "goals", "hooks", "plan_tool", "web_search", "mcp"] {
+                let on = true
+                for (key, value) in s.features {
+                    if key == name { on = value }
+                }
+                out.push(feature(name, on))
+            }
+            result_line(bus, id, jo([("data", ja(out.view_of())), ("nextCursor", "null")]))
+        }
+        "experimentalFeature/enablement/set" => {
+            let enablement = json_field(p, "enablement")
+            if true {
+        let keys = json_keys(enablement)
+                for key in keys { s.features.push((key.clone(), json_bool(enablement, key, true))) }
+            }
+            result_line(bus, id, jo([("enablement", enablement.encode())]))
+        }
+        "collaborationMode/list" => result_line(bus, id, jo([("data", "[{\"name\":\"Plan\",\"mode\":\"plan\",\"model\":null,\"reasoning_effort\":\"medium\"},{\"name\":\"Default\",\"mode\":\"default\",\"model\":null,\"reasoning_effort\":null}]")])),
+        "fuzzyFileSearch" => {
+            let query = json_str(p, "query")
+            let roots = str_items(p, "roots")
+            let root = if roots.is_empty() { "." } else { roots[0u64].clone() }
+            result_line(bus, id, jo([("files", file_search(root, query))]))
+        }
+        "app/list" => result_line(bus, id, jo([("data", "[]"), ("nextCursor", "null")])),
+        "plugin/list" => result_line(bus, id, jo([("marketplaces", "[]"), ("marketplaceLoadErrors", "[]"), ("featuredPluginIds", "[]")])),
+        "feedback/upload" | "feedback/save" => error_line(bus, id, -32600, "feedback upload is not available in blood-engine"),
+        _ => return false,
+    }
+    true
+}
+
+/// Matches the characters of `query` in order against paths under `root`.
+priv fn file_search(root: str, query: str) -> str needs { std.sys.Fs } {
+    let wanted = std.text.lower(query)
+    let found: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    let next: u64 = 0u64
+    while next < dirs.len() && next < 2000u64 && found.len() < 50u64 {
+        let rel = dirs[next].clone()
+        next += 1u64
+        let path = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+        let entries = std.sys.Fs.list(path) catch { _ => continue }
+        for entry in entries {
+            let name = entry.name.clone()
+            if name.starts_with(".") || name == "node_modules" || name == "target" { continue }
+            let child = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+            if entry.kind == std.sys.FileKind.Dir { dirs.push(child.clone()) }
+            let lower = std.text.lower(child)
+            let at: u64 = 0u64
+            for i in 0..lower.len() {
+                if at < wanted.len() && std.text.byte(lower, i) == std.text.byte(wanted, at) { at += 1u64 }
+            }
+            if at == wanted.len() && entry.kind != std.sys.FileKind.Dir && found.len() < 50u64 {
+                found.push(jo([("root", js(root)), ("path", js(child)), ("file_name", js(name)), ("score", "1"), ("indices", "null"), ("match_type", js("file"))]))
+            }
+        }
+    }
+    ja(found.view_of())
+}
+
+priv fn reader(bus: Bus) needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let line: Vec<u8> = []
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => 0u64 }
+        if n == 0u64 { break }
+        for b in chunk.view_of() {
+            if b == 10u8 {
+                let text = std.text.from_utf8_lossy(line.view_of())
+                line = []
+                let sent = bus.inbox.try_send(Msg.Line { text })
+            } else {
+                line.push(b)
+            }
+        }
+    }
+    let sent = bus.inbox.try_send(Msg.Eof)
+}
+
+priv fn writer(bus: Bus) needs { std.sys.Stdio } {
+    while true {
+        let line = try { bus.out.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let bytes = std.bytes.of_str("$line\n")
+        std.sys.Stdio.write_out(bytes.view_of()) catch { _ => {} }
+    }
+}
+
+priv fn serve_loop(bus: Bus, mut s: Server) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, ExecSys, std.sys.Fs, std.sys.Random, std.os.Libc, std.sys.Process } {
+    let closing = false
+    while !closing || !s.running.is_empty() {
+        let msg = try { bus.inbox.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        match move msg {
+            .Line { text } => {
+                if text.is_empty() { continue }
+                let v = json_value(text)
+                let method = json_str(v, "method")
+                let id = if v.get_view("id") is .Some(found) { found.encode() } else { "" }
+                if method.is_empty() {
+                    if !id.is_empty() {
+                        let answer = if v.get_view("result") is .Some(r) { r.encode() } else { "{}" }
+                        post_reply(bus, "request:$id", answer)
+                    }
+                } else if !id.is_empty() {
+                    if !handle(bus, mut s, id, method, json_field(v, "params")) {
+                        error_line(bus, id, -32601, "$method is not available in blood-engine")
+                    }
+                }
+            }
+            .Eof => {
+                closing = true
+                for (_, turn) in s.running {
+                    bus.board.with { mut b => { b.interrupts.push(turn.clone()); } }
+                }
+            }
+            .Finished { thread } => finished(bus, mut s, thread),
+        }
+    }
+    for t in s.threads {
+        for run in t.running { exec_kill(run.proc) }
+    }
+}
+
+pub fn serve(overrides: [str], profile: str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, ExecSys, std.sys.Fs, std.sys.Process, std.sys.Random, McpProcSys, std.os.Libc, std.sys.Stdio } {
+    let bus = Bus {
+        out: std.sync.Channel.new(0u64),
+        inbox: std.sync.Channel.new(0u64),
+        jobs: std.sync.Channel.new(0u64),
+        mcp: std.sync.Channel.new(0u64),
+        board: std.sync.Mutex.new(Board { mcp_ready: true }),
+    }
+    // Task arms rather than forks: a fork cannot use the network or TLS services.
+    all {
+        writer(bus)
+        mcp_worker(bus)
+        reader(bus)
+        {
+            all {
+                worker(bus)
+                worker(bus)
+                worker(bus)
+                worker(bus)
+                worker(bus)
+                worker(bus)
+                worker(bus)
+                worker(bus)
+            }
+            std.sync.Channel.close(bus.out)
+        }
+        {
+            let s = Server { profile: profile.clone() }
+            for o in overrides { s.overrides.push(o.clone()) }
+            serve_loop(bus, mut s)
+            std.sync.Channel.close(bus.jobs)
+            std.sync.Channel.close(bus.mcp)
+        }
+    }
+    let Bus { out, inbox, jobs, mcp, board } = move bus
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move mcp)
+    let state = std.sync.Mutex.into_inner(move board)
+}

@@ -1,0 +1,1259 @@
+// Codex's `apply_patch`, matched against the official codex 0.180.0.
+//
+// `PatchResult.output` is the text the model gets from the `apply_patch` tool. For a shell
+// heredoc run through `exec_command`, send `patch_exec_output(result)` instead: codex adds
+// one more header around a success there. Failures are the same on both routes.
+//
+// Nothing here checks the sandbox or approvals. Run `patch_preview` first and check
+// `files[].path` and `files[].move_to` (relative to `cwd`) before calling `patch_apply`.
+
+pub struct PatchFile {
+    pub path: str
+    pub kind: str
+    pub move_to: str
+    pub diff: str
+}
+
+pub struct PatchResult {
+    pub ok: bool
+    pub output: str
+    pub files: Vec<PatchFile>
+}
+
+pub struct PatchCommand {
+    pub found: bool
+    pub workdir: str
+    pub patch: str
+}
+
+// `patch_from_command` hands these to `patch_apply` for commands codex catches but refuses.
+priv const PATCH_UNSUPPORTED: str = "\x01unsupported-invocation"
+priv const PATCH_IMPLICIT: str = "\x01implicit-invocation"
+
+priv struct PatchError { message: str }
+
+priv struct PatchOp {
+    tag: u8
+    text: str
+}
+
+priv struct PatchChunk {
+    context: str
+    has_context: bool
+    ops: Vec<PatchOp>
+    eof: bool
+}
+
+priv struct PatchHunk {
+    kind: str
+    path: str
+    move_to: str
+    content: str
+    line: u64
+    chunks: Vec<PatchChunk>
+}
+
+priv struct PatchParsed {
+    environment: str
+    hunks: Vec<PatchHunk>
+}
+
+priv struct PatchLine {
+    text: str
+    end: str
+}
+
+/// One run of removed and added lines, without the context around it.
+priv struct PatchSpan {
+    start: u64
+    old_len: u64
+    added: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Text: whitespace and punctuation as Rust sees them.
+
+/// The length of the whitespace character starting at `i`, or 0.
+priv fn patch_space_at(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return 0u64 }
+    let a = s.byte(i)
+    if a == 32u8 || (a >= 9u8 && a <= 13u8) { return 1u64 }
+    if a == 0xC2u8 && i + 1u64 < n {
+        let b = s.byte(i + 1u64)
+        return if b == 0x85u8 || b == 0xA0u8 { 2u64 } else { 0u64 }
+    }
+    if i + 2u64 >= n { return 0u64 }
+    let b = s.byte(i + 1u64)
+    let c = s.byte(i + 2u64)
+    let three = (a == 0xE1u8 && b == 0x9Au8 && c == 0x80u8)
+        || (a == 0xE2u8 && b == 0x80u8 && ((c >= 0x80u8 && c <= 0x8Au8) || c == 0xA8u8 || c == 0xA9u8 || c == 0xAFu8))
+        || (a == 0xE2u8 && b == 0x81u8 && c == 0x9Fu8)
+        || (a == 0xE3u8 && b == 0x80u8 && c == 0x80u8)
+    if three { 3u64 } else { 0u64 }
+}
+
+priv fn patch_rstrip(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let width = 0u64
+        if patch_space_at(s, end - 1u64) == 1u64 {
+            width = 1u64
+        } else if end >= 2u64 && patch_space_at(s, end - 2u64) == 2u64 {
+            width = 2u64
+        } else if end >= 3u64 && patch_space_at(s, end - 3u64) == 3u64 {
+            width = 3u64
+        }
+        if width == 0u64 { break }
+        end -= width
+    }
+    s[0u64..end].clone()
+}
+
+priv fn patch_lstrip(s: str) -> str {
+    let start = 0u64
+    while start < s.len() {
+        let width = patch_space_at(s, start)
+        if width == 0u64 { break }
+        start += width
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn patch_strip(s: str) -> str {
+    let right = patch_rstrip(s)
+    patch_lstrip(right)
+}
+
+/// Typographic dashes, quotes and spaces become their ASCII forms.
+priv fn patch_plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let a = s.byte(i)
+        let swap = 0u8
+        let width = 1u64
+        if a == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) == 0xA0u8 {
+            swap = 32u8
+            width = 2u64
+        } else if (a == 0xE2u8 || a == 0xE3u8) && i + 2u64 < n {
+            let b = s.byte(i + 1u64)
+            let c = s.byte(i + 2u64)
+            if a == 0xE2u8 && b == 0x80u8 {
+                if c >= 0x90u8 && c <= 0x95u8 { swap = 45u8 }
+                if c >= 0x98u8 && c <= 0x9Bu8 { swap = 39u8 }
+                if c >= 0x9Cu8 && c <= 0x9Fu8 { swap = 34u8 }
+                if (c >= 0x82u8 && c <= 0x8Au8) || c == 0xAFu8 { swap = 32u8 }
+            } else if a == 0xE2u8 && b == 0x88u8 && c == 0x92u8 {
+                swap = 45u8
+            } else if (a == 0xE2u8 && b == 0x81u8 && c == 0x9Fu8) || (a == 0xE3u8 && b == 0x80u8 && c == 0x80u8) {
+                swap = 32u8
+            }
+            if swap != 0u8 { width = 3u64 }
+        }
+        patch_push_byte(mut out, if swap != 0u8 { swap } else { a })
+        i += width
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn patch_push_byte(mut out: std.bytes.Bytes, byte: u8) {
+    let one: [u8; 1] = [byte]
+    out.push_bytes(one)
+}
+
+/// Rust's `str::lines`: split on `\n`, drop one `\r` before it, no final empty line.
+priv fn patch_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if s.byte(i) == 10u8 {
+            let end = if i > start && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n { out.push(s[start..n].clone()) }
+    out
+}
+
+/// A file's lines, each with its own ending: `\r\n`, `\n`, `\r` or none.
+priv fn patch_file_lines(s: str) -> Vec<PatchLine> {
+    let out: Vec<PatchLine> = []
+    let n = s.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c != 10u8 && c != 13u8 {
+            i += 1u64
+            continue
+        }
+        let width = if c == 13u8 && i + 1u64 < n && s.byte(i + 1u64) == 10u8 { 2u64 } else { 1u64 }
+        out.push(PatchLine { text: s[start..i].clone(), end: s[i..i + width].clone() })
+        i += width
+        start = i
+    }
+    if start < n { out.push(PatchLine { text: s[start..n].clone(), end: "" }) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parsing.
+
+priv fn patch_bad(message: str) -> PatchError {
+    PatchError { message: "apply_patch verification failed: invalid patch: $message" }
+}
+
+priv fn patch_bad_hunk(line: u64, message: str) -> PatchError {
+    PatchError { message: "apply_patch verification failed: invalid hunk at line $line, $message" }
+}
+
+priv fn patch_bad_header(line: u64, text: str) -> PatchError {
+    patch_bad_hunk(line, "'$text' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'")
+}
+
+priv fn patch_tail(s: str, prefix: str) -> str {
+    s[prefix.len()..s.len()].clone()
+}
+
+priv fn patch_new_hunk(kind: str, path: str, line: u64) -> PatchHunk {
+    PatchHunk { kind: kind.clone(), path: path.clone(), move_to: "", content: "", line: line, chunks: [] }
+}
+
+priv fn patch_new_chunk(context: str, has_context: bool) -> PatchChunk {
+    PatchChunk { context: context.clone(), has_context: has_context, ops: [], eof: false }
+}
+
+/// Whether the open chunk has started but holds no line yet.
+priv fn patch_chunk_empty(hunk: PatchHunk) -> bool {
+    !hunk.chunks.is_empty() && hunk.chunks[hunk.chunks.len() - 1u64].ops.is_empty()
+}
+
+priv fn patch_close(mut hunks: Vec<PatchHunk>, mut open: Vec<PatchHunk>, line: u64) fails { PatchError } {
+    if open.is_empty() { return }
+    if open[0u64].kind == "update" {
+        if open[0u64].chunks.is_empty() {
+            let path = open[0u64].path.clone()
+            fail patch_bad_hunk(open[0u64].line, "Update file hunk for path '$path' is empty")
+        }
+        if patch_chunk_empty(open[0u64]) {
+            fail patch_bad_hunk(line, "Update hunk does not contain any lines")
+        }
+    }
+    while !open.is_empty() {
+        let done = try { std.Vec.remove(mut open, 0u64)? } catch { std.NotFound { .. } => break }
+        hunks.push(move done)
+    }
+}
+
+priv fn patch_add_op(mut hunk: PatchHunk, tag: u8, text: str) {
+    if hunk.chunks.is_empty() { hunk.chunks.push(patch_new_chunk("", false)) }
+    let last = hunk.chunks.len() - 1u64
+    hunk.chunks[last].ops.push(PatchOp { tag: tag, text: text.clone() })
+}
+
+/// One line inside an `*** Update File` hunk that is not a header.
+priv fn patch_update_line(mut hunk: PatchHunk, raw: str, key: str, number: u64) fails { PatchError } {
+    if hunk.chunks.is_empty() && hunk.move_to.is_empty() && key.starts_with("*** Move to: ") {
+        hunk.move_to = patch_tail(key, "*** Move to: ")
+        return
+    }
+    let empty = patch_chunk_empty(hunk)
+    let ended = !hunk.chunks.is_empty() && hunk.chunks[hunk.chunks.len() - 1u64].eof
+    if (key == "@@" || key.starts_with("@@ ")) && !empty {
+        if key == "@@" {
+            hunk.chunks.push(patch_new_chunk("", false))
+        } else {
+            hunk.chunks.push(patch_new_chunk(patch_tail(key, "@@ "), true))
+        }
+        return
+    }
+    if key == "*** End of File" && !ended {
+        if hunk.chunks.is_empty() { return }
+        if empty { fail patch_bad_hunk(number, "Update hunk does not contain any lines") }
+        let last = hunk.chunks.len() - 1u64
+        hunk.chunks[last].eof = true
+        return
+    }
+    if ended {
+        if raw.is_empty() { return }
+        fail patch_bad_hunk(number, "Expected update hunk to start with a @@ context marker, got: '$raw'")
+    }
+    if raw.is_empty() {
+        patch_add_op(mut hunk, 32u8, "")
+        return
+    }
+    let tag = raw.byte(0u64)
+    if tag == 32u8 || tag == 43u8 || tag == 45u8 {
+        patch_add_op(mut hunk, tag, raw[1u64..raw.len()].clone())
+        return
+    }
+    if hunk.chunks.is_empty() || empty {
+        fail patch_bad_hunk(number, "Unexpected line found in update hunk: '$raw'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)")
+    }
+    fail patch_bad_hunk(number, "Expected update hunk to start with a @@ context marker, got: '$raw'")
+}
+
+priv fn patch_is_begin(lines: [str]) -> bool {
+    !lines.is_empty() && patch_strip(lines[0u64]) == "*** Begin Patch"
+}
+
+priv fn patch_parse(text: str) -> PatchParsed fails { PatchError } {
+    let trimmed = patch_strip(text)
+    let lines = patch_lines(trimmed)
+    // A patch still wrapped in its heredoc markers is unwrapped.
+    if lines.len() >= 4u64 && !patch_is_begin(lines.view_of()) {
+        let first = lines[0u64].clone()
+        let last = lines[lines.len() - 1u64].clone()
+        if (first == "<<EOF" || first == "<<'EOF'" || first == "<<\"EOF\"") && last.ends_with("EOF") {
+            let inner: Vec<str> = []
+            for k in 1u64..lines.len() - 1u64 { inner.push(lines[k].clone()) }
+            lines = move inner
+        }
+    }
+    let count = lines.len()
+    if count == 0u64 { fail patch_bad("The last line of the patch must be '*** End Patch'") }
+    if !patch_is_begin(lines.view_of()) { fail patch_bad("The first line of the patch must be '*** Begin Patch'") }
+
+    if patch_strip(lines[count - 1u64]) != "*** End Patch" { fail patch_bad("The last line of the patch must be '*** End Patch'") }
+
+    let environment = ""
+    let hunks: Vec<PatchHunk> = []
+    let open: Vec<PatchHunk> = []
+    let ended = false
+    let i = 1u64
+    if count > 1u64 {
+        let second = patch_lstrip(lines[1u64])
+        if second.starts_with("*** Environment ID:") {
+            let rest = patch_tail(second, "*** Environment ID:")
+            environment = patch_strip(rest)
+            if environment.is_empty() { fail patch_bad("apply_patch environment_id cannot be empty") }
+            i = 2u64
+        }
+    }
+    while i < count {
+        let raw = lines[i].clone()
+        let number = i + 1u64
+        i += 1u64
+        let stripped = patch_strip(raw)
+        if ended {
+            if stripped.is_empty() || stripped == "*** End Patch" { continue }
+            fail patch_bad("The last line of the patch must be '*** End Patch'")
+        }
+        let updating = !open.is_empty() && open[0u64].kind == "update"
+        let key = if updating { patch_rstrip(raw) } else { stripped.clone() }
+        // Right after `@@`, a header is read as a bad hunk line, not as a header.
+        let locked = updating && patch_chunk_empty(open[0u64])
+        if key == "*** End Patch" || i == count {
+            patch_close(mut hunks, mut open, number)?
+            ended = true
+        } else if !locked && key.starts_with("*** Add File: ") {
+            patch_close(mut hunks, mut open, number)?
+            open.push(patch_new_hunk("add", patch_tail(key, "*** Add File: "), number))
+        } else if !locked && key.starts_with("*** Delete File: ") {
+            patch_close(mut hunks, mut open, number)?
+            open.push(patch_new_hunk("delete", patch_tail(key, "*** Delete File: "), number))
+        } else if !locked && key.starts_with("*** Update File: ") {
+            patch_close(mut hunks, mut open, number)?
+            open.push(patch_new_hunk("update", patch_tail(key, "*** Update File: "), number))
+        } else if updating {
+            patch_update_line(mut open[0u64], raw, key, number)?
+        } else if !open.is_empty() && open[0u64].kind == "add" && raw.starts_with("+") {
+            open[0u64].content.push(raw[1u64..raw.len()])
+            open[0u64].content.push("\n")
+        } else {
+            fail patch_bad_header(number, stripped)
+        }
+    }
+    PatchParsed { environment: environment, hunks: hunks }
+}
+
+// ---------------------------------------------------------------------------
+// Matching.
+
+priv fn patch_loose(s: str, pass: u8) -> str {
+    if pass == 0u8 { return s.clone() }
+    if pass == 1u8 { return patch_rstrip(s) }
+    let stripped = patch_strip(s)
+    if pass == 2u8 { return stripped }
+    patch_plain(stripped)
+}
+
+/// Where `pattern` sits at or after `from`, trying ever looser comparisons.
+priv fn patch_seek(lines: [PatchLine], pattern: [str], from: u64, eof: bool) -> Option<u64> {
+    let n = pattern.len()
+    if n == 0u64 { return .Some(from) }
+    if n > lines.len() { return .None }
+    let start = if eof { lines.len() - n } else { from }
+    let pass = 0u8
+    while pass < 4u8 {
+        let wanted: Vec<str> = []
+        for p in pattern { wanted.push(patch_loose(p, pass)) }
+        let at = start
+        while at + n <= lines.len() {
+            let same = true
+            let j = 0u64
+            while j < n {
+                if patch_loose(lines[at + j].text, pass) != wanted[j] {
+                    same = false
+                    break
+                }
+                j += 1u64
+            }
+            if same { return .Some(at) }
+            at += 1u64
+        }
+        pass += 1u8
+    }
+    .None
+}
+
+priv fn patch_old_lines(ops: [PatchOp]) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in ops { if op.tag != 43u8 { out.push(op.text.clone()) } }
+    out
+}
+
+/// The last op that is part of the old (`skip` = '+') or new (`skip` = '-') side.
+priv fn patch_last_op(ops: [PatchOp], skip: u8) -> Option<u64> {
+    let i = ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ops[i].tag != skip { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops the trailing empty line from the old side, and from the new side if it ends in one.
+priv fn patch_drop_blank_tail(ops: [PatchOp]) -> Vec<PatchOp> {
+    let out: Vec<PatchOp> = []
+    let old_at = patch_last_op(ops, 43u8) ?? ops.len()
+    let new_at = patch_last_op(ops, 45u8) ?? ops.len()
+    let drop_new = new_at < ops.len() && ops[new_at].text.is_empty()
+    let i = 0u64
+    while i < ops.len() {
+        let tag = ops[i].tag
+        let in_old = tag != 43u8 && i != old_at
+        let in_new = tag != 45u8 && !(drop_new && i == new_at)
+        if in_old && in_new {
+            out.push(PatchOp { tag: 32u8, text: ops[i].text.clone() })
+        } else if in_old {
+            out.push(PatchOp { tag: 45u8, text: ops[i].text.clone() })
+        } else if in_new {
+            out.push(PatchOp { tag: 43u8, text: ops[i].text.clone() })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Splits a chunk's ops, matched at `at`, into its runs of changes.
+priv fn patch_spans(mut spans: Vec<PatchSpan>, at: u64, ops: [PatchOp]) {
+    let cursor = at
+    let start = at
+    let removed = 0u64
+    let added: Vec<str> = []
+    for op in ops {
+        if op.tag == 32u8 {
+            if removed > 0u64 || !added.is_empty() {
+                spans.push(PatchSpan { start: start, old_len: removed, added: std.mem.replace(mut added, []) })
+                removed = 0u64
+            }
+            cursor += 1u64
+            start = cursor
+        } else if op.tag == 45u8 {
+            removed += 1u64
+            cursor += 1u64
+        } else {
+            added.push(op.text.clone())
+        }
+    }
+    if removed > 0u64 || !added.is_empty() { spans.push(PatchSpan { start: start, old_len: removed, added: added }) }
+}
+
+priv fn patch_copy_ops(ops: [PatchOp]) -> Vec<PatchOp> {
+    let out: Vec<PatchOp> = []
+    for op in ops { out.push(PatchOp { tag: op.tag, text: op.text.clone() }) }
+    out
+}
+
+/// The new content of `path` after its chunks. Untouched lines keep their bytes; added lines
+/// take the ending of the file's first line.
+priv fn patch_update(path: str, original: str, chunks: [PatchChunk]) -> str fails { PatchError } {
+    let lines = patch_file_lines(original)
+    let spans: Vec<PatchSpan> = []
+    let from = 0u64
+    for chunk in chunks {
+        if chunk.has_context {
+            let wanted: Vec<str> = [chunk.context.clone()]
+            match patch_seek(lines.view_of(), wanted.view_of(), from, false) {
+                .Some(at) => from = at + 1u64,
+                .None => {
+                    let context = chunk.context.clone()
+                    fail PatchError { message: "Failed to find context '$context' in $path" }
+                }
+            }
+        }
+        let pattern = patch_old_lines(chunk.ops.view_of())
+        if pattern.is_empty() {
+            patch_spans(mut spans, lines.len(), chunk.ops.view_of())
+            continue
+        }
+        let ops = patch_copy_ops(chunk.ops.view_of())
+        let found = patch_seek(lines.view_of(), pattern.view_of(), from, chunk.eof)
+        if found.is_none() && pattern[pattern.len() - 1u64].is_empty() {
+            ops = patch_drop_blank_tail(chunk.ops.view_of())
+            let shorter = patch_old_lines(ops.view_of())
+            found = patch_seek(lines.view_of(), shorter.view_of(), from, chunk.eof)
+        }
+        match found {
+            .Some(at) => {
+                let old = patch_old_lines(ops.view_of())
+                let length = old.len()
+                patch_spans(mut spans, at, ops.view_of())
+                from = at + length
+            }
+            .None => {
+                let expected = std.text.join(patch_old_lines(chunk.ops.view_of()), "\n")
+                fail PatchError { message: "Failed to find expected lines in $path:\n$expected" }
+            }
+        }
+    }
+
+    let ending = if !lines.is_empty() && !lines[0u64].end.is_empty() { lines[0u64].end.clone() } else { "\n" }
+    let out = std.bytes.Bytes.new()
+    let done: Vec<bool> = []
+    for _span in spans { done.push(false) }
+    let at = 0u64
+    let left = spans.len()
+    while left > 0u64 {
+        // The earliest remaining span; equal starts keep patch order.
+        let pick = spans.len()
+        let k = 0u64
+        while k < spans.len() {
+            if !done[k] && (pick == spans.len() || spans[k].start < spans[pick].start) { pick = k }
+            k += 1u64
+        }
+        done[pick] = true
+        left -= 1u64
+        while at < spans[pick].start && at < lines.len() {
+            patch_put(mut out, lines[at], ending)
+            at += 1u64
+        }
+        for text in spans[pick].added {
+            out.push_str(text)
+            out.push_str(ending)
+        }
+        at = std.num.max(at, spans[pick].start + spans[pick].old_len)
+    }
+    while at < lines.len() {
+        patch_put(mut out, lines[at], ending)
+        at += 1u64
+    }
+    out.to_str() catch { _ => fail PatchError { message: "Failed to write file $path" } }
+}
+
+priv fn patch_put(mut out: std.bytes.Bytes, line: PatchLine, ending: str) {
+    out.push_str(line.text)
+    if line.end.is_empty() {
+        out.push_str(ending)
+    } else {
+        out.push_str(line.end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified diff with one line of context, as codex shows file changes.
+
+priv struct PatchEdit {
+    tag: u8
+    old_at: u64
+    new_at: u64
+}
+
+/// Myers' shortest edit script between the two middles; `.None` when they differ too much.
+priv fn patch_myers(a: [str], b: [str]) -> Option<Vec<u8>> {
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
+    let limit = std.num.min(n + m, 3000i64)
+    let offset = limit + 1i64
+    let v: Vec<i64> = Vec.filled(offset.to_u64() * 2u64 + 1u64, 0i64)
+    let trace: Vec<Vec<i64>> = []
+    let depth = -1i64
+    let d = 0i64
+    while d <= limit && depth < 0i64 {
+        // Only diagonals -d..d matter when walking back.
+        let row: Vec<i64> = []
+        let k = -d
+        while k <= d {
+            row.push(v[(offset + k).to_u64()])
+            k += 1i64
+        }
+        trace.push(move row)
+        k = -d
+        while k <= d {
+            let down = k == -d || (k != d && v[(offset + k - 1i64).to_u64()] < v[(offset + k + 1i64).to_u64()])
+            let x = if down { v[(offset + k + 1i64).to_u64()] } else { v[(offset + k - 1i64).to_u64()] + 1i64 }
+            let y = x - k
+            while x < n && y < m && a[x.to_u64()] == b[y.to_u64()] {
+                x += 1i64
+                y += 1i64
+            }
+            v[(offset + k).to_u64()] = x
+            if x >= n && y >= m {
+                depth = d
+                break
+            }
+            k += 2i64
+        }
+        d += 1i64
+    }
+    if depth < 0i64 { return .None }
+    let backwards: Vec<u8> = []
+    let x = n
+    let y = m
+    let step = depth
+    while step > 0i64 {
+        let k = x - y
+        let row = step.to_u64()
+        let down = k == -step || (k != step && trace[row][(step + k - 1i64).to_u64()] < trace[row][(step + k + 1i64).to_u64()])
+        let prev_k = if down { k + 1i64 } else { k - 1i64 }
+        let prev_x = trace[row][(step + prev_k).to_u64()]
+        let prev_y = prev_x - prev_k
+        while x > prev_x && y > prev_y && a[(x - 1i64).to_u64()] == b[(y - 1i64).to_u64()] {
+            backwards.push(32u8)
+            x -= 1i64
+            y -= 1i64
+        }
+        backwards.push(if down { 43u8 } else { 45u8 })
+        x = prev_x
+        y = prev_y
+        step -= 1i64
+    }
+    while x > 0i64 {
+        backwards.push(32u8)
+        x -= 1i64
+    }
+    let out: Vec<u8> = []
+    let i = backwards.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(backwards[i])
+    }
+    .Some(out)
+}
+
+priv fn patch_whole_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in patch_file_lines(s) {
+        let text = line.text.clone()
+        text.push(line.end)
+        out.push(text)
+    }
+    out
+}
+
+/// Every line of both sides in order, tagged ' ', '-' or '+'.
+priv fn patch_edits(a: [str], b: [str]) -> Vec<PatchEdit> {
+    let head = 0u64
+    while head < a.len() && head < b.len() && a[head] == b[head] { head += 1u64 }
+    let tail = 0u64
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1u64 - tail] == b[b.len() - 1u64 - tail] { tail += 1u64 }
+
+    let tags: Vec<u8> = []
+    for _i in 0u64..head { tags.push(32u8) }
+    let old_mid = a[head..a.len() - tail]
+    let new_mid = b[head..b.len() - tail]
+    match patch_myers(old_mid, new_mid) {
+        .Some(middle) => for t in middle { tags.push(t) },
+        .None => {
+            for _i in 0u64..old_mid.len() { tags.push(45u8) }
+            for _i in 0u64..new_mid.len() { tags.push(43u8) }
+        }
+    }
+    for _i in 0u64..tail { tags.push(32u8) }
+
+    // Deletions come before insertions within each run of changes.
+    let edits: Vec<PatchEdit> = []
+    let x = 0u64
+    let y = 0u64
+    let i = 0u64
+    while i < tags.len() {
+        if tags[i] == 32u8 {
+            edits.push(PatchEdit { tag: 32u8, old_at: x, new_at: y })
+            x += 1u64
+            y += 1u64
+            i += 1u64
+            continue
+        }
+        let minus = 0u64
+        let plus = 0u64
+        while i < tags.len() && tags[i] != 32u8 {
+            if tags[i] == 45u8 { minus += 1u64 } else { plus += 1u64 }
+            i += 1u64
+        }
+        for _j in 0u64..minus {
+            edits.push(PatchEdit { tag: 45u8, old_at: x, new_at: y })
+            x += 1u64
+        }
+        for _j in 0u64..plus {
+            edits.push(PatchEdit { tag: 43u8, old_at: x, new_at: y })
+            y += 1u64
+        }
+    }
+    edits
+}
+
+priv fn patch_range(start: u64, length: u64) -> str {
+    if length == 1u64 {
+        let line = start + 1u64
+        return "$line"
+    }
+    let line = if length == 0u64 { start } else { start + 1u64 }
+    "$line,$length"
+}
+
+priv fn patch_diff(before: str, after: str) -> str {
+    let a = patch_whole_lines(before)
+    let b = patch_whole_lines(after)
+    let edits = patch_edits(a.view_of(), b.view_of())
+    let out = std.bytes.Bytes.new()
+    let count = edits.len()
+    let i = 0u64
+    while i < count {
+        if edits[i].tag == 32u8 {
+            i += 1u64
+            continue
+        }
+        // Grow the hunk while the next change is at most two equal lines away.
+        let last = i
+        let j = i + 1u64
+        while j < count && j - last <= 3u64 {
+            if edits[j].tag != 32u8 { last = j }
+            j += 1u64
+        }
+        let lo = if i > 0u64 { i - 1u64 } else { 0u64 }
+        let hi = std.num.min(last + 2u64, count)
+        let old_len = 0u64
+        let new_len = 0u64
+        for k in lo..hi {
+            if edits[k].tag != 43u8 { old_len += 1u64 }
+            if edits[k].tag != 45u8 { new_len += 1u64 }
+        }
+        let old_range = patch_range(edits[lo].old_at, old_len)
+        let new_range = patch_range(edits[lo].new_at, new_len)
+        let header = "@@ -$old_range +$new_range @@\n"
+        out.push_str(header)
+        for k in lo..hi {
+            let tag = edits[k].tag
+            patch_push_byte(mut out, tag)
+            let line = if tag == 43u8 { b[edits[k].new_at].clone() } else { a[edits[k].old_at].clone() }
+            out.push_str(line)
+            if !line.ends_with("\n") && !line.ends_with("\r") { out.push_str("\n\\ No newline at end of file\n") }
+        }
+        i = hi
+    }
+    out.to_str() catch { _ => "" }
+}
+
+// ---------------------------------------------------------------------------
+// Files.
+
+priv fn patch_resolve(cwd: str, path: str) -> str {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    let joined = "$cwd/$path"
+    std.path.normalize(joined)
+}
+
+priv fn patch_io_text(error: std.sys.IoError) -> str {
+    match error.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .NotPermitted => "Operation not permitted (os error 1)",
+        .Denied => "Permission denied (os error 13)",
+        .Exists => "File exists (os error 17)",
+        .NotDir => "Not a directory (os error 20)",
+        .IsDir => "Is a directory (os error 21)",
+        .Invalid => "Invalid argument (os error 22)",
+        .Other { code } => if code == 62i32 {
+            "Too many levels of symbolic links (os error 62)"
+        } else if code == 63i32 {
+            "File name too long (os error 63)"
+        } else {
+            "I/O error (os error $code)"
+        },
+        _ => "I/O error",
+    }
+}
+
+priv fn patch_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn patch_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let answer = try { patch_stat(path)?.kind == std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => false }
+    answer
+}
+
+/// The message Rust gives for the first byte sequence that is not UTF-8, or "".
+priv fn patch_utf8_error(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        let a = bytes[i]
+        if a < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        let width = if a >= 0xC2u8 && a <= 0xDFu8 { 2u64 } else if a >= 0xE0u8 && a <= 0xEFu8 { 3u64 } else if a >= 0xF0u8 && a <= 0xF4u8 { 4u64 } else { 0u64 }
+        if width == 0u64 { return "invalid utf-8 sequence of 1 bytes from index $i" }
+        let j = 1u64
+        while j < width {
+            if i + j >= n { return "incomplete utf-8 byte sequence from index $i" }
+            let c = bytes[i + j]
+            let low = if j == 1u64 && a == 0xE0u8 { 0xA0u8 } else if j == 1u64 && a == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+            let high = if j == 1u64 && a == 0xEDu8 { 0x9Fu8 } else if j == 1u64 && a == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+            if c < low || c > high { return "invalid utf-8 sequence of $j bytes from index $i" }
+            j += 1u64
+        }
+        i += width
+    }
+    ""
+}
+
+/// A regular file's text; failures read `WHAT PATH: reason`.
+priv fn patch_read(path: str, what: str) -> str needs { std.sys.Fs } fails { PatchError } {
+    let stat = try { patch_stat(path)? } catch {
+        e => {
+            let reason = patch_io_text(e)
+            fail PatchError { message: "$what $path: $reason" }
+        }
+    }
+    if stat.kind != std.sys.FileKind.File { fail PatchError { message: "$what $path: path `$path` is not a file" } }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        e => {
+            let reason = patch_io_text(e)
+            fail PatchError { message: "$what $path: $reason" }
+        }
+    }
+    let problem = patch_utf8_error(bytes.view_of())
+    if !problem.is_empty() { fail PatchError { message: "$what $path: $problem" } }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Writes in place, so links are followed and permissions stay.
+priv fn patch_write_once(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let wrote = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+priv fn patch_write(path: str, text: str) needs { std.sys.Fs } fails { PatchError } {
+    let missing = false
+    try { patch_write_once(path, text)? } catch {
+        e => {
+            if e.kind != std.sys.IoKind.NotFound { fail PatchError { message: "Failed to write file $path" } }
+            missing = true
+        }
+    }
+    if !missing { return }
+    let parent = std.path.parent(path) catch { _ => "/" }
+    try { std.sys.Fs.make_dir_all(parent)? } catch {
+        std.sys.IoError { .. } => fail PatchError { message: "Failed to create parent directories for $path" }
+    }
+    try { patch_write_once(path, text)? } catch {
+        std.sys.IoError { .. } => fail PatchError { message: "Failed to write file $path" }
+    }
+}
+
+priv fn patch_unlink(path: str, what: str) needs { std.sys.Fs } fails { PatchError } {
+    if patch_is_dir(path) { fail PatchError { message: "$what $path" } }
+    try { std.sys.Fs.remove(path)? } catch {
+        std.sys.IoError { .. } => fail PatchError { message: "$what $path" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preview and apply.
+
+priv fn patch_refused(output: str) -> PatchResult {
+    PatchResult { ok: false, output: output.clone(), files: [] }
+}
+
+priv fn patch_success(move files: Vec<PatchFile>) -> PatchResult {
+    let output = "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\n"
+    for kind in ["add", "update", "delete"] {
+        for file in files {
+            if file.kind != kind { continue }
+            let letter = if kind == "add" { "A" } else if kind == "update" { "M" } else { "D" }
+            let shown = if file.move_to.is_empty() { file.path.clone() } else { file.move_to.clone() }
+            output.push("$letter $shown\n")
+        }
+    }
+    PatchResult { ok: true, output: output, files: files }
+}
+
+/// Every check codex makes before it touches a file, against the files as they are now.
+priv fn patch_verify(cwd: str, hunks: [PatchHunk]) -> Vec<PatchFile> needs { std.sys.Fs } fails { PatchError } {
+    let files: Vec<PatchFile> = []
+    let seen: Set<str> = Set.new()
+    for hunk in hunks {
+        let path = patch_resolve(cwd, hunk.path)
+        if !seen.insert(path.clone()) { fail patch_bad("multiple operations target $path") }
+        let diff = ""
+        try {
+            if hunk.kind == "add" {
+                diff = patch_diff("", hunk.content)
+            } else if hunk.kind == "delete" {
+                let before = patch_read(path, "Failed to read")?
+                diff = patch_diff(before, "")
+            } else {
+                let before = patch_read(path, "Failed to read file to update")?
+                let after = patch_update(path, before, hunk.chunks.view_of())?
+                diff = patch_diff(before, after)
+            }
+        } catch {
+            PatchError { message } => fail PatchError { message: "apply_patch verification failed: $message" }
+        }
+        files.push(PatchFile { path: hunk.path.clone(), kind: hunk.kind.clone(), move_to: hunk.move_to.clone(), diff: diff })
+    }
+    files
+}
+
+priv fn patch_commit(cwd: str, hunk: PatchHunk) needs { std.sys.Fs } fails { PatchError } {
+    let path = patch_resolve(cwd, hunk.path)
+    if hunk.kind == "add" {
+        patch_write(path, hunk.content)?
+    } else if hunk.kind == "delete" {
+        patch_unlink(path, "Failed to delete file")?
+    } else {
+        // Read again: an earlier hunk may have changed this file.
+        let before = patch_read(path, "Failed to read file to update")?
+        let after = patch_update(path, before, hunk.chunks.view_of())?
+        if hunk.move_to.is_empty() {
+            patch_write(path, after)?
+        } else {
+            let target = patch_resolve(cwd, hunk.move_to)
+            patch_write(target, after)?
+            patch_unlink(path, "Failed to remove original")?
+        }
+    }
+}
+
+priv fn patch_check_cwd(cwd: str) needs { std.sys.Fs } fails { PatchError } {
+    let stat = try { patch_stat(cwd)? } catch {
+        e => {
+            let reason = patch_io_text(e)
+            fail PatchError { message: "apply_patch verification failed: Cannot change directory to $cwd: $reason" }
+        }
+    }
+    if stat.kind != std.sys.FileKind.Dir {
+        fail PatchError { message: "apply_patch verification failed: Cannot change directory to $cwd: Not a directory (os error 20)" }
+    }
+}
+
+priv fn patch_plan(cwd: str, patch: str) -> (PatchResult, Vec<PatchHunk>) needs { std.sys.Fs } {
+    let none: Vec<PatchHunk> = []
+    if patch == PATCH_UNSUPPORTED {
+        return (patch_refused("apply_patch verification failed: invalid patch: Unsupported apply_patch invocation."), none)
+    }
+    if patch == PATCH_IMPLICIT {
+        return (patch_refused("apply_patch verification failed: patch detected without explicit call to apply_patch. Rerun as [\"apply_patch\", \"<patch>\"]"), none)
+    }
+    let result = try {
+        let parsed = patch_parse(patch)?
+        if !parsed.environment.is_empty() {
+            let id = parsed.environment.clone()
+            fail PatchError { message: "unknown turn environment id `$id`" }
+        }
+        patch_check_cwd(cwd)?
+        if parsed.hunks.is_empty() { fail PatchError { message: "patch rejected: empty patch" } }
+        let files = patch_verify(cwd, parsed.hunks.view_of())?
+        let PatchParsed { hunks, .. } = move parsed
+        (patch_success(move files), move hunks)
+    } catch {
+        PatchError { message } => (patch_refused(message), [])
+    }
+    result
+}
+
+/// Parses, checks and diffs; writes nothing.
+pub fn patch_preview(cwd: str, patch: str) -> PatchResult needs { std.sys.Fs } {
+    let (result, _hunks) = patch_plan(cwd, patch)
+    result
+}
+
+/// Nothing is written unless every hunk checks out. A write that then fails leaves the
+/// earlier hunks applied, as codex does; `files` lists those.
+pub fn patch_apply(cwd: str, patch: str) -> PatchResult needs { std.sys.Fs } {
+    let (result, hunks) = patch_plan(cwd, patch)
+    if !result.ok { return result }
+    let applied = 0u64
+    let failure = ""
+    for hunk in hunks {
+        try { patch_commit(cwd, hunk)? } catch {
+            PatchError { message } => failure = message.clone()
+        }
+        if !failure.is_empty() { break }
+        applied += 1u64
+    }
+    if failure.is_empty() { return result }
+    let PatchResult { files, .. } = move result
+    files.truncate(applied)
+    let output = "Exit code: 1\nWall time: 0 seconds\nOutput:\n$failure\n"
+    PatchResult { ok: false, output: output, files: files }
+}
+
+/// The text for an intercepted `exec_command`.
+pub fn patch_exec_output(result: PatchResult) -> str {
+    if !result.ok { return result.output.clone() }
+    let output = result.output.clone()
+    "Wall time: 0.0000 seconds\nOutput:\n$output"
+}
+
+/// The `diff` codex puts on a file change item: plain content for an add or a delete, the
+/// unified diff for an update, with the move named at the end.
+pub fn patch_item_diff(cwd: str, file: PatchFile) -> str {
+    if file.kind == "update" {
+        let diff = file.diff.clone()
+        if !file.move_to.is_empty() {
+            let target = patch_resolve(cwd, file.move_to)
+            diff.push("\n\nMoved to: $target")
+        }
+        return diff
+    }
+    let out = ""
+    let lines = patch_whole_lines(file.diff)
+    let i = 1u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1u64
+        if line.starts_with("\\ No newline") { continue }
+        let end = line.len()
+        // The newline before a "No newline" marker belongs to the diff, not the file.
+        if i < lines.len() && lines[i].starts_with("\\ No newline") { end -= 1u64 }
+        out.push(line[1u64..end])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Recognising `apply_patch <<'EOF'` in a shell command.
+
+priv struct PatchWord {
+    text: str
+    literal: bool
+    quoted: bool
+}
+
+priv struct PatchScan {
+    words: Vec<PatchWord>
+    at: u64
+}
+
+priv fn patch_blank(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 13u8 }
+
+/// A `$` that the shell would expand.
+priv fn patch_expands(s: str, i: u64) -> bool {
+    if s.byte(i) == 96u8 { return true }
+    if s.byte(i) != 36u8 || i + 1u64 >= s.len() { return false }
+    let c = s.byte(i + 1u64)
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 123u8 || c == 40u8
+}
+
+/// The words from `from` up to the first `&`, `<`, `;`, `|`, `>`, `(`, `)`, `#` or newline.
+priv fn patch_words(s: str, from: u64) -> PatchScan {
+    let words: Vec<PatchWord> = []
+    let n = s.len()
+    let i = from
+    while i < n {
+        let c = s.byte(i)
+        if patch_blank(c) {
+            i += 1u64
+            continue
+        }
+        if c == 38u8 || c == 60u8 || c == 59u8 || c == 124u8 || c == 62u8 || c == 40u8 || c == 41u8 || c == 35u8 || c == 10u8 { break }
+        let start = i
+        let literal = true
+        let quoted = false
+        if c == 39u8 || c == 34u8 {
+            i += 1u64
+            while i < n && s.byte(i) != c {
+                if c == 34u8 && patch_expands(s, i) { literal = false }
+                if c == 34u8 && s.byte(i) == 92u8 && i + 1u64 < n { i += 1u64 }
+                i += 1u64
+            }
+            if i >= n { literal = false }
+            let text = s[start + 1u64..std.num.min(i, n)].clone()
+            i = std.num.min(i + 1u64, n)
+            quoted = true
+            // Anything glued to the closing quote makes a concatenation.
+            while i < n {
+                let d = s.byte(i)
+                if patch_blank(d) || d == 38u8 || d == 60u8 || d == 59u8 || d == 10u8 { break }
+                literal = false
+                quoted = false
+                i += 1u64
+            }
+            words.push(PatchWord { text: text, literal: literal, quoted: quoted })
+            continue
+        }
+        let digits = true
+        while i < n {
+            let d = s.byte(i)
+            if patch_blank(d) || d == 38u8 || d == 60u8 || d == 59u8 || d == 124u8 || d == 62u8 || d == 40u8 || d == 41u8 || d == 10u8 { break }
+            if d == 92u8 && i + 1u64 < n {
+                literal = false
+                digits = false
+                i += 2u64
+                continue
+            }
+            if d == 42u8 || d == 63u8 || d == 91u8 || d == 123u8 || d == 92u8 || d == 39u8 || d == 34u8 || patch_expands(s, i) { literal = false }
+            if d < 48u8 || d > 57u8 { digits = false }
+            // `$(` belongs to the word even though `(` ends one.
+            if d == 36u8 && i + 1u64 < n && s.byte(i + 1u64) == 40u8 {
+                while i < n && s.byte(i) != 41u8 && s.byte(i) != 10u8 { i += 1u64 }
+                if i < n { i += 1u64 }
+                continue
+            }
+            i += 1u64
+        }
+        let text = s[start..i].clone()
+        if digits || text.starts_with("~") || text.starts_with("=") || text.starts_with("-") { literal = false }
+        words.push(PatchWord { text: text, literal: literal, quoted: false })
+    }
+    PatchScan { words: words, at: i }
+}
+
+priv fn patch_is_assignment(word: str) -> bool {
+    let i = 0u64
+    while i < word.len() {
+        let c = word.byte(i)
+        if c == 61u8 { return i > 0u64 }
+        let name = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || (i > 0u64 && c >= 48u8 && c <= 57u8)
+        if !name { return false }
+        i += 1u64
+    }
+    false
+}
+
+priv fn patch_skip(s: str, from: u64, newlines: bool) -> u64 {
+    let i = from
+    while i < s.len() && (patch_blank(s.byte(i)) || (newlines && s.byte(i) == 10u8)) { i += 1u64 }
+    i
+}
+
+priv fn patch_no_command() -> PatchCommand {
+    PatchCommand { found: false, workdir: "", patch: "" }
+}
+
+/// The delimiter of `<<WORD`, `<<'WORD'`, `<<"WORD"` or `<<\WORD` and where its line ends.
+priv fn patch_delimiter(s: str, from: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    let i = from
+    if i < n && s.byte(i) == 45u8 { i += 1u64 }
+    i = patch_skip(s, i, false)
+    if i >= n { return .None }
+    let quote = s.byte(i)
+    let delimiter = ""
+    if quote == 39u8 || quote == 34u8 {
+        let start = i + 1u64
+        i = start
+        while i < n && s.byte(i) != quote && s.byte(i) != 10u8 { i += 1u64 }
+        if i >= n || s.byte(i) != quote { return .None }
+        delimiter = s[start..i].clone()
+        i += 1u64
+    } else {
+        if quote == 92u8 { i += 1u64 }
+        let start = i
+        while i < n {
+            let c = s.byte(i)
+            if patch_blank(c) || c == 10u8 { break }
+            if c == 39u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 38u8 || c == 59u8 || c == 124u8 { return .None }
+            i += 1u64
+        }
+        delimiter = s[start..i].clone()
+    }
+    i = patch_skip(s, i, false)
+    if delimiter.is_empty() || i >= n || s.byte(i) != 10u8 { return .None }
+    .Some((delimiter, i + 1u64))
+}
+
+/// The heredoc body, if nothing but blanks and one `;` follows its end line.
+priv fn patch_heredoc(s: str, from: u64, delimiter: str) -> Option<str> {
+    let n = s.len()
+    let start = from
+    while start <= n {
+        let end = start
+        while end < n && s.byte(end) != 10u8 { end += 1u64 }
+        let line = patch_lstrip(s[start..end])
+        if line.starts_with(delimiter) {
+            let rest_of_line = patch_tail(line, delimiter)
+            let rest = patch_strip(rest_of_line)
+            if rest.is_empty() || rest == ";" {
+                let after = if end < n { patch_strip(s[end..n]) } else { "" }
+                if !after.is_empty() { return .None }
+                let body = if start > from { s[from..start - 1u64].clone() } else { "" }
+                return .Some(body)
+            }
+        }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    .None
+}
+
+/// Recognises a command that is only an apply_patch heredoc, maybe after `cd DIR &&`.
+/// `workdir` is as written, "" without a `cd`. Commands codex catches but refuses come back
+/// found, and `patch_apply` then returns codex's refusal.
+pub fn patch_from_command(cmd: str) -> PatchCommand {
+    let head = patch_strip(cmd)
+    if head.starts_with("*** Begin Patch") {
+        let whole = try { patch_parse(cmd)?.hunks.len() > 0u64 } catch { PatchError { .. } => false }
+        if whole { return PatchCommand { found: true, workdir: "", patch: PATCH_IMPLICIT.clone() } }
+        return patch_no_command()
+    }
+
+    let n = cmd.len()
+    let scan = patch_words(cmd, patch_skip(cmd, 0u64, true))
+    let at = scan.at
+    let workdir = ""
+    let changes_dir = false
+    let supported = true
+    if !scan.words.is_empty() && scan.words[0u64].text == "cd" && at + 1u64 < n && cmd.byte(at) == 38u8 && cmd.byte(at + 1u64) == 38u8 {
+        if scan.words.len() != 2u64 { return patch_no_command() }
+        changes_dir = true
+        workdir = scan.words[1u64].text.clone()
+        supported = scan.words[1u64].literal && !workdir.is_empty()
+        scan = patch_words(cmd, patch_skip(cmd, at + 2u64, true))
+        at = scan.at
+    }
+
+    let first = 0u64
+    while first < scan.words.len() && patch_is_assignment(scan.words[first].text) { first += 1u64 }
+    if first >= scan.words.len() { return patch_no_command() }
+    let name = scan.words[first].text.clone()
+    if scan.words[first].quoted || (name != "apply_patch" && name != "applypatch") { return patch_no_command() }
+    if at + 1u64 >= n || cmd.byte(at) != 60u8 || cmd.byte(at + 1u64) != 60u8 { return patch_no_command() }
+    // With arguments, codex runs it as a plain command unless a `cd` came first.
+    if scan.words.len() > first + 1u64 {
+        if !changes_dir { return patch_no_command() }
+        supported = false
+    }
+    let (delimiter, body_at) = match patch_delimiter(cmd, at + 2u64) {
+        .Some(found) => found,
+        .None => return patch_no_command(),
+    }
+    let body = match patch_heredoc(cmd, body_at, delimiter) {
+        .Some(found) => found,
+        .None => return patch_no_command(),
+    }
+    if !supported { return PatchCommand { found: true, workdir: "", patch: PATCH_UNSUPPORTED.clone() } }
+    PatchCommand { found: true, workdir: workdir, patch: body }
+}

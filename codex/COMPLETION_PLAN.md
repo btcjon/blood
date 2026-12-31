@@ -75,7 +75,7 @@ All checks verified on `./blood-codex` (rebuilt via `BLOOD_TOOLCHAIN=local "$BLO
     - `python3 scripts/acceptance_test.py` -> **16/16 passed**
     - `python3 scripts/tui_pty_test.py` -> **52/52 passed**
     - `python3 scripts/policy_pty_test.py` -> **12/12 passed**
-  - Verified `/opt/blood/codex/blood-codex --help` from `/tmp`. Independent Mac check (recorded 2026-12-30): `~/.local/bin/blood-codex` remains a symlink to `/opt/blood/codex/blood-codex`. `README.md` synced with `--resume-last`, `/copy` (`pbcopy`), `/cd` validation, and `22/22` unit test count.
+  - Verified `/Users/jonbennett/Projects/blood-codex/blood-codex --help` from `/tmp`. Independent Mac check (recorded 2026-12-30): `~/.local/bin/blood-codex` remains a symlink to `/Users/jonbennett/Projects/blood-codex/blood-codex`. `README.md` synced with `--resume-last`, `/copy` (`pbcopy`), `/cd` validation, and `22/22` unit test count.
 
 ---
 
