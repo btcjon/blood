@@ -1,0 +1,63 @@
+namespace blood_pi_durable;
+
+fn write_scenario(mut s: Storage) -> str needs { std.sys.Fs } fails { StorageError } {
+    let doc = parsed("{\"id\":2,\"kind\":\"pi.live\",\"scope\":{\"kind\":\"conversation\",\"conversationId\":1},\"history\":\"latest\",\"fork\":\"initial\"}")
+    let batch: Vec<Write> = []
+    batch.push(Write.Conversation { record: parsed("{\"id\":1}") })
+    batch.push(Write.DocCreate { record: doc, content: Content { base: true, version: 1u64, data: parsed("{\"a\":\"x\"}") } })
+    let change: Vec<Write> = []
+    change.push(Write.DocChange { id: 2u64, content: Content { base: false, version: 1u64, data: parsed("[[\"a\",[\"a\"],\"y\"]]") } })
+    let again: Vec<Write> = []
+    again.push(Write.Conversation { record: parsed("{\"id\":1}") })
+    let batches: Vec<Vec<Write>> = []
+    batches.push(batch)
+    batches.push(change)
+    batches.push(again)
+    let done = s.commit(batches)?
+    "${done.seqs.len()} ${done.refused.is_some()}"
+}
+
+fn read_scenario(mut s: Storage) -> str needs { std.sys.Fs } fails { StorageError } {
+    let .Some(found) = s.document(2u64, .None)? else { return "missing" }
+    "${found.value.encode()} ${s.mint_id()}"
+}
+
+fn why(e: StorageError) -> str {
+    match e {
+        .Sql { message } => message.clone(),
+        .Refused { message } => message.clone(),
+    }
+}
+
+fn run_storage(path: str) -> str needs { std.sys.Fs } {
+    for suffix in ["", "-wal", "-shm"] {
+        try { std.sys.Fs.remove("$path$suffix")? } catch { _ => {} }
+    }
+    let out = ""
+    try {
+        let s = Storage.open(path)?
+        errdefer Storage.close(move s)
+        out = write_scenario(mut s)?
+        Storage.close(move s)
+    } catch {
+        StorageError.Sql { message } => return message.clone(),
+        StorageError.Refused { message } => return message.clone(),
+    }
+    try {
+        let t = Storage.open(path)?
+        errdefer Storage.close(move t)
+        let second = read_scenario(mut t)?
+        Storage.close(move t)
+        out = "$out | $second"
+    } catch {
+        StorageError.Sql { message } => return message.clone(),
+        StorageError.Refused { message } => return message.clone(),
+    }
+    out
+}
+
+test "storage: commit, refuse, document deltas, reopen" {
+    provide { std.sys.SystemFs } {
+        assert(run_storage("/tmp/bpd-storage-test.sqlite") == "2 true | {\"a\":\"xy\"} 3")
+    }
+}

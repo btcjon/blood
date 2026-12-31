@@ -1,0 +1,327 @@
+// The `pi.compaction` task: summarize the older context and move the context head past it.
+// Prompts, checkpoints and cut selection follow pi-durable 1.6.0 (MIT, Copyright Earendil Inc.).
+namespace blood_pi_durable;
+
+fn text_at(v: std.json.Value, key: str) -> str { field_str(v, key) ?? "" }
+fn u_at(v: std.json.Value, key: str) -> u64 { field_u64(v, key) ?? 0u64 }
+
+fn summary_system() -> str {
+    "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+}
+
+fn summary_instructions() -> str {
+    "The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If the conversation starts with an earlier summary, preserve its information and fold the newer messages into it.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+}
+
+/// JavaScript's `text.length`.
+pub fn utf16_len(text: str) -> u64 {
+    let n = 0u64
+    for c in text.chars() { n += if c >= 0x10000u32 { 2u64 } else { 1u64 } }
+    n
+}
+
+pub fn estimate_tokens(message: std.json.Value) -> u64 {
+    let role = text_at(message, "role")
+    let chars = 0u64
+    let content = member(message, "content")
+    if content.as_str() is .Some(s) { chars += utf16_len(s.clone()) }
+    for block in items_of(content) {
+        let kind = text_at(block, "type")
+        if kind == "text" { chars += utf16_len(text_at(block, "text")) }
+        if kind == "thinking" { chars += utf16_len(text_at(block, "thinking")) }
+        if kind == "toolCall" { chars += utf16_len(text_at(block, "name")) + utf16_len(member(block, "arguments").encode()) }
+    }
+    if role == "system" {
+        if member(message, "sections") is .Object { values, .. } {
+            for i in 0u64..values.len() {
+                let value = values[i].clone()
+                chars += utf16_len(value.as_str() ?? "")
+            }
+        }
+        chars += utf16_len(member(message, "toolsAdded").encode())
+    }
+    (chars * 2u64 + 6u64) / 7u64
+}
+
+/// The size of the context: the last reply's reported usage plus an estimate of what came after it.
+pub fn estimate_context(view: View) -> u64 {
+    let from = 0u64
+    let tokens = 0u64
+    for i in 0u64..view.messages.len() {
+        let message = view.messages[i].clone()
+        if text_at(message, "role") != "assistant" { continue }
+        let total = u_at(member(message, "usage"), "totalTokens")
+        if total > 0u64 {
+            tokens = total
+            from = i + 1u64
+        }
+    }
+    for i in from..view.messages.len() { tokens += estimate_tokens(view.messages[i]) }
+    tokens
+}
+
+/// A cut may fall before an assistant message, or before a user message that does not split calls
+/// from their results.
+fn cut_allowed(view: View, index: u64) -> bool {
+    let first = items_of(view.parts[index])
+    if first.is_empty() { return false }
+    let role = text_at(first[0u64], "role")
+    if role == "assistant" { return true }
+    if role != "user" { return false }
+    let calls = Set.new<str>()
+    let before = index
+    while before > 0u64 {
+        before -= 1u64
+        let last = std.json.Value.Null
+        for m in items_of(view.parts[before]) {
+            if text_at(m, "role") == "assistant" { last = m.clone() }
+        }
+        if !last.is_object() { continue }
+        for call in tool_calls(last) { let _ = calls.insert(text_at(call, "id")) }
+        break
+    }
+    for after in index..view.parts.len() {
+        let messages = items_of(view.parts[after])
+        for position in 0u64..messages.len() {
+            let message = messages[position].clone()
+            if text_at(message, "role") == "assistant" && (after > index || position > 0u64) { return true }
+            if text_at(message, "role") == "toolResult" && calls.contains(text_at(message, "toolCallId")) { return false }
+        }
+    }
+    true
+}
+
+/// The index of the first entry to keep, or `.None` when there is nothing worth summarizing.
+pub fn select_cut(view: View, keep_recent: u64) -> Option<u64> {
+    let start = if view.head == 0u64 { 0u64 } else { 1u64 }
+    let candidates: Vec<u64> = []
+    for i in start..view.parts.len() {
+        if cut_allowed(view, i) { candidates.push(i) }
+    }
+    if candidates.is_empty() { return .None }
+    let kept = 0u64
+    let index = view.parts.len()
+    while index > start {
+        index -= 1u64
+        for m in items_of(view.parts[index]) { kept += estimate_tokens(m) }
+        if kept < keep_recent { continue }
+        let cut = candidates[candidates.len() - 1u64]
+        for c in candidates {
+            if c >= index {
+                cut = c
+                break
+            }
+        }
+        for i in start..cut {
+            if view.parts[i].len() > 0u64 { return .Some(cut) }
+        }
+        return .None
+    }
+    .None
+}
+
+fn content_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = ""
+    let any = false
+    for block in items_of(content) {
+        if text_at(block, "type") != "text" { continue }
+        if any { out.push("\n") }
+        out.push(text_at(block, "text"))
+        any = true
+    }
+    out
+}
+
+fn clip(text: str) -> str {
+    let total = utf16_len(text)
+    if total <= 2000u64 { return text.clone() }
+    let bytes = text.len() - drop_utf16(text, 2000u64).len()
+    "${text[0u64..bytes]}\n\n[... ${total - 2000u64} more characters truncated]"
+}
+
+pub fn serialize_conversation(messages: [std.json.Value]) -> str {
+    let parts: Vec<str> = []
+    for message in messages {
+        let role = text_at(message, "role")
+        if role == "user" {
+            let text = content_text(member(message, "content"))
+            if text != "" { parts.push("[User]: $text") }
+        } else if role == "assistant" {
+            let said = ""
+            let calls = ""
+            for block in items_of(member(message, "content")) {
+                if text_at(block, "type") == "text" {
+                    let t = text_at(block, "text")
+                    said = if said == "" { t } else { "$said\n$t" }
+                }
+                if text_at(block, "type") == "toolCall" {
+                    let args = ""
+                    if member(block, "arguments") is .Object { keys, values } {
+                        for i in 0u64..keys.len() {
+                            let value = values[i].clone()
+                            let pair = "${keys[i]}=${value.encode()}"
+                            args = if args == "" { pair } else { "$args, $pair" }
+                        }
+                    }
+                    let call = "${text_at(block, "name")}($args)"
+                    calls = if calls == "" { call } else { "$calls; $call" }
+                }
+            }
+            if said != "" { parts.push("[Assistant]: $said") }
+            if calls != "" { parts.push("[Assistant tool calls]: $calls") }
+        } else if role == "toolResult" {
+            let text = content_text(member(message, "content"))
+            if text != "" { parts.push("[Tool result]: ${clip(text)}") }
+        }
+    }
+    let out = ""
+    for p in parts {
+        out = if out == "" { p.clone() } else { "$out\n\n$p" }
+    }
+    out
+}
+
+/// Create the task and show it in `pi.live`. An owner (a generation) makes it blocking.
+pub fn create_compaction(mut s: Storage, mut tx: Tx, conversation: u64, reason: str, owner: u64) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let id = create_task(mut s, mut tx, conversation, "pi.compaction", 1u64, "{\"reason\":${js(reason)}}", owner, "{\"phase\":\"select\"}")
+    if owner == 0u64 && reason != "manual" {
+        for i in 0u64..tx.tasks.len() {
+            if u_at(tx.tasks[i], "id") == id { tx.tasks[i] = set_key(tx.tasks[i], "background", parsed("true")) }
+        }
+    }
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let statuses = items_of(member(live, "compactions"))
+    statuses.push(parsed("{\"taskId\":$id,\"trigger\":${js(reason)},\"blocking\":${owner != 0u64},\"attempt\":1}"))
+    doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "compactions", list_of(statuses)))?
+    id
+}
+
+pub fn compact(mut s: Storage, conversation: u64) needs { std.sys.Fs } fails { StorageError } {
+    let tx = tx_new()
+    let _ = create_compaction(mut s, mut tx, conversation, "manual", 0u64)?
+    commit_tx(mut s, tx)?
+}
+
+/// Take the status out of `pi.live` and end the task, recording a failure when there is one.
+fn finish(mut s: Storage, mut tx: Tx, task: std.json.Value, state: str, failure: str) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let conversation = u_at(task, "conversationId")
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let rest: Vec<std.json.Value> = []
+    let trigger = ""
+    for status in items_of(member(live, "compactions")) {
+        if u_at(status, "taskId") == u_at(task, "id") {
+            trigger = text_at(status, "trigger")
+        } else {
+            rest.push(status.clone())
+        }
+    }
+    let next = if rest.is_empty() { without_key(live, "compactions") } else { set_key(live, "compactions", list_of(rest)) }
+    next = if failure == "" {
+        without_key(next, "compactionFailure")
+    } else {
+        set_key(next, "compactionFailure", parsed("{\"taskId\":${u_at(task, "id")},\"trigger\":${js(trigger)},\"error\":${js(failure)}}"))
+    }
+    doc_put(mut s, mut tx, conversation, "pi.live", next)?
+    set_state(mut tx, task, state)
+}
+
+fn fail_compaction(mut s: Storage, task: std.json.Value, reason: str, message: str) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let tx = tx_new()
+    finish(mut s, mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"failed\",\"error\":{\"message\":${js(message)},\"detail\":{\"reason\":${js(reason)}}}}}", message)?
+    commit_tx(mut s, tx)?
+}
+
+pub fn step_compaction(mut s: Storage, task: std.json.Value, settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { StorageError } {
+    let conversation = u_at(task, "conversationId")
+    let checkpoint = member(member(task, "state"), "checkpoint")
+    let phase = text_at(checkpoint, "phase")
+    let restarts = u_at(task, "restarts")
+    if restarts >= settings.restart_limit {
+        fail_compaction(mut s, task, "restart_limit", "Compaction was interrupted $restarts times in a row")?
+        return
+    }
+    if phase == "select" {
+        let view = context_view(mut s, conversation, 0u64)?
+        let tx = tx_new()
+        let .Some(cut) = select_cut(view, settings.keep_recent_tokens) else {
+            finish(mut s, mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":{}}}", "")?
+            commit_tx(mut s, tx)?
+            return
+        }
+        let first_kept = u_at(view.entries[cut], "id")
+        let tail = first_kept
+        for e in view.entries { tail = std.num.max(tail, u_at(e, "id")) }
+        let max_tokens = settings.reserve_tokens * 4u64 / 5u64
+        set_state(mut tx, task, "{\"status\":\"running\",\"checkpoint\":{\"phase\":\"summarize\",\"attempt\":1,\"model\":{\"provider\":${js(settings.provider)},\"modelId\":${js(settings.model)}},\"thinkingLevel\":\"off\",\"streamOptions\":{},\"maxTokens\":$max_tokens,\"tail\":$tail,\"firstKept\":$first_kept}}")
+        commit_tx(mut s, tx)?
+    } else if phase == "summarize" {
+        summarize(mut s, task, checkpoint, settings)?
+    } else {
+        let tx = tx_new()
+        let next = set_key(set_key(checkpoint, "phase", std.json.Value.Str { value: "summarize" }), "attempt", std.json.Value.from_u64(u_at(checkpoint, "attempt") + 1u64))
+        set_state(mut tx, task, "{\"status\":\"running\",\"checkpoint\":${without_key(next, "until").encode()}}")
+        commit_tx(mut s, tx)?
+    }
+}
+
+fn summarize(mut s: Storage, task: std.json.Value, checkpoint: std.json.Value, settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { StorageError } {
+    let conversation = u_at(task, "conversationId")
+    let first_kept = u_at(checkpoint, "firstKept")
+    let attempt = u_at(checkpoint, "attempt")
+    let view = context_view(mut s, conversation, u_at(checkpoint, "tail"))?
+    let older: Vec<std.json.Value> = []
+    for i in 0u64..view.entries.len() {
+        if u_at(view.entries[i], "id") == first_kept { break }
+        for m in items_of(view.parts[i]) { older.push(m.clone()) }
+    }
+    let prompt = "<conversation>\n${serialize_conversation(order_tool_results(older))}\n</conversation>\n\n${summary_instructions()}"
+    let messages: Vec<std.json.Value> = []
+    messages.push(parsed("{\"role\":\"system\",\"content\":${js(summary_system())}}"))
+    messages.push(parsed("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${js(prompt)}}]}"))
+    let request = View { messages: messages, sections: parsed("{\"system\":${js(summary_system())}}"), tools: [], entries: [], parts: [], head: 0u64 }
+    let message = call_model(settings, request, answered_count(mut s)?)
+    let stop = text_at(message, "stopReason")
+    let summary = if stop == "stop" && tool_calls(message).is_empty() { content_text(member(message, "content")).trim().clone() } else { "" }
+    let tx = tx_new()
+    tx.by_task = u_at(task, "id")
+    record_usage(mut s, mut tx, conversation, message)?
+    if summary != "" {
+        let text = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n$summary\n</summary>"
+        let reason = text_at(member(task, "input"), "reason")
+        let draft = parsed("{\"kind\":\"pi.compaction\",\"head\":$first_kept,\"model\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${js(text)}}],\"timestamp\":${now_ms()}}],\"data\":{\"reason\":${js(reason)}}}")
+        let result = ""
+        if task.get_view("owner").is_none() {
+            let submission = write_entry(mut s, mut tx, conversation, draft, "compaction:${u_at(task, "id")}")?
+            result = "{\"submissionId\":$submission}"
+        } else {
+            let entry = place_entry(mut s, mut tx, conversation, draft)
+            result = "{\"entryId\":$entry}"
+        }
+        finish(mut s, mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":$result}}", "")?
+    } else {
+        let error = text_at(message, "errorMessage")
+        if stop == "error" && retryable(error) && attempt <= settings.max_retries {
+            let until = now_ms() + settings.retry_base_ms
+            let next = set_key(set_key(checkpoint, "phase", std.json.Value.Str { value: "retry" }), "until", std.json.Value.from_u64(until))
+            set_state(mut tx, task, "{\"status\":\"sleeping\",\"checkpoint\":${next.encode()},\"until\":$until}")
+        } else {
+            let detail = if stop == "error" {
+                "Summarization failed: $error"
+            } else if stop == "length" {
+                "Summarization hit the token limit; the summary is incomplete"
+            } else if !tool_calls(message).is_empty() {
+                "Summarization attempted to call a tool"
+            } else {
+                "Summarization produced no text"
+            }
+            finish(mut s, mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"failed\",\"error\":{\"message\":${js(detail)},\"detail\":{\"reason\":\"model_error\"}}}}", detail)?
+        }
+    }
+    commit_tx(mut s, tx)?
+}
+
+/// Model replies taken so far, which is where a scripted model continues.
+pub fn answered_count(mut s: Storage) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    s.count_kinds("pi.assistant", "pi.compaction")?
+}

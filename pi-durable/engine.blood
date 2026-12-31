@@ -1,0 +1,534 @@
+// The run loop: submissions, the `pi.generation` and `pi.tool` tasks, crash recovery.
+// Record shapes, phase names and checkpoints follow pi-durable 1.6.0 (MIT, Copyright Earendil Inc.).
+namespace blood_pi_durable;
+
+pub struct Settings {
+    provider: str,
+    model: str,
+    instructions: str,
+    tools: Vec<str>,
+    restart_limit: u64,
+    max_retries: u64,
+    retry_base_ms: u64,
+    context_window: u64,
+    reserve_tokens: u64,
+    keep_recent_tokens: u64,
+    background_tokens: u64,
+}
+
+/// One change set. Documents are stored as full values (`base`), which the format allows.
+pub struct Tx {
+    /// The task committing, stamped on the entries it appends.
+    by_task: u64,
+    records: Vec<Write>,
+    submissions: Vec<std.json.Value>,
+    tasks: Vec<std.json.Value>,
+    docs: Vec<Doc>,
+}
+
+pub struct Doc {
+    id: u64,
+    conversation: u64,
+    kind: str,
+    value: std.json.Value,
+    fresh: bool,
+    dirty: bool,
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000i64).to_u64()
+}
+
+pub fn parsed(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad => std.json.Value.Null }
+}
+
+fn num(v: std.json.Value, key: str) -> u64 { field_u64(v, key) ?? 0u64 }
+fn text_of(v: std.json.Value, key: str) -> str { field_str(v, key) ?? "" }
+
+pub fn member(v: std.json.Value, key: str) -> std.json.Value {
+    let .Some(found) = v.get_view(key) else { return std.json.Value.Null }
+    found.to_owned()
+}
+
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        out.push(item.to_owned())
+    }
+    out
+}
+
+pub fn without_key(value: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out_keys: Vec<str> = []
+    let out_values: Vec<std.json.Value> = []
+    for i in 0u64..keys.len() {
+        if keys[i] == key { continue }
+        out_keys.push(keys[i].clone())
+        out_values.push(values[i].clone())
+    }
+    object_of(out_keys, out_values)
+}
+
+pub fn tx_new() -> Tx {
+    Tx { by_task: 0u64, records: [], submissions: [], tasks: [], docs: [] }
+}
+
+/// The document of `kind` for a conversation, loaded once per transaction.
+fn doc_index(mut s: Storage, mut tx: Tx, conversation: u64, kind: str) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    for i in 0u64..tx.docs.len() {
+        if tx.docs[i].conversation == conversation && tx.docs[i].kind == kind { return i }
+    }
+    let address = parsed("{\"kind\":${js(kind)},\"scope\":{\"kind\":\"conversation\",\"conversationId\":$conversation}}")
+    let .Some(id) = s.find_document(address)? else { fail StorageError.Refused { message: "conversation $conversation has no $kind document" } }
+    let .Some(found) = s.document(id, .None)? else { fail StorageError.Refused { message: "document $id cannot be read" } }
+    tx.docs.push(Doc { id: id, conversation: conversation, kind: kind.clone(), value: found.value.clone(), fresh: false, dirty: false })
+    tx.docs.len() - 1u64
+}
+
+pub fn doc_get(mut s: Storage, mut tx: Tx, conversation: u64, kind: str) -> std.json.Value needs { std.sys.Fs } fails { StorageError } {
+    let i = doc_index(mut s, mut tx, conversation, kind)?
+    tx.docs[i].value.clone()
+}
+
+pub fn doc_put(mut s: Storage, mut tx: Tx, conversation: u64, kind: str, value: std.json.Value) needs { std.sys.Fs } fails { StorageError } {
+    let i = doc_index(mut s, mut tx, conversation, kind)?
+    tx.docs[i].value = value.clone()
+    tx.docs[i].dirty = true
+}
+
+pub fn commit_tx(mut s: Storage, tx: Tx) needs { std.sys.Fs } fails { StorageError } {
+    let writes: Vec<Write> = []
+    for w in tx.records { writes.push(w.clone()) }
+    for r in tx.submissions { writes.push(Write.Submission { record: r.clone() }) }
+    for r in tx.tasks { writes.push(Write.Task { record: r.clone() }) }
+    for d in tx.docs {
+        let content = Content { base: true, version: if d.kind == "pi.live" { 3u64 } else { 1u64 }, data: d.value.clone() }
+        if d.fresh {
+            let history = if d.kind == "pi.agent" { "\"history\":\"rewindable\",\"fork\":\"asOf\"" } else { "\"history\":\"latest\",\"fork\":\"initial\"" }
+            let record = parsed("{\"id\":${d.id},\"kind\":${js(d.kind)},\"scope\":{\"kind\":\"conversation\",\"conversationId\":${d.conversation}},$history}")
+            writes.push(Write.DocCreate { record: record, content: content })
+        } else if d.dirty {
+            writes.push(Write.DocChange { id: d.id, content: content })
+        }
+    }
+    if writes.is_empty() { return }
+    let batches: Vec<Vec<Write>> = []
+    batches.push(writes)
+    let done = s.commit(batches)?
+    if let_refused(done.refused) != "" { fail StorageError.Refused { message: let_refused(done.refused) } }
+}
+
+fn let_refused(r: Option<str>) -> str {
+    match r {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+}
+
+/// Add or replace a task record in this transaction.
+pub fn put_task(mut tx: Tx, record: std.json.Value) {
+    for i in 0u64..tx.tasks.len() {
+        if num(tx.tasks[i], "id") == num(record, "id") {
+            tx.tasks[i] = record.clone()
+            return
+        }
+    }
+    tx.tasks.push(record.clone())
+}
+
+fn put_submission(mut tx: Tx, record: std.json.Value) {
+    for i in 0u64..tx.submissions.len() {
+        if num(tx.submissions[i], "id") == num(record, "id") {
+            tx.submissions[i] = record.clone()
+            return
+        }
+    }
+    tx.submissions.push(record.clone())
+}
+
+pub fn append_entry(mut s: Storage, mut tx: Tx, conversation: u64, kind: str, model: std.json.Value, data: std.json.Value, by_task: u64, head_self: bool) -> u64 {
+    let id = s.mint_id()
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    if model.len() > 0u64 {
+        keys.push("model")
+        values.push(model.clone())
+    }
+    if data.len() > 0u64 || kind == "pi.tool-result" {
+        keys.push("data")
+        values.push(data.clone())
+    }
+    keys.push("kind")
+    values.push(std.json.Value.Str { value: kind.clone() })
+    keys.push("id")
+    values.push(std.json.Value.from_u64(id))
+    keys.push("conversationId")
+    values.push(std.json.Value.from_u64(conversation))
+    if head_self {
+        keys.push("head")
+        values.push(std.json.Value.from_u64(id))
+    }
+    let author = if by_task == 0u64 { tx.by_task } else { by_task }
+    if author != 0u64 {
+        keys.push("byTaskId")
+        values.push(std.json.Value.from_u64(author))
+    }
+    tx.records.push(Write.Entry { record: object_of(keys, values) })
+    id
+}
+
+fn one(message: str) -> std.json.Value { parsed("[$message]") }
+
+pub fn create_task(mut s: Storage, mut tx: Tx, conversation: u64, kind: str, version: u64, input: str, owner: u64, checkpoint: str) -> u64 {
+    let id = s.mint_id()
+    let owned = if owner == 0u64 { "" } else { "\"owner\":$owner," }
+    put_task(mut tx, parsed("{\"id\":$id,\"conversationId\":$conversation,\"kind\":${js(kind)},\"version\":$version,\"input\":$input,$owned\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"pending\",\"checkpoint\":$checkpoint}}"))
+    id
+}
+
+fn with_state(task: std.json.Value, state: str) -> std.json.Value {
+    set_key(task, "state", parsed(state))
+}
+
+/// Move a task to a new state, stamping `startedAt` and `endedAt` as the original does.
+pub fn set_state(mut tx: Tx, task: std.json.Value, state: str) needs { std.sys.Clock } {
+    // A committed checkpoint is progress, so the cut-off count starts again.
+    let next = without_key(with_state(task, state), "restarts")
+    let status = text_of(member(next, "state"), "status")
+    if status != "pending" && next.get_view("startedAt").is_none() {
+        next = set_key(next, "startedAt", std.json.Value.from_u64(now_ms()))
+    }
+    if status == "terminal" {
+        next = set_key(next, "endedAt", std.json.Value.from_u64(now_ms()))
+        next = without_key(next, "memos")
+    }
+    put_task(mut tx, next)
+}
+
+fn completed(entry: u64) -> str {
+    "{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":{\"entryId\":$entry}}}"
+}
+
+fn session_id() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall().ns.to_u64()
+    let ms = t / 1000000u64
+    "${hex(ms >> 16u64, 8u64)}-${hex(ms & 65535u64, 4u64)}-7${hex(t & 4095u64, 3u64)}-8${hex((t >> 12u64) & 4095u64, 3u64)}-${hex(t, 12u64)}"
+}
+
+fn hex(value: u64, width: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = value
+    for _ in 0u64..width {
+        let d = v % 16u64
+        out = "${digits[d..(d + 1u64)]}$out"
+        v = v / 16u64
+    }
+    out
+}
+
+/// Create conversation 1 and its documents, or apply new settings to it.
+pub fn open_root(mut s: Storage, settings: Settings) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let tx = tx_new()
+    let names = ""
+    for t in settings.tools {
+        names = if names == "" { js(t) } else { "$names,${js(t)}" }
+    }
+    let agent = "{\"model\":{\"provider\":${js(settings.provider)},\"modelId\":${js(settings.model)}},\"instructions\":${js(settings.instructions)},\"tools\":[$names]}"
+    if s.conversation(1u64)?.is_none() {
+        tx.records.push(Write.Conversation { record: parsed("{\"id\":1}") })
+        let initial: Vec<(str, str)> = [
+            ("pi.live", "{}"),
+            ("pi.inbox", "{\"items\":[]}"),
+            ("pi.usage", "{\"models\":{},\"tools\":{}}"),
+            ("pi.provider", "{\"sessionId\":${js(session_id())}}"),
+            ("pi.agent", agent.clone()),
+        ]
+        for (kind, value) in initial {
+            tx.docs.push(Doc { id: s.mint_id(), conversation: 1u64, kind: kind.clone(), value: parsed(value), fresh: true, dirty: true })
+        }
+    } else {
+        let current = doc_get(mut s, mut tx, 1u64, "pi.agent")?
+        let next = parsed(agent)
+        if current.encode() != next.encode() { doc_put(mut s, mut tx, 1u64, "pi.agent", next)? }
+    }
+    commit_tx(mut s, tx)?
+}
+
+fn start_run(mut s: Storage, mut tx: Tx, conversation: u64, live: std.json.Value, inputs: [u64], first: u64) -> std.json.Value {
+    let task = create_task(mut s, mut tx, conversation, "pi.generation", 3u64, "{}", 0u64, "{\"phase\":\"prepare\",\"attempt\":1}")
+    let ids = ""
+    for id in inputs {
+        ids = if ids == "" { "$id" } else { "$ids,$id" }
+    }
+    set_key(without_key(live, "runFailure"), "run", parsed("{\"taskId\":$task,\"inputs\":[$ids],\"turns\":0,\"first\":$first}"))
+}
+
+fn user_message(content: str) -> std.json.Value needs { std.sys.Clock } {
+    one("{\"role\":\"user\",\"content\":${js(content)},\"timestamp\":${now_ms()}}")
+}
+
+/// Accept one input. A repeated `request_id` returns the first submission. A busy conversation queues it.
+pub fn submit(mut s: Storage, conversation: u64, content: str, request_id: str, steer: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    if request_id != "" {
+        if s.submission_by_request(conversation, request_id)? is .Some(existing) { return num(existing, "id") }
+    }
+    let tx = tx_new()
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let request = if request_id == "" { "" } else { "\"requestId\":${js(request_id)}," }
+    let fields = "\"conversationId\":$conversation,$request\"type\":\"input\""
+    if live.get_view("run").is_some() {
+        let id = s.mint_id()
+        put_submission(mut tx, parsed("{$fields,\"status\":\"queued\",\"id\":$id}"))
+        let inbox = doc_get(mut s, mut tx, conversation, "pi.inbox")?
+        let items = items_of(member(inbox, "items"))
+        let mode = if steer { "steer" } else { "followUp" }
+        items.push(parsed("{\"id\":$id,\"mode\":\"$mode\",\"content\":${js(content)}}"))
+        doc_put(mut s, mut tx, conversation, "pi.inbox", set_key(inbox, "items", list_of(items)))?
+        commit_tx(mut s, tx)?
+        return id
+    }
+    let entry = append_entry(mut s, mut tx, conversation, "pi.user", user_message(content), std.json.Value.Null, 0u64, false)
+    let id = s.mint_id()
+    put_submission(mut tx, parsed("{$fields,\"status\":\"placed\",\"entry\":$entry,\"id\":$id}"))
+    let started = start_run(mut s, mut tx, conversation, live, [id], entry)
+    doc_put(mut s, mut tx, conversation, "pi.live", started)?
+    commit_tx(mut s, tx)?
+    id
+}
+
+/// Place queued items at a boundary: every queued write, then one steer input, and at a final
+/// boundary one follow-up, oldest first. Returns the placed input IDs and the first new entry.
+fn apply_inbox(mut s: Storage, mut tx: Tx, conversation: u64, final_boundary: bool) -> (Vec<u64>, u64) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let inbox = doc_get(mut s, mut tx, conversation, "pi.inbox")?
+    let items = items_of(member(inbox, "items"))
+    let placed: Vec<u64> = []
+    let first = 0u64
+    if items.is_empty() { return (placed, 0u64) }
+    let taken = Set.new<u64>()
+    for item in items {
+        if text_of(item, "mode") != "write" { continue }
+        let entry = place_entry(mut s, mut tx, conversation, member(item, "entry"))
+        settle_placed(mut s, mut tx, num(item, "id"), entry, "done")?
+        let _ = taken.insert(num(item, "id"))
+        if first == 0u64 { first = entry }
+    }
+    let steer = false
+    let follow = false
+    for item in items {
+        let mode = text_of(item, "mode")
+        if mode == "steer" && !steer {
+            steer = true
+        } else if mode == "followUp" && !follow && final_boundary {
+            follow = true
+        } else {
+            continue
+        }
+        let id = num(item, "id")
+        let entry = append_entry(mut s, mut tx, conversation, "pi.user", user_message(text_of(item, "content")), std.json.Value.Null, 0u64, false)
+        settle_placed(mut s, mut tx, id, entry, "placed")?
+        placed.push(id)
+        let _ = taken.insert(id)
+        if first == 0u64 { first = entry }
+    }
+    let rest: Vec<std.json.Value> = []
+    for item in items {
+        if !taken.contains(num(item, "id")) { rest.push(item.clone()) }
+    }
+    doc_put(mut s, mut tx, conversation, "pi.inbox", set_key(inbox, "items", list_of(rest)))?
+    (placed, first)
+}
+
+fn settle_placed(mut s: Storage, mut tx: Tx, id: u64, entry: u64, status: str) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(record) = pending_submission(mut s, tx, id)? else { return }
+    put_submission(mut tx, set_key(set_key(record, "status", std.json.Value.Str { value: status.clone() }), "entry", std.json.Value.from_u64(entry)))
+}
+
+/// Append an entry from a draft `{kind, head?, model?, data?}`; `head: "self"` becomes its own ID.
+pub fn place_entry(mut s: Storage, mut tx: Tx, conversation: u64, draft: std.json.Value) -> u64 {
+    let id = s.mint_id()
+    let record = set_key(set_key(draft, "id", std.json.Value.from_u64(id)), "conversationId", std.json.Value.from_u64(conversation))
+    if field_str(draft, "head") == .Some("self") { record = set_key(record, "head", std.json.Value.from_u64(id)) }
+    if tx.by_task != 0u64 { record = set_key(record, "byTaskId", std.json.Value.from_u64(tx.by_task)) }
+    tx.records.push(Write.Entry { record: record })
+    id
+}
+
+/// Add a transcript entry from outside a run (a reset or a compaction summary). While a run is
+/// live it waits in the inbox for the next boundary.
+pub fn write_entry(mut s: Storage, mut tx: Tx, conversation: u64, draft: std.json.Value, request_id: str) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let request = if request_id == "" { "" } else { "\"requestId\":${js(request_id)}," }
+    let fields = "\"conversationId\":$conversation,$request\"type\":\"write\""
+    if live.get_view("run").is_some() {
+        let id = s.mint_id()
+        put_submission(mut tx, parsed("{$fields,\"status\":\"queued\",\"id\":$id}"))
+        let inbox = doc_get(mut s, mut tx, conversation, "pi.inbox")?
+        let items = items_of(member(inbox, "items"))
+        items.push(parsed("{\"id\":$id,\"mode\":\"write\",\"entry\":${draft.encode()}}"))
+        doc_put(mut s, mut tx, conversation, "pi.inbox", set_key(inbox, "items", list_of(items)))?
+        return id
+    }
+    let entry = place_entry(mut s, mut tx, conversation, draft)
+    let id = s.mint_id()
+    put_submission(mut tx, parsed("{$fields,\"status\":\"done\",\"entry\":$entry,\"id\":$id}"))
+    id
+}
+
+/// Start the model's context over, optionally with a handoff message.
+pub fn reset(mut s: Storage, conversation: u64, handoff: str) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let tx = tx_new()
+    let draft = parsed("{\"kind\":\"pi.reset\",\"head\":\"self\"}")
+    if handoff != "" { draft = set_key(draft, "model", user_message(handoff)) }
+    let _ = write_entry(mut s, mut tx, conversation, draft, "")?
+    commit_tx(mut s, tx)?
+}
+
+/// Settle the run owned by `task` and clear its live state.
+pub fn end_run(mut s: Storage, mut tx: Tx, live: std.json.Value, task: u64, answer: u64, reason: str, detail: str) -> std.json.Value needs { std.sys.Fs } fails { StorageError } {
+    let next = without_key(without_key(live, "generation"), "tools")
+    let .Some(run) = live.get_view("run") else { return next }
+    if field_u64(run.to_owned(), "taskId") != .Some(task) { return next }
+    let owned = run.to_owned()
+    for v in items_of(member(owned, "inputs")) {
+        let .Some(id) = v.as_u64() else { continue }
+        let .Some(record) = pending_submission(mut s, tx, id)? else { continue }
+        let settled = if reason == "" {
+            set_key(set_key(record, "status", std.json.Value.Str { value: "done" }), "answer", std.json.Value.from_u64(answer))
+        } else {
+            let failed = set_key(set_key(record, "status", std.json.Value.Str { value: "unanswered" }), "reason", std.json.Value.Str { value: reason.clone() })
+            if detail == "" { failed } else { set_key(failed, "detail", std.json.Value.Str { value: detail.clone() }) }
+        }
+        put_submission(mut tx, settled)
+    }
+    if reason != "" {
+        let failure = parsed("{\"taskId\":$task,\"inputs\":${member(owned, "inputs").encode()},\"reason\":${js(reason)}}")
+        if detail != "" { failure = set_key(failure, "detail", std.json.Value.Str { value: detail.clone() }) }
+        if owned.get_view("first").is_some() { failure = set_key(failure, "first", member(owned, "first")) }
+        next = set_key(next, "runFailure", failure)
+    }
+    without_key(next, "run")
+}
+
+fn pending_submission(mut s: Storage, tx: Tx, id: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    for r in tx.submissions {
+        if num(r, "id") == id { return .Some(r.clone()) }
+    }
+    s.submission(id)?
+}
+
+pub fn record_usage(mut s: Storage, mut tx: Tx, conversation: u64, message: std.json.Value) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(usage) = message.get_view("usage") else { return }
+    let spent = usage.to_owned()
+    let doc = doc_get(mut s, mut tx, conversation, "pi.usage")?
+    let models = member(doc, "models")
+    let key = "${text_of(message, "provider")}/${text_of(message, "model")}"
+    let total = if models.get_view(key).is_some() { add_usage(member(models, key), spent) } else { spent }
+    doc_put(mut s, mut tx, conversation, "pi.usage", set_key(doc, "models", set_key(models, key, total)))?
+}
+
+/// Add every number of `more` to `total`, member by member.
+pub fn add_usage(total: std.json.Value, more: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = more else { return total.clone() }
+    let out = total.clone()
+    for i in 0u64..keys.len() {
+        let value = values[i].clone()
+        if value.is_object() {
+            out = set_key(out, keys[i], add_usage(member(out, keys[i]), value))
+        } else if value.as_u64() is .Some(n) {
+            out = set_key(out, keys[i], std.json.Value.from_u64(num(out, keys[i]) + n))
+        }
+    }
+    out
+}
+
+fn append_assistant(mut s: Storage, mut tx: Tx, conversation: u64, task: u64, message: std.json.Value) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    record_usage(mut s, mut tx, conversation, message)?
+    append_entry(mut s, mut tx, conversation, "pi.assistant", one(message.encode()), std.json.Value.Null, task, false)
+}
+
+/// Reopening: a task left `running` was cut off. Put it back and count the restart.
+pub fn recover(mut s: Storage) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let tx = tx_new()
+    let count = 0u64
+    for task in s.tasks("running")? {
+        let state = set_key(member(task, "state"), "status", std.json.Value.Str { value: "pending" })
+        let next = set_key(task, "state", state)
+        put_task(mut tx, set_key(next, "restarts", std.json.Value.from_u64(num(task, "restarts") + 1u64)))
+        count += 1u64
+    }
+    commit_tx(mut s, tx)?
+    count
+}
+
+/// Mark the run's tasks for abort and withdraw queued inputs.
+pub fn abort(mut s: Storage, conversation: u64) needs { std.sys.Fs } fails { StorageError } {
+    let tx = tx_new()
+    for task in s.live_tasks()? {
+        if num(task, "conversationId") != conversation || field_bool(task, "background") { continue }
+        put_task(mut tx, set_key(task, "abortRequested", parsed("true")))
+    }
+    let inbox = doc_get(mut s, mut tx, conversation, "pi.inbox")?
+    for item in items_of(member(inbox, "items")) {
+        if s.submission(num(item, "id"))? is .Some(record) {
+            put_submission(mut tx, set_key(set_key(record, "status", std.json.Value.Str { value: "unanswered" }), "reason", std.json.Value.Str { value: "aborted" }))
+        }
+    }
+    doc_put(mut s, mut tx, conversation, "pi.inbox", set_key(inbox, "items", parsed("[]")))?
+    commit_tx(mut s, tx)?
+}
+
+/// The settings stored in a conversation's `pi.agent` document, over the caller's.
+pub fn settings_for(mut s: Storage, conversation: u64, base: Settings) -> Settings needs { std.sys.Fs } fails { StorageError } {
+    let tx = tx_new()
+    let agent = doc_get(mut s, mut tx, conversation, "pi.agent")?
+    let out = base.clone()
+    let model = member(agent, "model")
+    if model.is_object() {
+        out.provider = text_of(model, "provider")
+        out.model = text_of(model, "modelId")
+    }
+    if agent.get_view("instructions").is_some() { out.instructions = text_of(agent, "instructions") }
+    if agent.get_view("tools").is_some() {
+        let tools: Vec<str> = []
+        for t in items_of(member(agent, "tools")) {
+            if t.as_str() is .Some(name) { tools.push(name.clone()) }
+        }
+        out.tools = tools
+    }
+    out
+}
+
+/// A new conversation that shares this one's history up to and including entry `at`.
+pub fn fork(mut s: Storage, parent: u64, at: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let visible = false
+    for e in s.entries(parent, 0u64)? {
+        if num(e, "id") == at { visible = true }
+    }
+    if !visible { fail StorageError.Refused { message: "Entry $at is not visible from conversation $parent" } }
+    let .Some(entry) = s.entry(at)? else { fail StorageError.Refused { message: "no entry $at" } }
+    let seq = s.commit_seq(at)?
+    let tx = tx_new()
+    let child = s.mint_id()
+    tx.records.push(Write.Conversation { record: parsed("{\"id\":$child,\"parent\":{\"conversationId\":$parent,\"at\":$at}}") })
+    // The agent settings are copied as they were at that entry; the other documents start empty.
+    let owner = num(entry, "conversationId")
+    let source = doc_index(mut s, mut tx, owner, "pi.agent")?
+    let source_id = tx.docs[source].id
+    let copy = s.mint_id()
+    tx.records.push(Write.DocCopy { record: parsed("{\"id\":$copy,\"kind\":\"pi.agent\",\"scope\":{\"kind\":\"conversation\",\"conversationId\":$child},\"history\":\"rewindable\",\"fork\":\"asOf\"}"), source: source_id, at: .Some(seq) })
+    let initial: Vec<(str, str)> = [
+        ("pi.live", "{}"),
+        ("pi.inbox", "{\"items\":[]}"),
+        ("pi.usage", "{\"models\":{},\"tools\":{}}"),
+        ("pi.provider", "{\"sessionId\":${js(session_id())}}"),
+    ]
+    for (kind, value) in initial {
+        tx.docs.push(Doc { id: s.mint_id(), conversation: child, kind: kind.clone(), value: parsed(value), fresh: true, dirty: true })
+    }
+    commit_tx(mut s, tx)?
+    child
+}

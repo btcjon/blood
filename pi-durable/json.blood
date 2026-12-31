@@ -1,0 +1,72 @@
+// Small helpers over std.json.Value. Records are kept as JSON so the bytes match the original's.
+namespace blood_pi_durable;
+
+pub fn list_of(items: Vec<std.json.Value>) -> std.json.Value {
+    let text = std.bytes.Bytes.new()
+    text.push_str("[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { text.push_str(",") }
+        text.push_str(items[i].encode())
+    }
+    text.push_str("]")
+    reparse(text)
+}
+
+pub fn object_of(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{")
+    for i in 0u64..keys.len() {
+        if i > 0u64 { text.push_str(",") }
+        text.push_str(js(keys[i]))
+        text.push_str(":")
+        text.push_str(values[i].encode())
+    }
+    text.push_str("}")
+    reparse(text)
+}
+
+fn reparse(text: std.bytes.Bytes) -> std.json.Value {
+    try { std.json.Value.parse_bytes(text.view_of())? } catch { std.json.Bad => std.json.Value.Null }
+}
+
+/// A JSON string literal, as `JSON.stringify` writes it (indexed columns hold this form).
+pub fn js(text: str) -> str {
+    std.json.encode<std.json.Value>(.Str { value: text.clone() })
+}
+
+pub fn field_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_u64()
+}
+
+pub fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+pub fn field_bool(v: std.json.Value, key: str) -> bool {
+    let .Some(f) = v.get_view(key) else { return false }
+    f.as_bool() ?? false
+}
+
+/// `value` with `key` set: replaced in place, or added at the end, as `{...value, key}` does.
+pub fn set_key(value: std.json.Value, key: str, field: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let out_keys: Vec<str> = []
+    let out_values: Vec<std.json.Value> = []
+    let seen = false
+    for i in 0u64..keys.len() {
+        out_keys.push(keys[i].clone())
+        if keys[i] == key {
+            seen = true
+            out_values.push(field.clone())
+        } else {
+            out_values.push(values[i].clone())
+        }
+    }
+    if !seen {
+        out_keys.push(key.clone())
+        out_values.push(field.clone())
+    }
+    object_of(out_keys, out_values)
+}

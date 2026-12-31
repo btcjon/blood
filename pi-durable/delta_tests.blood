@@ -1,0 +1,15 @@
+namespace blood_pi_durable;
+
+fn run_delta(target: str, ops: str) -> str fails { DeltaError, std.json.Bad } {
+    apply_ops(std.json.Value.parse(target)?, std.json.Value.parse(ops)?)?.encode()
+}
+
+test "delta: set, delete, append, truncate, splice, move" {
+    try {
+        assert(run_delta("{\"a\":{\"b\":1},\"s\":\"x\"}", "[[\"s\",[\"a\",\"c\"],2],[\"d\",[\"a\",\"b\"]],[\"a\",[\"s\"],\"yz\"]]")? == "{\"a\":{\"c\":2},\"s\":\"xyz\"}")
+        assert(run_delta("{\"l\":[1,2,3],\"s\":\"é😀z\"}", "[[\"p\",[\"l\"],1,1,[9,8]],[\"m\",[\"l\"],[3,2,1,0]],[\"t\",[\"s\"],3]]")? == "{\"l\":[3,8,9,1],\"s\":\"z\"}")
+        assert(run_delta("{}", "[[\"r\",[1]],[\"p\",[],1,0,[2]]]")? == "[1,2]")
+    } catch {
+        _ => assert(false),
+    }
+}

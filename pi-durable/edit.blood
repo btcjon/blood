@@ -1,0 +1,322 @@
+//! The edit tool: exact replacement with a fallback for quote, dash, space and trailing-space
+//! differences, plus the display diff and unified patch stored with the result.
+
+pub struct Edited {
+    pub text: str,
+    pub diff: str,
+    pub patch: str,
+    pub first_changed: u64,
+}
+
+struct Span {
+    index: u64,
+    start: u64,
+    length: u64,
+    text: str,
+}
+
+/// One line of a diff: ' ' kept, '-' removed, '+' added. The line keeps its newline.
+struct Row {
+    tag: str,
+    line: str,
+}
+
+fn joined(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..lines.len() {
+        out = if i == 0u64 { lines[i].clone() } else { "$out\n${lines[i]}" }
+    }
+    out
+}
+
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pieces: Vec<str> = []
+    for p in text.split("\n") { pieces.push(p.clone()) }
+    for i in 0u64..pieces.len() {
+        if i + 1u64 < pieces.len() { out.push("${pieces[i]}\n") }
+        else if pieces[i] != "" { out.push(pieces[i].clone()) }
+    }
+    out
+}
+
+fn bare(line: str) -> str {
+    line.replace("\n", "")
+}
+
+fn fuzzy(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let l = line.clone()
+        for (from, to) in [("\u{2018}", "'"), ("\u{2019}", "'"), ("\u{201A}", "'"), ("\u{201B}", "'"), ("\u{201C}", "\""), ("\u{201D}", "\""), ("\u{201E}", "\""), ("\u{201F}", "\""), ("\u{2010}", "-"), ("\u{2011}", "-"), ("\u{2012}", "-"), ("\u{2013}", "-"), ("\u{2014}", "-"), ("\u{2015}", "-"), ("\u{2212}", "-"), ("\u{00A0}", " "), ("\u{202F}", " "), ("\u{205F}", " "), ("\u{3000}", " ")] {
+            l = l.replace(from, to)
+        }
+        out.push(l.trim_end())
+    }
+    joined(out)
+}
+
+fn occurrences(text: str, needle: str) -> u64 {
+    let n = 0u64
+    for _ in text.split(needle) { n += 1u64 }
+    n - 1u64
+}
+
+fn position(text: str, needle: str) -> u64 {
+    for p in text.split(needle) { return p.len() }
+    0u64
+}
+
+/// Apply sorted spans to `text`, whose first byte is at `offset` of the whole content.
+fn apply(text: str, spans: Vec<Span>, offset: u64) -> str {
+    let out = ""
+    let done = 0u64
+    for s in spans {
+        let at = s.start - offset
+        out = "$out${text[done..at]}${s.text}"
+        done = at + s.length
+    }
+    "$out${text[done..text.len()]}"
+}
+
+/// Replace only the lines the spans touch, keeping every other original line as it was.
+fn apply_keeping_lines(original: str, base: str, spans: Vec<Span>) -> Option<str> {
+    let before = lines_of(original)
+    let after = lines_of(base)
+    if before.len() != after.len() { return .None }
+    let starts: Vec<u64> = []
+    let at = 0u64
+    for l in after {
+        starts.push(at)
+        at += l.len()
+    }
+    starts.push(at)
+    let out = ""
+    let line = 0u64
+    let i = 0u64
+    while i < spans.len() {
+        let first = line
+        while first + 1u64 < after.len() && starts[first + 1u64] <= spans[i].start { first += 1u64 }
+        let end = first + 1u64
+        let group: Vec<Span> = []
+        while i < spans.len() && (group.is_empty() || spans[i].start < starts[end]) {
+            let stop = spans[i].start + spans[i].length
+            while end < after.len() && starts[end] < stop { end += 1u64 }
+            group.push(Span { index: spans[i].index, start: spans[i].start, length: spans[i].length, text: spans[i].text.clone() })
+            i += 1u64
+        }
+        while line < first {
+            out = "$out${before[line]}"
+            line += 1u64
+        }
+        let chunk = base[starts[first]..starts[end]]
+        out = "$out${apply(chunk, group, starts[first])}"
+        line = end
+    }
+    while line < before.len() {
+        out = "$out${before[line]}"
+        line += 1u64
+    }
+    .Some(out)
+}
+
+/// Line diff by longest common subsequence, removals before additions.
+fn rows_of(old: Vec<str>, new: Vec<str>) -> Vec<Row> {
+    let head = 0u64
+    while head < old.len() && head < new.len() && old[head] == new[head] { head += 1u64 }
+    let tail = 0u64
+    while tail + head < old.len() && tail + head < new.len() && old[old.len() - 1u64 - tail] == new[new.len() - 1u64 - tail] { tail += 1u64 }
+    let n = old.len() - head - tail
+    let m = new.len() - head - tail
+    let width = m + 1u64
+    let table: Vec<u64> = []
+    for _ in 0u64..(n + 1u64) * width { table.push(0u64) }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let j = m
+        while j > 0u64 {
+            j -= 1u64
+            table[i * width + j] = if old[head + i] == new[head + j] { table[(i + 1u64) * width + j + 1u64] + 1u64 } else { std.num.max(table[(i + 1u64) * width + j], table[i * width + j + 1u64]) }
+        }
+    }
+    let rows: Vec<Row> = []
+    for k in 0u64..head { rows.push(Row { tag: " ", line: old[k].clone() }) }
+    let removed: Vec<Row> = []
+    let added: Vec<Row> = []
+    let a = 0u64
+    let b = 0u64
+    while a < n || b < m {
+        if a < n && b < m && old[head + a] == new[head + b] {
+            for r in removed { rows.push(Row { tag: r.tag.clone(), line: r.line.clone() }) }
+            for r in added { rows.push(Row { tag: r.tag.clone(), line: r.line.clone() }) }
+            removed = []
+            added = []
+            rows.push(Row { tag: " ", line: old[head + a].clone() })
+            a += 1u64
+            b += 1u64
+        } else if a < n && (b >= m || table[(a + 1u64) * width + b] >= table[a * width + b + 1u64]) {
+            removed.push(Row { tag: "-", line: old[head + a].clone() })
+            a += 1u64
+        } else {
+            added.push(Row { tag: "+", line: new[head + b].clone() })
+            b += 1u64
+        }
+    }
+    for r in removed { rows.push(Row { tag: r.tag.clone(), line: r.line.clone() }) }
+    for r in added { rows.push(Row { tag: r.tag.clone(), line: r.line.clone() }) }
+    for k in old.len() - tail..old.len() { rows.push(Row { tag: " ", line: old[k].clone() }) }
+    rows
+}
+
+fn padded(n: u64, width: u64) -> str {
+    let s = "$n"
+    while s.len() < width { s = " $s" }
+    s
+}
+
+/// Rows within `context` lines of a change.
+fn shown(rows: Vec<Row>, context: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0u64..rows.len() { out.push(false) }
+    for i in 0u64..rows.len() {
+        if rows[i].tag == " " { continue }
+        let from = if i < context { 0u64 } else { i - context }
+        for k in from..std.num.min(rows.len(), i + context + 1u64) { out[k] = true }
+    }
+    out
+}
+
+fn display_diff(rows: Vec<Row>, old_count: u64, new_count: u64) -> str {
+    let width = "${std.num.max(old_count, new_count)}".len()
+    let visible = shown(rows, 4u64)
+    let out: Vec<str> = []
+    let old_line = 1u64
+    let new_line = 1u64
+    let skipping = false
+    for i in 0u64..rows.len() {
+        let tag = rows[i].tag.clone()
+        if visible[i] {
+            let n = if tag == "+" { new_line } else { old_line }
+            out.push("$tag${padded(n, width)} ${bare(rows[i].line)}")
+            skipping = false
+        } else if !skipping {
+            out.push(" ${padded(0u64, width).replace("0", " ")} ...")
+            skipping = true
+        }
+        if tag != "+" { old_line += 1u64 }
+        if tag != "-" { new_line += 1u64 }
+    }
+    joined(out)
+}
+
+fn unified_patch(path: str, rows: Vec<Row>) -> str {
+    let visible = shown(rows, 4u64)
+    let out = "--- $path\n+++ $path\n"
+    let old_line = 1u64
+    let new_line = 1u64
+    let i = 0u64
+    while i < rows.len() {
+        if !visible[i] {
+            old_line += 1u64
+            new_line += 1u64
+            i += 1u64
+            continue
+        }
+        let old_start = old_line
+        let new_start = new_line
+        let body = ""
+        while i < rows.len() && visible[i] {
+            let tag = rows[i].tag.clone()
+            let line = rows[i].line.clone()
+            body = "$body$tag${bare(line)}\n"
+            if !line.ends_with("\n") { body = "$body\\ No newline at end of file\n" }
+            if tag != "+" { old_line += 1u64 }
+            if tag != "-" { new_line += 1u64 }
+            i += 1u64
+        }
+        let old_count = old_line - old_start
+        let new_count = new_line - new_start
+        let a = if old_count == 0u64 { old_start - 1u64 } else { old_start }
+        let b = if new_count == 0u64 { new_start - 1u64 } else { new_start }
+        out = "$out@@ -$a,$old_count +$b,$new_count @@\n$body"
+    }
+    out
+}
+
+/// The new file content and its diffs, or the message the original tool throws.
+pub fn apply_edits(content: str, olds: Vec<str>, news: Vec<str>, path: str) -> Result<Edited, str> {
+    let bom = if content.starts_with("\u{FEFF}") { "\u{FEFF}" } else { "" }
+    let body = content[bom.len()..content.len()].clone()
+    let crlf = body.contains("\r\n")
+    let text = body.replace("\r\n", "\n").replace("\r", "\n")
+    let total = olds.len()
+    let wanted: Vec<str> = []
+    let used_fuzzy = false
+    for i in 0u64..total {
+        let old = olds[i].replace("\r\n", "\n").replace("\r", "\n")
+        if old == "" {
+            let which = if total == 1u64 { "oldText" } else { "edits[$i].oldText" }
+            return .Err("$which must not be empty in $path.")
+        }
+        if occurrences(text, old) == 0u64 { used_fuzzy = true }
+        wanted.push(old)
+    }
+    let base = if used_fuzzy { fuzzy(text) } else { text.clone() }
+    let spans: Vec<Span> = []
+    for i in 0u64..total {
+        let exact = occurrences(base, wanted[i]) > 0u64
+        let needle = if exact { wanted[i].clone() } else { fuzzy(wanted[i]) }
+        if needle == "" || occurrences(base, needle) == 0u64 {
+            let which = if total == 1u64 { "the exact text" } else { "edits[$i]" }
+            let rule = if total == 1u64 { "The old text" } else { "The oldText" }
+            return .Err("Could not find $which in $path. $rule must match exactly including all whitespace and newlines.")
+        }
+        let count = occurrences(fuzzy(base), fuzzy(wanted[i]))
+        if count > 1u64 {
+            if total == 1u64 { return .Err("Found $count occurrences of the text in $path. The text must be unique. Please provide more context to make it unique.") }
+            return .Err("Found $count occurrences of edits[$i] in $path. Each oldText must be unique. Please provide more context to make it unique.")
+        }
+        let replacement = news[i].replace("\r\n", "\n").replace("\r", "\n")
+        let span = Span { index: i, start: position(base, needle), length: needle.len(), text: replacement }
+        spans.push(span)
+    }
+    // Order the replacements by where they start.
+    for i in 1u64..spans.len() {
+        let j = i
+        while j > 0u64 && spans[j - 1u64].start > spans[j].start {
+            spans.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    for i in 1u64..spans.len() {
+        if spans[i - 1u64].start + spans[i - 1u64].length > spans[i].start {
+            return .Err("edits[${spans[i - 1u64].index}] and edits[${spans[i].index}] overlap in $path. Merge them into one edit or target disjoint regions.")
+        }
+    }
+        let result = if used_fuzzy {
+        let .Some(kept) = apply_keeping_lines(text, base, spans) else { return .Err("Cannot preserve unchanged lines because the base content has a different line count.") }
+        kept
+    } else {
+        apply(base, spans, 0u64)
+    }
+    if result == text {
+        let which = if total == 1u64 { "replacement" } else { "replacements" }
+        let hint = if total == 1u64 { " This might indicate an issue with special characters or the text not existing as expected." } else { "" }
+        return .Err("No changes made to $path. The $which produced identical content.$hint")
+    }
+    let old_lines = lines_of(text)
+    let new_lines = lines_of(result)
+    let rows = rows_of(old_lines, new_lines)
+    let first = 0u64
+    let line = 1u64
+    for r in rows {
+        if r.tag != " " {
+            first = line
+            break
+        }
+        line += 1u64
+    }
+    let final_text = if crlf { result.replace("\n", "\r\n") } else { result.clone() }
+    .Ok(Edited { text: "$bom$final_text", diff: display_diff(rows, old_lines.len() + 1u64, new_lines.len() + 1u64), patch: unified_patch(path, rows), first_changed: first })
+}

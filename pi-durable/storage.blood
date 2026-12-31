@@ -1,0 +1,647 @@
+// SQLite storage, table for table the same as pi-durable 1.6.0 (MIT, Copyright Earendil Inc.),
+// so this library and the original can open one database file.
+namespace blood_pi_durable;
+
+pub enum StorageError {
+    Sql { message: str },
+    Refused { message: str },
+}
+
+pub linear struct Storage {
+    priv db: bsqlite.Database,
+    next_id: u64,
+}
+
+/// One change inside an atomic batch. Record values are the JSON the tables store.
+pub enum Write {
+    Conversation { record: std.json.Value },
+    Entry { record: std.json.Value },
+    Task { record: std.json.Value },
+    Submission { record: std.json.Value },
+    DocCreate { record: std.json.Value, content: Content },
+    DocCopy { record: std.json.Value, source: u64, at: Option<u64> },
+    DocChange { id: u64, content: Content },
+    DocRetire { id: u64 },
+}
+
+/// A full document value (`base`) or a list of delta ops.
+pub struct Content {
+    base: bool,
+    version: u64,
+    data: std.json.Value,
+}
+
+pub struct Committed {
+    seqs: Vec<u64>,
+    refused: Option<str>,
+}
+
+pub struct Document {
+    record: std.json.Value,
+    version: u64,
+    value: std.json.Value,
+    deltas_since_base: u64,
+}
+
+fn int(n: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n.to_i64()) }
+fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+fn run(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { StorageError } {
+    try {
+        let _ = db.exec_params(sql, params)?
+    } catch {
+        _ => fail StorageError.Sql { message: "statement failed: $sql" },
+    }
+}
+
+/// The first column of every row, as text (integers are printed).
+fn column(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<str> needs { std.sys.Fs } fails { StorageError } {
+    let out: Vec<str> = []
+    try {
+        let rows = db.query_params(sql, params)?
+        for i in 0u64..rows.len() {
+            let .Some(cell) = rows.cell(i, 0u64) else { continue }
+            if cell.as_str() is .Some(s) {
+                out.push(s.clone())
+            } else if cell.as_i64() is .Some(n) {
+                out.push("$n")
+            } else {
+                out.push("")
+            }
+        }
+    } catch {
+        _ => fail StorageError.Sql { message: "query failed: $sql" },
+    }
+    out
+}
+
+fn first(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<str> needs { std.sys.Fs } fails { StorageError } {
+    let rows = column(mut db, sql, params)?
+    rows.get_cloned(0u64)
+}
+
+fn json_of(text: str) -> std.json.Value fails { StorageError } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad => fail StorageError.Sql { message: "stored record is not JSON" },
+    }
+}
+
+fn records(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    let out: Vec<std.json.Value> = []
+    for text in column(mut db, sql, params)? {
+        out.push(json_of(text)?)
+    }
+    out
+}
+
+fn record(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(text) = first(mut db, sql, params)? else { return .None }
+    .Some(json_of(text)?)
+}
+
+fn tasks_table(name: str, statuses: str) -> str {
+    "CREATE TABLE $name (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ($statuses)), abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)), background INTEGER NOT NULL CHECK (background IN (0, 1)), record TEXT NOT NULL CHECK (json_valid(record))) STRICT"
+}
+
+fn task_indexes(mut out: Vec<str>) {
+    out.push("CREATE INDEX tasks_by_status ON tasks (status, id)")
+    out.push("CREATE INDEX tasks_by_conversation ON tasks (conversation_id, id)")
+    out.push("CREATE INDEX tasks_by_kind ON tasks (kind, id)")
+    out.push("CREATE INDEX tasks_by_abort_requested ON tasks (abort_requested, id)")
+    out.push("CREATE INDEX tasks_by_background ON tasks (background, id)")
+}
+
+fn migration(version: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if version == 1u64 {
+        out.push("CREATE TABLE durable_metadata (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), next_id TEXT NOT NULL, next_seq INTEGER NOT NULL) STRICT")
+        out.push("INSERT INTO durable_metadata (singleton, next_id, next_seq) VALUES (1, '2', 1)")
+        out.push("CREATE TABLE record_ids (id INTEGER PRIMARY KEY, record_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))) STRICT")
+        out.push("CREATE TABLE conversations (id INTEGER PRIMARY KEY, owner_conversation_id INTEGER, owner_task_id INTEGER, record TEXT NOT NULL CHECK (json_valid(record))) STRICT")
+        out.push("CREATE INDEX conversations_by_owner_conversation ON conversations (owner_conversation_id, id)")
+        out.push("CREATE INDEX conversations_by_owner_task ON conversations (owner_task_id, id)")
+        out.push("CREATE TABLE entries (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, head INTEGER, commit_seq INTEGER NOT NULL, record TEXT NOT NULL CHECK (json_valid(record))) STRICT")
+        out.push("CREATE INDEX entries_by_conversation ON entries (conversation_id, id DESC)")
+        out.push("CREATE INDEX entry_heads_by_conversation ON entries (conversation_id, id DESC) WHERE head IS NOT NULL")
+        out.push(tasks_table("tasks", "'pending', 'running', 'waiting', 'completing', 'terminal'"))
+        task_indexes(mut out)
+        out.push("CREATE TABLE submissions (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, request_id TEXT, status TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')), record TEXT NOT NULL CHECK (json_valid(record))) STRICT")
+        out.push("CREATE INDEX submissions_by_request ON submissions (conversation_id, request_id)")
+        out.push("CREATE INDEX submissions_by_conversation ON submissions (conversation_id, id)")
+        out.push("CREATE INDEX submissions_by_status ON submissions (status, id)")
+        out.push("CREATE TABLE documents (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, family INTEGER NOT NULL CHECK (family IN (0, 1)), key_value TEXT NOT NULL, scope_kind TEXT NOT NULL CHECK (scope_kind IN ('session', 'conversation', 'task')), owner_id INTEGER NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER, record TEXT NOT NULL CHECK (json_valid(record))) STRICT")
+        out.push("CREATE INDEX documents_by_address ON documents (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at)")
+        out.push("CREATE INDEX documents_by_scope ON documents (scope_kind, owner_id, id)")
+        out.push("CREATE INDEX documents_by_scope_kind ON documents (scope_kind, owner_id, kind, id)")
+        out.push("CREATE TABLE document_revisions (document_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('base', 'delta')), version INTEGER NOT NULL, content TEXT NOT NULL CHECK (json_valid(content)), PRIMARY KEY (document_id, seq)) STRICT")
+        out.push("CREATE INDEX document_revisions_by_kind ON document_revisions (document_id, kind, seq DESC)")
+    } else {
+        out.push(tasks_table("tasks_v2", "'pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal'"))
+        out.push("INSERT INTO tasks_v2 (id, conversation_id, kind, status, abort_requested, background, record) SELECT id, conversation_id, kind, status, abort_requested, background, record FROM tasks")
+        out.push("DROP TABLE tasks")
+        out.push("ALTER TABLE tasks_v2 RENAME TO tasks")
+        task_indexes(mut out)
+    }
+    out
+}
+
+fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StorageError } {
+    run(mut db, "BEGIN IMMEDIATE", [])?
+    let done = false
+    defer {
+        if !done { try { run(mut db, "ROLLBACK", [])? } catch { _ => {} } }
+    }
+    run(mut db, "CREATE TABLE IF NOT EXISTS durable_schema (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), version INTEGER NOT NULL CHECK (version >= 0)) STRICT", [])?
+    run(mut db, "INSERT OR IGNORE INTO durable_schema (singleton, version) VALUES (1, 0)", [])?
+    let version = parse_id(first(mut db, "SELECT version FROM durable_schema WHERE singleton = 1", [])? ?? "0")?
+    if version > 2u64 {
+        fail StorageError.Refused { message: "database schema $version is newer than this library" }
+    }
+    for next in (version + 1u64)..3u64 {
+        for statement in migration(next) {
+            run(mut db, statement, [])?
+        }
+        run(mut db, "UPDATE durable_schema SET version = ? WHERE singleton = 1", [int(next)])?
+    }
+    run(mut db, "COMMIT", [])?
+    done = true
+}
+
+fn parse_id(text: str) -> u64 fails { StorageError } {
+    try { std.num.parse_u64(text)? } catch {
+        _ => fail StorageError.Sql { message: "not a number: $text" },
+    }
+}
+
+pub fn Storage.open(path: str) -> Storage needs { std.sys.Fs } fails { StorageError } {
+    let db = try { bsqlite.Database.open_writer(path, "")? } catch {
+        _ => fail StorageError.Sql { message: "cannot open $path" },
+    }
+    let ok = false
+    errdefer bsqlite.Database.close(move db)
+    db.set_busy_timeout(std.time.seconds(5))
+    // The original's settings: a write-ahead log, synced at checkpoints rather than every commit.
+    run(mut db, "PRAGMA journal_mode=WAL", [])?
+    run(mut db, "PRAGMA synchronous=NORMAL", [])?
+    migrate(mut db)?
+    let next = first(mut db, "SELECT next_id FROM durable_metadata WHERE singleton = 1", [])? ?? "2"
+    let next_id = parse_id(next)?
+    Storage { db: db, next_id: next_id }
+}
+
+pub fn Storage.close(move s: Storage) needs { std.sys.Fs } {
+    let Storage { db, .. } = s
+    bsqlite.Database.close(move db)
+}
+
+/// IDs are shared by all record types and are minted in memory; a commit persists the high mark.
+pub fn Storage.mint_id(mut s: Storage) -> u64 {
+    let id = s.next_id
+    s.next_id = id + 1u64
+    id
+}
+
+fn claim(write: Write) -> Option<(u64, str)> {
+    match write {
+        .Conversation { record } => .Some((field_u64(record, "id") ?? 0u64, "conversation")),
+        .Entry { record } => .Some((field_u64(record, "id") ?? 0u64, "entry")),
+        .Task { record } => .Some((field_u64(record, "id") ?? 0u64, "task")),
+        .Submission { record } => .Some((field_u64(record, "id") ?? 0u64, "submission")),
+        .DocCreate { record, .. } => .Some((field_u64(record, "id") ?? 0u64, "document")),
+        .DocCopy { record, .. } => .Some((field_u64(record, "id") ?? 0u64, "document")),
+        _ => .None,
+    }
+}
+
+struct DocAction {
+    id: u64,
+    create: Option<std.json.Value>,
+    content: Option<Content>,
+    copy: Option<(u64, Option<u64>)>,
+    retire: bool,
+}
+
+fn action_for(mut actions: Vec<DocAction>, id: u64) -> u64 {
+    for i in 0u64..actions.len() {
+        if actions[i].id == id { return i }
+    }
+    actions.push(DocAction { id: id, create: .None, content: .None, copy: .None, retire: false })
+    actions.len() - 1u64
+}
+
+fn refuse(message: str) fails { StorageError } {
+    fail StorageError.Refused { message: message.clone() }
+}
+
+fn prepare_actions(writes: [Write]) -> Vec<DocAction> fails { StorageError } {
+    let actions: Vec<DocAction> = []
+    for write in writes {
+        match write {
+            .DocCreate { record, content } => {
+                let i = action_for(mut actions, field_u64(record, "id") ?? 0u64)
+                let a = actions[i].clone()
+                if a.create.is_some() || a.content.is_some() { refuse("Document ${a.id} has more than one content command")? }
+                actions[i].create = .Some(record.clone())
+                actions[i].content = .Some(content.clone())
+            },
+            .DocCopy { record, source, at } => {
+                let i = action_for(mut actions, field_u64(record, "id") ?? 0u64)
+                let a = actions[i].clone()
+                if a.create.is_some() || a.content.is_some() { refuse("Document ${a.id} has more than one content command")? }
+                actions[i].create = .Some(record.clone())
+                actions[i].copy = .Some((source, at))
+            },
+            .DocChange { id, content } => {
+                let i = action_for(mut actions, id)
+                let a = actions[i].clone()
+                if a.content.is_some() || a.copy.is_some() { refuse("Document $id has more than one content command")? }
+                actions[i].content = .Some(content.clone())
+            },
+            .DocRetire { id } => {
+                let i = action_for(mut actions, id)
+                if actions[i].retire { refuse("Document $id is retired more than once")? }
+                actions[i].retire = true
+            },
+            _ => {},
+        }
+    }
+    actions
+}
+
+fn scope_of(record: std.json.Value) -> (str, u64) {
+    let .Some(scope) = record.get_view("scope") else { return ("session", 0u64) }
+    let kind = field_str(scope, "kind") ?? "session"
+    let owner = if kind == "conversation" {
+        field_u64(scope, "conversationId") ?? 0u64
+    } else if kind == "task" {
+        field_u64(scope, "taskId") ?? 0u64
+    } else {
+        0u64
+    }
+    (kind, owner)
+}
+
+struct Address {
+    kind: str,
+    scope: str,
+    owner: u64,
+    family: u64,
+    key: str,
+}
+
+fn address_of(record: std.json.Value) -> Address {
+    let (scope, owner) = scope_of(record)
+    let key = field_str(record, "key")
+    Address {
+        kind: js(field_str(record, "kind") ?? ""),
+        scope: scope,
+        owner: owner,
+        family: if key.is_some() { 1u64 } else { 0u64 },
+        key: js(key ?? ""),
+    }
+}
+
+/// Only a rewindable conversation document keeps its history.
+fn current_only(record: std.json.Value) -> bool {
+    let (scope, _) = scope_of(record)
+    scope != "conversation" || (field_str(record, "history") ?? "") == "latest"
+}
+
+fn address_string(a: Address) -> str {
+    "${a.kind} ${a.scope} ${a.owner} ${a.family} ${a.key}"
+}
+
+fn current_at(mut db: bsqlite.Database, a: Address) -> Option<u64> needs { std.sys.Fs } fails { StorageError } {
+    let found = first(mut db, "SELECT id FROM documents WHERE kind = ? AND scope_kind = ? AND owner_id = ? AND family = ? AND key_value = ? AND retired_at IS NULL", [txt(a.kind), txt(a.scope), int(a.owner), int(a.family), txt(a.key)])?
+    let .Some(text) = found else { return .None }
+    .Some(parse_id(text)?)
+}
+
+fn check_ids(mut db: bsqlite.Database, writes: [Write]) needs { std.sys.Fs } fails { StorageError } {
+    let claimed = Map.new<u64, str>()
+    for write in writes {
+        let .Some((id, table)) = claim(write) else { continue }
+        let existing = first(mut db, "SELECT record_type FROM record_ids WHERE id = ?", [int(id)])?
+        let earlier = claimed.lookup(id)
+        if table == "conversation" || table == "entry" || table == "document" {
+            if existing is .Some(other) { refuse("ID $id already belongs to $other")? }
+            if earlier.is_some() { refuse("ID $id is written more than once")? }
+        } else {
+            if existing is .Some(other) {
+                if other != table { refuse("ID $id already belongs to $other")? }
+            }
+            if earlier is .Some(other) {
+                if other != table { refuse("ID $id is written as two record types")? }
+            }
+        }
+        claimed.insert(id, table.clone())
+    }
+}
+
+/// Refuse the whole batch before writing any of it; resolve fork copies into base content.
+fn check_documents(mut db: bsqlite.Database, mut actions: Vec<DocAction>) needs { std.sys.Fs } fails { StorageError } {
+    let live = Map.new<str, i64>()
+    let changed = Set.new<u64>()
+    for a in actions { let _ = changed.insert(a.id) }
+    for i in 0u64..actions.len() {
+        let a = actions[i].clone()
+        let id = a.id
+        if a.copy is .Some((source, _)) {
+            if changed.contains(source) { refuse("Document copy $id source is changed in the copy batch")? }
+        }
+        let existing = record(mut db, "SELECT record FROM documents WHERE id = ?", [int(id)])?
+        if a.create.is_none() && existing.is_none() { refuse("Unknown document: $id")? }
+        if a.create.is_some() && existing.is_some() { refuse("Document $id already exists")? }
+        if existing is .Some(old) {
+            if old.get_view("retiredAt").is_some() { refuse("Document $id is retired")? }
+        }
+        if a.content is .Some(content) {
+            if !content.base {
+                let previous = first(mut db, "SELECT version FROM document_revisions WHERE document_id = ? ORDER BY seq DESC LIMIT 1", [int(id)])?
+                let .Some(text) = previous else { refuse("Document $id delta has no base")?; continue }
+                if parse_id(text)? != content.version { refuse("Document $id version transition requires a base")? }
+            }
+        }
+        if a.create.is_none() && !a.retire { continue }
+        let .Some(shape) = if a.create.is_some() { a.create.clone() } else { existing.clone() } else { continue }
+        let address = address_of(shape)
+        let key = address_string(address)
+        let count = match live.lookup(key.clone()) {
+            .Some(n) => n,
+            .None => if current_at(mut db, address)?.is_some() { 1i64 } else { 0i64 },
+        }
+        if a.retire && existing.is_some() { count -= 1i64 }
+        if a.create.is_some() && !a.retire { count += 1i64 }
+        live.insert(key, count)
+        if count > 1i64 { refuse("Document address already has a current incarnation")? }
+    }
+    for i in 0u64..actions.len() {
+        let a = actions[i].clone()
+        let .Some((source, at)) = a.copy else { continue }
+        let stored = materialize(mut db, source, at)?
+        let .Some(doc) = stored else { refuse("Document copy ${a.id} was rejected: the source cannot be read")?; continue }
+        let .Some(create) = a.create else { continue }
+        let (source_scope, _) = scope_of(doc.record)
+        let (copy_scope, _) = scope_of(create)
+        let same = source_scope == "conversation" && copy_scope == "conversation"
+            && field_str(doc.record, "kind") == field_str(create, "kind")
+            && field_str(doc.record, "key") == field_str(create, "key")
+            && field_str(doc.record, "history") == field_str(create, "history")
+            && field_str(doc.record, "fork") == field_str(create, "fork")
+        if !same { refuse("Document copy ${a.id} was rejected: the source does not match")? }
+        actions[i].content = .Some(Content { base: true, version: doc.version, data: doc.value.clone() })
+    }
+}
+
+fn claim_id(mut db: bsqlite.Database, id: u64, table: str) needs { std.sys.Fs } fails { StorageError } {
+    run(mut db, "INSERT INTO record_ids (id, record_type) VALUES (?, ?) ON CONFLICT(id) DO NOTHING", [int(id), txt(table)])?
+}
+
+fn optional(n: Option<u64>) -> bsqlite.OwnedVal {
+    match n {
+        .Some(v) => int(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+fn write_tables(mut db: bsqlite.Database, write: Write, seq: u64) needs { std.sys.Fs } fails { StorageError } {
+    if claim(write) is .Some((id, table)) { claim_id(mut db, id, table)? }
+    match write {
+        .Conversation { record } => {
+            let owner_conversation: Option<u64> = .None
+            let owner_task: Option<u64> = .None
+            if record.get_view("owner") is .Some(owner) {
+                owner_conversation = field_u64(owner, "conversationId")
+                owner_task = field_u64(owner, "taskId")
+            }
+            run(mut db, "INSERT INTO conversations (id, owner_conversation_id, owner_task_id, record) VALUES (?, ?, ?, ?)",
+                [int(field_u64(record, "id") ?? 0u64), optional(owner_conversation), optional(owner_task), txt(record.encode())])?
+        },
+        .Entry { record } => {
+            run(mut db, "INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)",
+                [int(field_u64(record, "id") ?? 0u64), int(field_u64(record, "conversationId") ?? 0u64), optional(field_u64(record, "head")), int(seq), txt(record.encode())])?
+        },
+        .Task { record } => {
+            let .Some(state) = record.get_view("state") else { refuse("task has no state")?; return }
+            run(mut db, "INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, kind = excluded.kind, status = excluded.status, abort_requested = excluded.abort_requested, background = excluded.background, record = excluded.record",
+                [int(field_u64(record, "id") ?? 0u64), int(field_u64(record, "conversationId") ?? 0u64), txt(js(field_str(record, "kind") ?? "")), txt(field_str(state, "status") ?? ""),
+                 int(if field_bool(record, "abortRequested") { 1u64 } else { 0u64 }), int(if field_bool(record, "background") { 1u64 } else { 0u64 }), txt(record.encode())])?
+        },
+        .Submission { record } => {
+            let request = match field_str(record, "requestId") {
+                .Some(r) => txt(js(r)),
+                .None => bsqlite.OwnedVal.Null,
+            }
+            run(mut db, "INSERT INTO submissions (id, conversation_id, request_id, status, record) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id, request_id = excluded.request_id, status = excluded.status, record = excluded.record",
+                [int(field_u64(record, "id") ?? 0u64), int(field_u64(record, "conversationId") ?? 0u64), request, txt(field_str(record, "status") ?? ""), txt(record.encode())])?
+        },
+        _ => {},
+    }
+}
+
+fn write_document(mut db: bsqlite.Database, a: DocAction, seq: u64) needs { std.sys.Fs } fails { StorageError } {
+    let record_now = if a.create is .Some(create) {
+        claim_id(mut db, a.id, "document")?
+        let with_created = set_key(create, "createdAt", std.json.Value.from_u64(seq))
+        if a.retire { set_key(with_created, "retiredAt", std.json.Value.from_u64(seq)) } else { with_created }
+    } else {
+        let .Some(old) = record(mut db, "SELECT record FROM documents WHERE id = ?", [int(a.id)])? else { return }
+        if a.retire { set_key(old, "retiredAt", std.json.Value.from_u64(seq)) } else { old }
+    }
+    if a.create.is_some() || a.retire {
+        let address = address_of(record_now)
+        run(mut db, "INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET retired_at = excluded.retired_at, record = excluded.record",
+            [int(a.id), txt(address.kind), int(address.family), txt(address.key), txt(address.scope), int(address.owner),
+             int(field_u64(record_now, "createdAt") ?? 0u64), optional(field_u64(record_now, "retiredAt")), txt(record_now.encode())])?
+    }
+    let drop_history = current_only(record_now)
+    let is_base = if a.content is .Some(c) { c.base } else { false }
+    if drop_history && (is_base || a.retire) {
+        run(mut db, "DELETE FROM document_revisions WHERE document_id = ?", [int(a.id)])?
+    }
+    if drop_history && a.retire { return }
+    if a.content is .Some(content) {
+        run(mut db, "INSERT INTO document_revisions (document_id, seq, kind, version, content) VALUES (?, ?, ?, ?, ?)",
+            [int(a.id), int(seq), txt(if content.base { "base" } else { "delta" }), int(content.version), txt(content.data.encode())])?
+    }
+}
+
+fn apply_batch(mut db: bsqlite.Database, writes: [Write], seq: u64) needs { std.sys.Fs } fails { StorageError } {
+    let actions = prepare_actions(writes)?
+    check_ids(mut db, writes)?
+    check_documents(mut db, mut actions)?
+    for write in writes { write_tables(mut db, write, seq)? }
+    for a in actions { write_document(mut db, a.clone(), seq)? }
+}
+
+/// Store batches in order, each with its own sequence number, in one transaction.
+/// A refused batch writes nothing and stops the rest; the earlier ones are kept.
+pub fn Storage.commit(mut s: Storage, batches: Vec<Vec<Write>>) -> Committed needs { std.sys.Fs } fails { StorageError } {
+    let seqs: Vec<u64> = []
+    let refused: Option<str> = .None
+    let next_id = s.next_id
+    run(mut s.db, "BEGIN IMMEDIATE", [])?
+    let done = false
+    defer {
+        if !done { try { run(mut s.db, "ROLLBACK", [])? } catch { _ => {} } }
+    }
+    let next_seq = parse_id(first(mut s.db, "SELECT next_seq FROM durable_metadata WHERE singleton = 1", [])? ?? "1")?
+    let stored_id = parse_id(first(mut s.db, "SELECT next_id FROM durable_metadata WHERE singleton = 1", [])? ?? "2")?
+    for writes in batches {
+        try {
+            apply_batch(mut s.db, writes, next_seq)?
+        } catch {
+            StorageError.Refused { message } => {
+                refused = .Some(message.clone())
+                break
+            },
+            StorageError.Sql { message } => fail StorageError.Sql { message: message.clone() },
+        }
+        seqs.push(next_seq)
+        next_seq += 1u64
+        for write in writes {
+            if claim(write) is .Some((id, _)) { next_id = std.num.max(next_id, id + 1u64) }
+        }
+    }
+    if !seqs.is_empty() {
+        run(mut s.db, "UPDATE durable_metadata SET next_id = ?, next_seq = ? WHERE singleton = 1",
+            [txt("${std.num.max(stored_id, next_id)}"), int(next_seq)])?
+    }
+    run(mut s.db, "COMMIT", [])?
+    done = true
+    s.next_id = std.num.max(s.next_id, next_id)
+    Committed { seqs: seqs, refused: refused }
+}
+
+pub fn Storage.conversation(mut s: Storage, id: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    record(mut s.db, "SELECT record FROM conversations WHERE id = ?", [int(id)])?
+}
+
+pub fn Storage.task(mut s: Storage, id: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    record(mut s.db, "SELECT record FROM tasks WHERE id = ?", [int(id)])?
+}
+
+pub fn Storage.submission(mut s: Storage, id: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    record(mut s.db, "SELECT record FROM submissions WHERE id = ?", [int(id)])?
+}
+
+pub fn Storage.submission_by_request(mut s: Storage, conversation: u64, request_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    record(mut s.db, "SELECT record FROM submissions WHERE conversation_id = ? AND request_id = ?", [int(conversation), txt(js(request_id))])?
+}
+
+pub fn Storage.entry(mut s: Storage, id: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    record(mut s.db, "SELECT record FROM entries WHERE id = ?", [int(id)])?
+}
+
+/// Tasks in ID order, optionally of one status. `status == ""` means any.
+pub fn Storage.tasks(mut s: Storage, status: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    if status.is_empty() {
+        return records(mut s.db, "SELECT record FROM tasks ORDER BY id", [])?
+    }
+    records(mut s.db, "SELECT record FROM tasks WHERE status = ? ORDER BY id", [txt(status)])?
+}
+
+pub fn Storage.live_tasks(mut s: Storage) -> Vec<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    records(mut s.db, "SELECT record FROM tasks WHERE status != 'terminal' ORDER BY id", [])?
+}
+
+pub fn Storage.submissions(mut s: Storage, conversation: u64, status: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    records(mut s.db, "SELECT record FROM submissions WHERE conversation_id = ? AND status = ? ORDER BY id", [int(conversation), txt(status)])?
+}
+
+/// A conversation's entries, oldest first, through fork parents, with ids in `[from, ..]`.
+pub fn Storage.entries(mut s: Storage, conversation: u64, from: u64) -> Vec<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    let segments: Vec<(u64, u64)> = []
+    let current = conversation
+    let upper = 9007199254740991u64
+    loop {
+        let .Some(conv) = s.conversation(current)? else { fail StorageError.Refused { message: "Unknown conversation: $current" } }
+        segments.push((current, upper))
+        let .Some(parent) = conv.get_view("parent") else { break }
+        upper = std.num.min(upper, field_u64(parent, "at") ?? 0u64)
+        current = field_u64(parent, "conversationId") ?? 0u64
+    }
+    let out: Vec<std.json.Value> = []
+    let i = segments.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (id, top) = segments[i]
+        for r in records(mut s.db, "SELECT record FROM entries WHERE conversation_id = ? AND id >= ? AND id <= ? ORDER BY id", [int(id), int(from), int(top)])? {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+/// The newest entry that moved the context head (a reset or compaction), if any.
+pub fn Storage.latest_head(mut s: Storage, conversation: u64) -> Option<std.json.Value> needs { std.sys.Fs } fails { StorageError } {
+    let current = conversation
+    let upper = 9007199254740991u64
+    loop {
+        let found = record(mut s.db, "SELECT record FROM entries WHERE conversation_id = ? AND head IS NOT NULL AND id <= ? ORDER BY id DESC LIMIT 1", [int(current), int(upper)])?
+        if found.is_some() { return found }
+        let .Some(conv) = s.conversation(current)? else { fail StorageError.Refused { message: "Unknown conversation: $current" } }
+        let .Some(parent) = conv.get_view("parent") else { return .None }
+        upper = std.num.min(upper, field_u64(parent, "at") ?? 0u64)
+        current = field_u64(parent, "conversationId") ?? 0u64
+    }
+    .None
+}
+
+/// The live document at an address.
+pub fn Storage.find_document(mut s: Storage, address: std.json.Value) -> Option<u64> needs { std.sys.Fs } fails { StorageError } {
+    current_at(mut s.db, address_of(address))?
+}
+
+fn materialize(mut db: bsqlite.Database, id: u64, at: Option<u64>) -> Option<Document> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(found) = record(mut db, "SELECT record FROM documents WHERE id = ?", [int(id)])? else { return .None }
+    let retired = field_u64(found, "retiredAt")
+    let upper = match at {
+        .Some(seq) => {
+            if current_only(found) { fail StorageError.Refused { message: "Document $id does not retain historical content" } }
+            let created = field_u64(found, "createdAt") ?? 0u64
+            if created > seq { return .None }
+            if retired is .Some(r) { if seq >= r { return .None } }
+            seq
+        },
+        .None => {
+            if retired.is_some() { return .None }
+            9007199254740991u64
+        },
+    }
+    let .Some(base_text) = first(mut db, "SELECT seq FROM document_revisions WHERE document_id = ? AND kind = 'base' AND seq <= ? ORDER BY seq DESC LIMIT 1", [int(id), int(upper)])? else {
+        fail StorageError.Sql { message: "Document $id is missing a required base" }
+    }
+    let base_seq = parse_id(base_text)?
+    let version = parse_id(first(mut db, "SELECT version FROM document_revisions WHERE document_id = ? AND seq = ?", [int(id), int(base_seq)])? ?? "1")?
+    let value = json_of(first(mut db, "SELECT content FROM document_revisions WHERE document_id = ? AND seq = ?", [int(id), int(base_seq)])? ?? "null")?
+    let boundary = first(mut db, "SELECT count(*) FROM document_revisions WHERE document_id = ? AND seq > ? AND seq <= ? AND (kind != 'delta' OR version != ?)", [int(id), int(base_seq), int(upper), int(version)])? ?? "0"
+    if boundary != "0" { fail StorageError.Sql { message: "Document $id crosses a stored version boundary without a base" } }
+    let tail = column(mut db, "SELECT content FROM document_revisions WHERE document_id = ? AND seq > ? AND seq <= ? ORDER BY seq", [int(id), int(base_seq), int(upper)])?
+    for text in tail {
+        let ops = json_of(text)?
+        value = try { apply_ops(value, ops)? } catch {
+            _ => fail StorageError.Sql { message: "Document $id has a delta that does not apply" },
+        }
+    }
+    .Some(Document { record: found, version: version, value: value, deltas_since_base: tail.len() })
+}
+
+/// A document's value now (`at == .None`) or as of a commit sequence.
+pub fn Storage.document(mut s: Storage, id: u64, at: Option<u64>) -> Option<Document> needs { std.sys.Fs } fails { StorageError } {
+    materialize(mut s.db, id, at)?
+}
+
+/// The newest entry ID in this conversation itself.
+pub fn Storage.latest_entry_id(mut s: Storage, conversation: u64) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    parse_id(first(mut s.db, "SELECT coalesce(max(id), 0) FROM entries WHERE conversation_id = ?", [int(conversation)])? ?? "0")?
+}
+
+pub fn Storage.count_kinds(mut s: Storage, one: str, two: str) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    parse_id(first(mut s.db, "SELECT count(*) FROM entries WHERE json_extract(record, '$$.kind') IN (?, ?)", [txt(one), txt(two)])? ?? "0")?
+}
+
+/// The commit that stored an entry.
+pub fn Storage.commit_seq(mut s: Storage, entry: u64) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    parse_id(first(mut s.db, "SELECT commit_seq FROM entries WHERE id = ?", [int(entry)])? ?? "0")?
+}

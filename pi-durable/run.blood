@@ -1,0 +1,918 @@
+// Task stepping: model context, the model call, tools.
+// Behaviour follows pi-durable 1.6.0 (MIT, Copyright Earendil Inc.).
+namespace blood_pi_durable;
+
+fn str_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+fn field(v: std.json.Value, key: str) -> str { field_str(v, key) ?? "" }
+fn number(v: std.json.Value, key: str) -> u64 { field_u64(v, key) ?? 0u64 }
+
+pub struct View {
+    messages: Vec<std.json.Value>,
+    /// Sections and tool declarations the model has been shown, from the `system` messages.
+    sections: std.json.Value,
+    tools: Vec<std.json.Value>,
+    /// Active entries in context order, each with the messages it contributes (a JSON list).
+    entries: Vec<std.json.Value>,
+    parts: Vec<std.json.Value>,
+    head: u64,
+}
+
+pub fn context_view(mut s: Storage, conversation: u64, cutoff: u64) -> View needs { std.sys.Fs } fails { StorageError } {
+    let head_entry = s.latest_head(conversation)?
+    let from = 0u64
+    let head_id = 0u64
+    let entries: Vec<std.json.Value> = []
+    if head_entry is .Some(h) {
+        from = number(h, "head")
+        head_id = number(h, "id")
+        entries.push(h.clone())
+    }
+    for e in s.entries(conversation, from)? {
+        if e.get_view("head").is_some() || (cutoff != 0u64 && number(e, "id") > cutoff) { continue }
+        entries.push(e.clone())
+    }
+    let omitted = Set.new<u64>()
+    for e in entries {
+        for edit in items_of(member(e, "edits")) {
+            if field(edit, "action") == "omit" { let _ = omitted.insert(number(edit, "target")) }
+        }
+    }
+    let raw: Vec<std.json.Value> = []
+    let parts: Vec<std.json.Value> = []
+    let sections = parsed("{}")
+    let tools: Vec<std.json.Value> = []
+    for e in entries {
+        let part: Vec<std.json.Value> = []
+        let own = if omitted.contains(number(e, "id")) { parsed("[]") } else { member(e, "model") }
+        for message in items_of(own) {
+            let role = field(message, "role")
+            let stop = field(message, "stopReason")
+            if role == "assistant" && (stop == "aborted" || stop == "error" || stop == "deferred") { continue }
+            if role == "system" {
+                let patch = member(message, "sections")
+                if patch is .Object { keys, values } {
+                    for i in 0u64..keys.len() {
+                        let value = values[i].clone()
+                        sections = if value.as_str() is .Some(_) { set_key(sections, keys[i], value) } else { without_key(sections, keys[i]) }
+                    }
+                }
+                for removed in items_of(member(message, "toolsRemoved")) {
+                    let kept: Vec<std.json.Value> = []
+                    for t in tools {
+                        if field(t, "name") != field(removed, "name") { kept.push(t.clone()) }
+                    }
+                    tools = kept
+                }
+                for added in items_of(member(message, "toolsAdded")) { tools.push(added.clone()) }
+            }
+            raw.push(message.clone())
+            part.push(message.clone())
+        }
+        parts.push(list_of(part))
+    }
+    // After a head marker the fresh system message leads, ahead of the summary or handoff.
+    if head_id != 0u64 {
+        let at = 0u64
+        for i in 0u64..raw.len() {
+            if field(raw[i], "role") == "system" {
+                at = i
+                break
+            }
+        }
+        if at > 0u64 {
+            let moved: Vec<std.json.Value> = []
+            moved.push(raw[at].clone())
+            for i in 0u64..raw.len() {
+                if i != at { moved.push(raw[i].clone()) }
+            }
+            raw = moved
+        }
+    }
+    View { messages: order_tool_results(raw), sections: sections, tools: tools, entries: entries, parts: parts, head: head_id }
+}
+
+/// Each assistant message is followed by its results in call order; a missing one is filled in.
+pub fn order_tool_results(messages: [std.json.Value]) -> Vec<std.json.Value> {
+    let ordered: Vec<std.json.Value> = []
+    for index in 0u64..messages.len() {
+        let message = messages[index].clone()
+        if field(message, "role") == "toolResult" { continue }
+        ordered.push(message.clone())
+        if field(message, "role") != "assistant" { continue }
+        for call in tool_calls(message) {
+            let found = false
+            for next in (index + 1u64)..messages.len() {
+                let candidate = messages[next].clone()
+                if field(candidate, "role") == "assistant" { break }
+                if field(candidate, "role") == "toolResult" && field(candidate, "toolCallId") == field(call, "id") {
+                    ordered.push(candidate.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                ordered.push(parsed("{\"role\":\"toolResult\",\"toolCallId\":${js(field(call, "id"))},\"toolName\":${js(field(call, "name"))},\"content\":[{\"type\":\"text\",\"text\":\"No result provided\"}],\"isError\":true,\"details\":{\"reason\":\"missing_result\"},\"timestamp\":${number(message, "timestamp")}}"))
+            }
+        }
+    }
+    ordered
+}
+
+pub fn tool_calls(message: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for block in items_of(member(message, "content")) {
+        if field(block, "type") == "toolCall" { out.push(block.clone()) }
+    }
+    out
+}
+
+/// Name, description and parameters as the original's built-in tools declare them.
+pub fn declaration(name: str) -> std.json.Value {
+    if name == "bash" { return parsed("{\"name\":\"bash\",\"description\":\"Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}}") }
+    if name == "read" { return parsed("{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"]}}") }
+    if name == "edit" { return parsed("{\"name\":\"edit\",\"description\":\"Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\",\"description\":\"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.\"},\"newText\":{\"type\":\"string\",\"description\":\"Replacement text for this targeted edit.\"}},\"required\":[\"oldText\",\"newText\"]},\"description\":\"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.\"}},\"required\":[\"path\",\"edits\"]}}") }
+    if name == "write" { return parsed("{\"name\":\"write\",\"description\":\"Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write (relative or absolute)\"},\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}},\"required\":[\"path\",\"content\"]}}") }
+    parsed("{\"name\":\"echo\",\"description\":\"Echo text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}}")
+}
+
+fn known_tool(name: str) -> bool {
+    name == "bash" || name == "read" || name == "write" || name == "edit" || name == "echo"
+}
+
+/// Append the `pi.system` entry that brings the model up to date, when anything changed.
+fn plan_system(mut s: Storage, mut tx: Tx, conversation: u64, task: u64, view: View, settings: Settings) -> u64 needs { std.sys.Clock } {
+    let baseline_needed = view.head != 0u64
+    if baseline_needed {
+        for e in view.entries {
+            if field(e, "kind") == "pi.system" && number(e, "id") > view.head { baseline_needed = false }
+        }
+    }
+    let desired = if settings.instructions == "" { parsed("{}") } else {
+        set_key(parsed("{}"), "instructions", str_value("<instructions>\n${settings.instructions}\n</instructions>"))
+    }
+    if baseline_needed {
+        let edits: Vec<std.json.Value> = []
+        for e in view.entries {
+            if field(e, "kind") == "pi.system" { edits.push(parsed("{\"target\":${number(e, "id")},\"action\":\"omit\"}")) }
+        }
+        let declared: Vec<std.json.Value> = []
+        for name in settings.tools { declared.push(declaration(name)) }
+        let message = parsed("{\"role\":\"system\",\"content\":\"\"}")
+        message = set_key(message, "sections", desired)
+        if !declared.is_empty() { message = set_key(message, "toolsAdded", list_of(declared)) }
+        message = set_key(message, "timestamp", std.json.Value.from_u64(now_ms()))
+        let messages: Vec<std.json.Value> = []
+        messages.push(message)
+        let id = s.mint_id()
+        let record = parsed("{\"kind\":\"pi.system\",\"id\":$id,\"conversationId\":$conversation,\"byTaskId\":$task}")
+        record = set_key(record, "model", list_of(messages))
+        if !edits.is_empty() { record = set_key(record, "edits", list_of(edits)) }
+        tx.records.push(Write.Entry { record: record })
+        return id
+    }
+    let patch = parsed("{}")
+    if desired is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            let value = values[i].clone()
+            if field(view.sections, keys[i]) != field(desired, keys[i]) { patch = set_key(patch, keys[i], value) }
+        }
+    }
+    if view.sections is .Object { keys, .. } {
+        for i in 0u64..keys.len() {
+            if desired.get_view(keys[i]).is_none() { patch = set_key(patch, keys[i], std.json.Value.Null) }
+        }
+    }
+    let added: Vec<std.json.Value> = []
+    let removed: Vec<std.json.Value> = []
+    let wanted: Vec<std.json.Value> = []
+    for name in settings.tools { wanted.push(declaration(name)) }
+    let before = list_of(view.tools.clone()).encode()
+    if before != list_of(wanted.clone()).encode() {
+        for t in view.tools { removed.push(set_key(parsed("{}"), "name", str_value(field(t, "name")))) }
+        for t in wanted { added.push(t.clone()) }
+    }
+    if patch.len() == 0u64 && added.is_empty() && removed.is_empty() { return 0u64 }
+    let message = parsed("{\"role\":\"system\",\"content\":\"\"}")
+    if patch.len() > 0u64 { message = set_key(message, "sections", patch) }
+    if !removed.is_empty() { message = set_key(message, "toolsRemoved", list_of(removed)) }
+    if !added.is_empty() { message = set_key(message, "toolsAdded", list_of(added)) }
+    message = set_key(message, "timestamp", std.json.Value.from_u64(now_ms()))
+    let messages: Vec<std.json.Value> = []
+    messages.push(message)
+    append_entry(mut s, mut tx, conversation, "pi.system", list_of(messages), std.json.Value.Null, task, false)
+}
+
+pub fn step_generation(mut s: Storage, task: std.json.Value, settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { StorageError } {
+    let id = number(task, "id")
+    let conversation = number(task, "conversationId")
+    let checkpoint = member(member(task, "state"), "checkpoint")
+    let phase = field(checkpoint, "phase")
+    let attempt = number(checkpoint, "attempt")
+    let restarts = number(task, "restarts")
+    if restarts >= settings.restart_limit {
+        fail_run(mut s, task, "restart_limit", "The generation was interrupted $restarts times in a row in its $phase phase")?
+        return
+    }
+    if phase == "prepare" {
+        if checkpoint.get_view("compacted").is_some() {
+            let child = s.task(number(checkpoint, "compacted"))? ?? std.json.Value.Null
+            let outcome = member(member(child, "state"), "outcome")
+            let done = field(outcome, "status") == "completed"
+            if checkpoint.get_view("overflow").is_some() && !(done && member(outcome, "result").get_view("entryId").is_some()) {
+                fail_run(mut s, task, "model_error", field(checkpoint, "overflow"))?
+                return
+            }
+            if checkpoint.get_view("threshold").is_some() && !done {
+                fail_run(mut s, task, "model_error", "Compaction failed: ${field(member(outcome, "error"), "message")}")?
+                return
+            }
+        }
+        let view = context_view(mut s, conversation, 0u64)?
+        let tx = tx_new()
+        let cutoff = s.latest_entry_id(conversation)?
+        let blocked = checkpoint.get_view("compacted").is_some()
+        if !blocked && estimate_context(view) + settings.reserve_tokens > settings.context_window && select_cut(view, settings.keep_recent_tokens).is_some() {
+            let child = create_compaction(mut s, mut tx, conversation, "threshold", id)?
+            set_state(mut tx, task, "{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"prepare\",\"attempt\":$attempt,\"compacted\":$child,\"threshold\":true},\"on\":[$child],\"policy\":\"allSettled\"}")
+            commit_tx(mut s, tx)?
+            return
+        }
+        let system = plan_system(mut s, mut tx, conversation, id, view, settings)
+        let background = settings.background_tokens > 0u64 && !blocked
+            && estimate_context(view) + settings.reserve_tokens + settings.background_tokens > settings.context_window
+            && select_cut(view, settings.keep_recent_tokens).is_some()
+        let started = 0u64
+        if background && doc_get(mut s, mut tx, conversation, "pi.live")?.get_view("compactions").is_none() {
+            started = create_compaction(mut s, mut tx, conversation, "threshold", 0u64)?
+        }
+        if system != 0u64 { cutoff = system }
+        set_state(mut tx, task, "{\"status\":\"running\",\"checkpoint\":{\"phase\":\"request\",\"attempt\":$attempt,\"model\":{\"provider\":${js(settings.provider)},\"modelId\":${js(settings.model)}},\"thinkingLevel\":\"off\",\"cutoff\":$cutoff}}")
+        commit_tx(mut s, tx)?
+        // Choose what a background compaction keeps now, before this request's answer is appended.
+        if started != 0u64 {
+            if s.task(started)? is .Some(child) { step_compaction(mut s, mark_running(mut s, child)?, settings)? }
+        }
+    } else if phase == "request" {
+        if restarts > 0u64 {
+            interrupted(mut s, task, attempt, settings)?
+            return
+        }
+        let tx = tx_new()
+        let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+        doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "generation", parsed("{\"attempt\":$attempt}")))?
+        commit_tx(mut s, tx)?
+        let view = context_view(mut s, conversation, number(checkpoint, "cutoff"))?
+        let answered = if settings.provider == "scripted" { answered_count(mut s)? } else { 0u64 }
+        let message = call_model(settings, view, answered)
+        classify(mut s, task, attempt, message, settings, checkpoint)?
+    } else if phase == "retry" {
+        let tx = tx_new()
+        let next = attempt + 1u64
+        let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+        doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "generation", parsed("{\"attempt\":$next}")))?
+        set_state(mut tx, task, "{\"status\":\"running\",\"checkpoint\":{\"phase\":\"prepare\",\"attempt\":$next}}")
+        commit_tx(mut s, tx)?
+    } else if phase == "tools" {
+        finish_tool_round(mut s, task)?
+    } else {
+        fail_run(mut s, task, "faulted", "unknown phase $phase")?
+    }
+}
+
+fn interrupted(mut s: Storage, task: std.json.Value, attempt: u64, settings: Settings) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let text = "The host stopped while the model was answering, on attempt $attempt"
+    if attempt > settings.max_retries {
+        fail_run(mut s, task, "interrupted", text)?
+        return
+    }
+    let tx = tx_new()
+    retry_later(mut s, mut tx, task, attempt, text, settings)?
+    commit_tx(mut s, tx)?
+}
+
+fn retry_later(mut s: Storage, mut tx: Tx, task: std.json.Value, attempt: u64, error: str, settings: Settings) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let delay = settings.retry_base_ms
+    for _ in 1u64..attempt { delay = std.num.min(delay * 2u64, 60000u64) }
+    let until = now_ms() + delay
+    let conversation = number(task, "conversationId")
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "generation", parsed("{\"attempt\":$attempt,\"retry\":{\"at\":$until,\"error\":${js(error)}}}")))?
+    set_state(mut tx, task, "{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"retry\",\"attempt\":$attempt,\"until\":$until},\"until\":$until}")
+}
+
+fn fail_run(mut s: Storage, task: std.json.Value, reason: str, detail: str) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let tx = tx_new()
+    tx.by_task = number(task, "id")
+    fail_in(mut s, mut tx, task, reason, detail)?
+    commit_tx(mut s, tx)?
+}
+
+fn fail_in(mut s: Storage, mut tx: Tx, task: std.json.Value, reason: str, detail: str) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let conversation = number(task, "conversationId")
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let ended = end_run(mut s, mut tx, live, number(task, "id"), 0u64, reason, detail)?
+    doc_put(mut s, mut tx, conversation, "pi.live", ended)?
+    set_state(mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"failed\",\"error\":{\"message\":${js(detail)},\"detail\":{\"reason\":${js(reason)}}}}}")
+}
+
+pub fn context_overflow(error: str) -> bool {
+    let e = error.lower()
+    for phrase in ["prompt is too long", "request_too_large", "exceeds the context window", "maximum context length", "context_length_exceeded", "context length exceeded", "too many tokens", "token limit exceeded", "exceeds the maximum number of tokens", "reduce the length of the messages"] {
+        if e.contains(phrase) { return true }
+    }
+    false
+}
+
+pub fn retryable(error: str) -> bool {
+    let e = error.lower()
+    for word in ["overloaded", "rate limit", "429", "500", "502", "503", "504", "timeout", "timed out", "connection", "server error"] {
+        if e.contains(word) { return true }
+    }
+    false
+}
+
+fn classify(mut s: Storage, task: std.json.Value, attempt: u64, message: std.json.Value, settings: Settings, checkpoint: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let id = number(task, "id")
+    let conversation = number(task, "conversationId")
+    let stop = field(message, "stopReason")
+    let calls = tool_calls(message)
+    let tx = tx_new()
+    tx.by_task = id
+    if stop == "toolUse" && !calls.is_empty() {
+        let entry = append_assistant(mut s, mut tx, conversation, id, message)?
+        let slots: Vec<std.json.Value> = []
+        let ids = ""
+        let shown = context_view(mut s, conversation, 0u64)?.tools
+        for call in calls {
+            let offered = false
+            for t in shown {
+                if field(t, "name") == field(call, "name") { offered = true }
+            }
+            let mark = if offered { "" } else { ",\"unoffered\":true" }
+            let call_id = field(call, "id")
+            let child = create_task(mut s, mut tx, conversation, "pi.tool", 4u64, "{\"kind\":\"model\",\"assistant\":$entry,\"callId\":${js(call_id)}$mark}", id, "{\"phase\":\"call\"}")
+            ids = if ids == "" { "$child" } else { "$ids,$child" }
+            slots.push(parsed("{\"callId\":${js(call_id)},\"name\":${js(field(call, "name"))},\"taskId\":$child,\"status\":\"pending\"$mark}"))
+        }
+        let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+        let next = set_key(without_key(live, "generation"), "tools", list_of(slots))
+        if next.get_view("run") is .Some(found) {
+            let run = found.to_owned()
+            next = set_key(next, "run", set_key(run, "turns", std.json.Value.from_u64(number(run, "turns") + 1u64)))
+        }
+        doc_put(mut s, mut tx, conversation, "pi.live", next)?
+        set_state(mut tx, task, "{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"tools\",\"assistant\":$entry,\"tools\":[$ids],\"pending\":[]},\"on\":[$ids],\"policy\":\"allSettled\"}")
+    } else if stop == "stop" || stop == "length" || stop == "toolUse" {
+        let entry = append_assistant(mut s, mut tx, conversation, id, message)?
+        let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+        let (users, first) = apply_inbox(mut s, mut tx, conversation, true)?
+        let ended = end_run(mut s, mut tx, live, id, entry, "", "")?
+        if !users.is_empty() { ended = start_run(mut s, mut tx, conversation, ended, users, first) }
+        doc_put(mut s, mut tx, conversation, "pi.live", ended)?
+        set_state(mut tx, task, completed(entry))
+    } else {
+        let error = field(message, "errorMessage")
+        let overflow = stop == "error" && context_overflow(error)
+        if overflow && checkpoint.get_view("compacted").is_none()
+            && select_cut(context_view(mut s, conversation, number(checkpoint, "cutoff"))?, settings.keep_recent_tokens).is_some() {
+            let _ = append_assistant(mut s, mut tx, conversation, id, message)?
+            let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+            doc_put(mut s, mut tx, conversation, "pi.live", without_key(live, "generation"))?
+            let child = create_compaction(mut s, mut tx, conversation, "overflow", id)?
+            set_state(mut tx, task, "{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"prepare\",\"attempt\":$attempt,\"compacted\":$child,\"overflow\":${js(error)}},\"on\":[$child],\"policy\":\"allSettled\"}")
+            commit_tx(mut s, tx)?
+            return
+        }
+        let _ = append_assistant(mut s, mut tx, conversation, id, message)?
+        if stop == "error" && !overflow && retryable(error) && attempt <= settings.max_retries {
+            retry_later(mut s, mut tx, task, attempt, error, settings)?
+        } else {
+            let detail = if error == "" { "Model response ended with stop reason $stop" } else { error.clone() }
+            fail_in(mut s, mut tx, task, "model_error", detail)?
+        }
+    }
+    commit_tx(mut s, tx)?
+}
+
+fn finish_tool_round(mut s: Storage, task: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let id = number(task, "id")
+    let conversation = number(task, "conversationId")
+    let assistant = number(member(member(task, "state"), "checkpoint"), "assistant")
+    let tx = tx_new()
+    tx.by_task = id
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let (users, _) = apply_inbox(mut s, mut tx, conversation, false)?
+    let next = without_key(live, "tools")
+    let generation = create_task(mut s, mut tx, conversation, "pi.generation", 3u64, "{}", 0u64, "{\"phase\":\"prepare\",\"attempt\":1}")
+    if next.get_view("run") is .Some(found) {
+        let run = found.to_owned()
+        if number(run, "taskId") == id {
+            let inputs = items_of(member(run, "inputs"))
+            for u in users { inputs.push(std.json.Value.from_u64(u)) }
+            next = set_key(next, "run", set_key(set_key(run, "inputs", list_of(inputs)), "taskId", std.json.Value.from_u64(generation)))
+        }
+    }
+    doc_put(mut s, mut tx, conversation, "pi.live", next)?
+    set_state(mut tx, task, completed(assistant))
+    commit_tx(mut s, tx)?
+}
+
+struct Outcome {
+    output: str,
+    error: bool,
+    code: str,
+    message: str,
+    /// JSON stored with the tool result, or empty.
+    details: str,
+    /// Extra diagnostics as JSON objects separated by newlines, or empty.
+    notes: str,
+}
+
+/// Keep the last 2000 lines and 50 KiB.
+pub fn tail_output(text: str) -> str {
+    let start = 0u64
+    if text.len() > 51200u64 {
+        start = text.len() - 51200u64
+        while start < text.len() && text.byte(start) != 10u8 { start += 1u64 }
+        if start < text.len() { start += 1u64 }
+    }
+    let lines = 0u64
+    let i = text.len()
+    while i > start {
+        i -= 1u64
+        if text.byte(i) == 10u8 && i + 1u64 < text.len() {
+            lines += 1u64
+            if lines == 2000u64 {
+                start = i + 1u64
+                break
+            }
+        }
+    }
+    text[start..text.len()].clone()
+}
+
+/// Lines from `offset` (1-based), at most `limit` of them and 50 KiB.
+pub fn head_lines(text: str, offset: u64, limit: u64) -> str {
+    let out = ""
+    let line = 1u64
+    let taken = 0u64
+    for part in text.split("\n") {
+        if line >= offset && taken < std.num.min(limit, 2000u64) && out.len() + part.len() <= 51200u64 {
+            if taken > 0u64 { out.push("\n") }
+            out.push(part.clone())
+            taken += 1u64
+        }
+        line += 1u64
+    }
+    out
+}
+
+fn failed(message: str) -> Outcome { Outcome { output: "", error: true, code: "tool_error", message: message.clone(), details: "", notes: "" } }
+
+/// Replace each `oldText`, which must occur exactly once. Matching is exact (no fuzzy fallback).
+/// The edit list, accepting the shapes models send by mistake: a JSON string, a single object, or
+/// `oldText` and `newText` at the top level.
+fn edit_list(args: std.json.Value) -> Vec<std.json.Value> {
+    let edits = member(args, "edits")
+    if edits.as_str() is .Some(text) { edits = parsed(text.clone()) }
+    let out: Vec<std.json.Value> = []
+    if edits.get_view("oldText").is_some() { out.push(edits) } else { out = items_of(edits) }
+    if args.get_view("oldText").is_some() && args.get_view("newText").is_some() { out.push(args.clone()) }
+    out
+}
+
+fn edit_file(args: std.json.Value) -> Outcome needs { std.sys.Fs } {
+    let path = field(args, "path")
+    let edits = edit_list(args)
+    if edits.is_empty() { return failed("Edit tool input is invalid. edits must contain at least one replacement.") }
+    let text = ""
+    try { text = std.sys.Fs.read_text(path)? } catch { _ => return failed("Could not edit file: $path. Error code: ENOENT.") }
+    let olds: Vec<str> = []
+    let news: Vec<str> = []
+    for e in edits {
+        olds.push(field(e, "oldText"))
+        news.push(field(e, "newText"))
+    }
+    let done = match apply_edits(text, olds, news, path) {
+        .Ok(done) => done,
+        .Err(message) => return failed(message.clone()),
+    }
+    try { std.sys.write_text(path, done.text.clone())? } catch { _ => return failed("Cannot write $path") }
+    let details = "{\"diff\":${js(done.diff)},\"patch\":${js(done.patch)},\"firstChangedLine\":${done.first_changed}}"
+    Outcome { output: "Successfully replaced ${edits.len()} block(s) in $path.", error: false, code: "", message: "", details: details, notes: "" }
+}
+
+/// A size as the original prints it: bytes, or one decimal of KB or MB.
+fn format_size(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes}B" }
+    let unit = if bytes < 1048576u64 { 1024u64 } else { 1048576u64 }
+    let name = if unit == 1024u64 { "KB" } else { "MB" }
+    let tenths = (bytes * 10u64 + unit / 2u64) / unit
+    "${tenths / 10u64}.${tenths % 10u64}$name"
+}
+
+fn note(severity: str, code: str, message: str) -> str {
+    let tag = if code == "" { "" } else { "\"code\":${js(code)}," }
+    "{\"severity\":${js(severity)},$tag\"message\":${js(message)}}"
+}
+
+fn truncation_json(by: str, total_lines: u64, total_bytes: u64, lines: u64, bytes: u64, first_exceeds: bool) -> str {
+    "{\"truncation\":{\"truncated\":true,\"truncatedBy\":${js(by)},\"totalLines\":$total_lines,\"totalBytes\":$total_bytes,\"outputLines\":$lines,\"outputBytes\":$bytes,\"lastLinePartial\":false,\"firstLineExceedsLimit\":$first_exceeds,\"maxLines\":2000,\"maxBytes\":51200}}"
+}
+
+fn shown_text(output: str, details: str, notes: str) -> Outcome {
+    Outcome { output: output.clone(), error: false, code: "", message: "", details: details.clone(), notes: notes.clone() }
+}
+
+fn threw(message: str) -> Outcome {
+    Outcome { output: "", error: true, code: "tool_error", message: message.clone(), details: "", notes: "" }
+}
+
+/// The `read` tool: a window of lines, cut at 2000 lines or 50 KiB, saying how to continue.
+fn read_file(args: std.json.Value) -> Outcome needs { std.sys.Fs } {
+    let path = field(args, "path")
+    let text = ""
+    try { text = std.sys.Fs.read_text(path)? } catch { _ => return threw("ENOENT: no such file or directory, open '$path'") }
+    if text.starts_with("\u{FEFF}") { text = text[3u64..text.len()].clone() }
+    let pieces: Vec<str> = []
+    for p in text.split("\n") { pieces.push(p.clone()) }
+    let total = pieces.len()
+    let offset = field_u64(args, "offset") ?? 1u64
+    let start = if offset == 0u64 { 0u64 } else { offset - 1u64 }
+    if start >= total { return threw("Offset $offset is beyond end of file ($total lines total)") }
+    let limit = field_u64(args, "limit")
+    let end = if limit is .Some(n) { std.num.min(start + n, total) } else { total }
+    let selected = ""
+    for i in start..end {
+        selected = if i == start { pieces[i].clone() } else { "$selected\n${pieces[i]}" }
+    }
+    let count = end - start
+    let lines = if selected == "" { 0u64 } else if selected.ends_with("\n") { count - 1u64 } else { count }
+    let bytes = selected.len()
+    if lines <= 2000u64 && bytes <= 51200u64 {
+        if limit is .Some(_) && end < total {
+            return shown_text(selected, "", note("info", "", "${total - end} more lines in file. Use offset=${end + 1u64} to continue."))
+        }
+        return shown_text(selected, "", "")
+    }
+    let first = pieces[start].clone()
+    if first.len() > 51200u64 {
+        let cut = 51200u64
+        while cut > 0u64 && !first.is_char_boundary(cut) { cut -= 1u64 }
+        let message = "Line ${start + 1u64} is ${format_size(first.len())}, exceeds the 50.0KB limit; showing its first ${format_size(cut)}. Use bash: sed -n '${start + 1u64}p' $path | tail -c +${cut + 1u64}"
+        return shown_text(first[0u64..cut].clone(), truncation_json("bytes", lines, bytes, 1u64, cut, true), note("warn", "truncated", message))
+    }
+    let kept = ""
+    let taken = 0u64
+    let by = "lines"
+    while taken < lines && taken < 2000u64 {
+        let line = pieces[start + taken].clone()
+        let added = if taken == 0u64 { line.len() } else { line.len() + 1u64 }
+        if kept.len() + added > 51200u64 {
+            by = "bytes"
+            break
+        }
+        kept = if taken == 0u64 { line } else { "$kept\n$line" }
+        taken += 1u64
+    }
+    let limit_text = if by == "lines" { "" } else { " (50.0KB limit)" }
+    let last = start + taken
+    let message = "Showing lines ${start + 1u64}-$last of $total$limit_text. Use offset=${last + 1u64} to continue."
+    shown_text(kept, truncation_json(by, lines, bytes, taken, kept.len(), false), note("info", "truncated", message))
+}
+
+fn newlines(text: str) -> u64 {
+    let n = 0u64
+    for _ in text.split("\n") { n += 1u64 }
+    n - 1u64
+}
+
+fn run_tool(name: str, args: std.json.Value, temp: str) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if name == "echo" { return Outcome { output: field(args, "text"), error: false, code: "", message: "", details: "", notes: "" } }
+    if name == "read" { return read_file(args) }
+    if name == "write" {
+        let text = field(args, "content")
+        try {
+            let target = field(args, "path")
+            if std.path.parent_view_in(std.path.host_flavor(), target) is .Some(parent) {
+                if parent.len() > 0u64 { try { std.sys.Fs.make_dir_all(parent.to_owned())? } catch { _ => {} } }
+            }
+            std.sys.write_text(target, text.clone())?
+            return Outcome { output: "Successfully wrote to ${field(args, "path")}", error: false, code: "", message: "", details: "", notes: "" }
+        } catch {
+            _ => return Outcome { output: "", error: true, code: "tool_error", message: "Cannot write ${field(args, "path")}", details: "", notes: "" },
+        }
+    }
+    if name == "edit" { return edit_file(args) }
+    let seconds = field_u64(args, "timeout") ?? 0u64
+    let cmd = if seconds == 0u64 { std.sys.command("/bin/bash") } else {
+        let timed = std.sys.command("perl")
+        for a in ["-e", "alarm shift; exec @ARGV", "$seconds", "/bin/bash"] { std.sys.arg(mut timed, a) }
+        timed
+    }
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec 2>&1\n${field(args, "command")}")
+    try {
+        let done = std.sys.Process.run_status(cmd)?
+        let full = done.stdout.clone()
+        let output = tail_output(full)
+        let notes = ""
+        if output.len() < full.len() {
+            let slash = if temp.ends_with("/") { "" } else { "/" }
+            let spill = "$temp${slash}pi-output-${std.sys.Clock.wall().ns}.log"
+            try {
+                std.sys.write_text(spill, full.clone())?
+                notes = "${note("info", "full_output", "Full output: $spill")}\n"
+            } catch { _ => {} }
+            let dropped = "Output truncated to its end: ${newlines(full) - newlines(output)} lines, ${full.len() - output.len()} bytes dropped"
+            notes = "$notes${note("warn", "truncated", dropped)}"
+        }
+        if done.status is .Code(0) { return shown_text(output, "", notes) }
+        if done.status is .Code(code) {
+            return Outcome { output: output, error: true, code: "exit_code", message: "Command exited with code $code", details: "", notes: notes }
+        }
+        let message = if seconds > 0u64 { "Command timed out after $seconds seconds" } else { "Command was killed" }
+        return Outcome { output: output, error: true, code: "tool_error", message: message, details: "", notes: notes }
+    } catch {
+        std.sys.IoError { .. } => return Outcome { output: "", error: true, code: "tool_error", message: "Cannot start bash", details: "", notes: "" },
+    }
+}
+
+/// Write the result entry, finish the live slot and end the tool task.
+fn settle_tool(mut s: Storage, task: std.json.Value, call: std.json.Value, result: Outcome, failed: str) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let conversation = number(task, "conversationId")
+    let id = number(task, "id")
+    let tx = tx_new()
+    let content: Vec<std.json.Value> = []
+    if result.output != "" { content.push(set_key(parsed("{\"type\":\"text\"}"), "text", str_value(result.output))) }
+    let diagnostics: Vec<std.json.Value> = []
+    // Spill notes come first, then the failure, then the truncation warning.
+    let after: Vec<std.json.Value> = []
+    if result.notes != "" {
+        for line in result.notes.split("\n") {
+            let note = parsed(line.clone())
+            if field(note, "severity") == "warn" { after.push(note) } else { diagnostics.push(note) }
+        }
+    }
+    if result.code != "" {
+        diagnostics.push(parsed("{\"severity\":\"error\",\"code\":${js(result.code)},\"message\":${js(result.message)}}"))
+    }
+    for note in after { diagnostics.push(note.clone()) }
+    if !diagnostics.is_empty() {
+        let text = "<harness>\n"
+        for d in diagnostics { text = "$text[${field(d, "severity")}] ${field(d, "message")}\n" }
+        content.push(set_key(parsed("{\"type\":\"text\"}"), "text", str_value("$text</harness>")))
+    }
+    let now = now_ms()
+    let started = field_u64(task, "startedAt") ?? now
+    let message = parsed("{\"role\":\"toolResult\",\"toolCallId\":${js(field(call, "id"))},\"toolName\":${js(field(call, "name"))},\"content\":${list_of(content).encode()},\"isError\":${result.error},\"durationMs\":${now - started},\"timestamp\":$now}")
+    let messages: Vec<std.json.Value> = []
+    if result.details != "" { message = set_key(message, "details", parsed(result.details)) }
+    messages.push(message)
+    let data = set_key(parsed("{}"), "diagnostics", list_of(diagnostics))
+    let entry = append_entry(mut s, mut tx, conversation, "pi.tool-result", list_of(messages), data, id, false)
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    if live.get_view("tools") is .Some(found) {
+        let slots = items_of(found.to_owned())
+        for i in 0u64..slots.len() {
+            if number(slots[i], "taskId") != id { continue }
+            slots[i] = set_key(set_key(slots[i], "status", str_value("done")), "entry", std.json.Value.from_u64(entry))
+        }
+        doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "tools", list_of(slots)))?
+    }
+    let state = if failed == "" {
+        "{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":{\"kind\":\"model\",\"entryId\":$entry}}}"
+    } else if failed == "aborted" {
+        "{\"status\":\"terminal\",\"outcome\":{\"status\":\"aborted\",\"result\":{\"kind\":\"model\",\"entryId\":$entry}}}"
+    } else {
+        "{\"status\":\"terminal\",\"outcome\":{\"status\":\"failed\",\"error\":{\"message\":${js(failed)}},\"result\":{\"kind\":\"model\",\"entryId\":$entry}}}"
+    }
+    set_state(mut tx, task, state)
+    commit_tx(mut s, tx)?
+}
+
+fn read_call(mut s: Storage, task: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { StorageError } {
+    let input = member(task, "input")
+    let .Some(entry) = s.entry(number(input, "assistant"))? else { fail StorageError.Refused { message: "tool task has no assistant entry" } }
+    for message in items_of(member(entry, "model")) {
+        for call in tool_calls(message) {
+            if field(call, "id") == field(input, "callId") { return call.clone() }
+        }
+    }
+    fail StorageError.Refused { message: "entry has no tool call ${field(input, "callId")}" }
+}
+
+/// A call whose intent is committed and whose effect is still to run.
+struct Job {
+    task: u64,
+    name: str,
+    args: std.json.Value,
+    call: std.json.Value,
+}
+
+/// Commit the intent of one tool task, or settle it here when it must not run.
+fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let call = read_call(mut s, task)?
+    let name = field(call, "name")
+    let checkpoint = member(member(task, "state"), "checkpoint")
+    let restarts = number(task, "restarts")
+    let id = number(task, "id")
+    if restarts >= settings.restart_limit {
+        let message = "Tool $name was interrupted $restarts times in a row; it is not run again"
+        settle_tool(mut s, task, call, Outcome { output: "", error: true, code: "restart_limit", message: message.clone(), details: "", notes: "" }, message)?
+        return .None
+    }
+    if field(checkpoint, "phase") != "call" {
+        if field(checkpoint, "replay") == "safe" {
+            return .Some(Job { task: id, name: name.clone(), args: member(checkpoint, "arguments"), call: call.clone() })
+        }
+        let message = "Tool $name was interrupted and may have partially run"
+        settle_tool(mut s, task, call, Outcome { output: "", error: true, code: "interrupted", message: message.clone(), details: "", notes: "" }, message)?
+        return .None
+    }
+    let offered = false
+    for t in settings.tools {
+        if t == name { offered = true }
+    }
+    if !offered || !known_tool(name) {
+        settle_tool(mut s, task, call, Outcome { output: "", error: true, code: "tool_unavailable", message: "Tool $name is not available", details: "", notes: "" }, "")?
+        return .None
+    }
+    let args = member(call, "arguments")
+    let replay = if name == "read" || name == "echo" { "safe" } else { "unsafe" }
+    let tx = tx_new()
+    let conversation = number(task, "conversationId")
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    if live.get_view("tools") is .Some(found) {
+        let slots = items_of(found.to_owned())
+        for i in 0u64..slots.len() {
+            if number(slots[i], "taskId") == id { slots[i] = set_key(slots[i], "status", str_value("running")) }
+        }
+        doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "tools", list_of(slots)))?
+    }
+    set_state(mut tx, task, "{\"status\":\"running\",\"checkpoint\":{\"phase\":\"execute\",\"arguments\":${args.encode()},\"replay\":${js(replay)}}}")
+    commit_tx(mut s, tx)?
+    .Some(Job { task: id, name: name.clone(), args: args, call: call.clone() })
+}
+
+fn finish_tool(mut s: Storage, job: Job, result: Outcome) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let .Some(task) = s.task(job.task)? else { return }
+    let threw = if result.code == "tool_error" { "Tool ${job.name} threw" } else { "" }
+    settle_tool(mut s, task, job.call, result, threw)?
+}
+
+struct Done {
+    index: u64,
+    result: Outcome,
+}
+
+/// Run one round's tool tasks. All intents are committed first; the calls then run side by side and
+/// each result is stored as it arrives. A round that changes files runs in call order.
+fn run_round(mut s: Storage, tasks: [std.json.Value], settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
+    let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let jobs: Vec<Job> = []
+    let serial = false
+    for task in tasks {
+        if begin_tool(mut s, task.clone(), settings)? is .Some(job) {
+            if job.name == "write" || job.name == "edit" { serial = true }
+            jobs.push(job)
+        }
+    }
+    // Only commands are slow. The others run first, in call order, so their results are stored in a
+    // stable order; the commands then run side by side.
+    let slow: Vec<Job> = []
+    for job in jobs {
+        if serial || job.name != "bash" {
+            finish_tool(mut s, job.clone(), run_tool(job.name, job.args, temp))?
+        } else {
+            slow.push(job.clone())
+        }
+    }
+    if slow.is_empty() { return }
+    let channel = std.sync.Channel<Done>.new(0u64)
+    defer std.sync.Channel.release(move channel)
+    let indexes: Vec<u64> = []
+    for i in 0u64..slow.len() { indexes.push(i) }
+    // A storage failure is raised after the workers are joined.
+    let failed = ""
+    scope {
+        let workers = fork {
+            std.tasks.par_map(indexes, |i| {
+                let _ = channel.try_send(Done { index: i, result: run_tool(slow[i].name, slow[i].args, temp) })
+                i
+            })
+        }
+        for _ in 0u64..slow.len() {
+            let done = try { channel.recv()? } catch { std.sync.ChannelClosed => break }
+            if failed != "" { continue }
+            try { finish_tool(mut s, slow[done.index].clone(), done.result.clone())? } catch {
+                StorageError.Sql { message } => failed = message.clone(),
+                StorageError.Refused { message } => failed = message.clone(),
+            }
+        }
+        let _ = std.tasks.Task.join_ok(move workers)
+    }
+    if failed != "" { fail StorageError.Refused { message: failed.clone() } }
+}
+
+fn abort_task(mut s: Storage, task: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    if field(task, "kind") == "pi.compaction" {
+        let tx = tx_new()
+        let conversation = number(task, "conversationId")
+        let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+        doc_put(mut s, mut tx, conversation, "pi.live", without_key(live, "compactions"))?
+        set_state(mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"aborted\"}}")
+        commit_tx(mut s, tx)?
+        return
+    }
+    if field(task, "kind") == "pi.tool" {
+        let call = read_call(mut s, task)?
+        let message = "Tool ${field(call, "name")} was aborted"
+        settle_tool(mut s, task, call, Outcome { output: "", error: true, code: "aborted", message: message, details: "", notes: "" }, "aborted")?
+        return
+    }
+    let tx = tx_new()
+    let conversation = number(task, "conversationId")
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let ended = end_run(mut s, mut tx, live, number(task, "id"), 0u64, "aborted", "")?
+    doc_put(mut s, mut tx, conversation, "pi.live", ended)?
+    set_state(mut tx, task, "{\"status\":\"terminal\",\"outcome\":{\"status\":\"aborted\"}}")
+    commit_tx(mut s, tx)?
+}
+
+fn settled(mut s: Storage, ids: std.json.Value) -> bool needs { std.sys.Fs } fails { StorageError } {
+    for v in items_of(ids) {
+        let .Some(id) = v.as_u64() else { continue }
+        let .Some(task) = s.task(id)? else { continue }
+        if field(member(task, "state"), "status") != "terminal" { return false }
+    }
+    true
+}
+
+fn mark_running(mut s: Storage, task: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    let state = member(task, "state")
+    if field(state, "status") == "running" { return task.clone() }
+    let tx = tx_new()
+    let next = set_key(state, "status", str_value("running"))
+    let current = set_key(task, "state", without_key(without_key(without_key(next, "until"), "on"), "policy"))
+    if current.get_view("startedAt").is_none() { current = set_key(current, "startedAt", std.json.Value.from_u64(now_ms())) }
+    put_task(mut tx, current.clone())
+    commit_tx(mut s, tx)?
+    current
+}
+
+/// Run tasks until none is left. Tool tasks run one at a time, in call order.
+pub fn drive(mut s: Storage, settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
+    loop {
+        let live = s.live_tasks()?
+        if live.is_empty() { return }
+        let ordered: Vec<std.json.Value> = []
+        for task in live {
+            if field_bool(member(task, "input"), "unoffered") { ordered.push(task.clone()) }
+        }
+        for task in live {
+            if !field_bool(member(task, "input"), "unoffered") { ordered.push(task.clone()) }
+        }
+        let ran = false
+        let wake = 0u64
+        for task in ordered {
+            let state = member(task, "state")
+            let status = field(state, "status")
+            let aborting = field_bool(task, "abortRequested")
+            if status == "waiting" {
+                if !settled(mut s, member(state, "on"))? { continue }
+            } else if status == "sleeping" && !aborting {
+                let until = number(state, "until")
+                if until > now_ms() {
+                    wake = if wake == 0u64 { until } else { std.num.min(wake, until) }
+                    continue
+                }
+            }
+            if aborting {
+                abort_task(mut s, task.clone())?
+            } else {
+                let current = mark_running(mut s, task.clone())?
+                if field(current, "kind") == "pi.tool" {
+                    let round: Vec<std.json.Value> = []
+                    round.push(current.clone())
+                    for other in ordered {
+                        if field(other, "kind") != "pi.tool" || number(other, "id") == number(current, "id") || number(other, "owner") != number(current, "owner") || field_bool(other, "abortRequested") { continue }
+                        round.push(mark_running(mut s, other.clone())?)
+                    }
+                    run_round(mut s, round, settings_for(mut s, number(current, "conversationId"), settings)?)?
+                } else if field(current, "kind") == "pi.compaction" {
+                    step_compaction(mut s, current, settings_for(mut s, number(current, "conversationId"), settings)?)?
+                } else {
+                    step_generation(mut s, current, settings_for(mut s, number(current, "conversationId"), settings)?)?
+                }
+            }
+            ran = true
+            break
+        }
+        if !ran {
+            if wake == 0u64 { fail StorageError.Refused { message: "tasks are blocked and none can run" } }
+            let now = now_ms()
+            if wake > now { std.sys.Clock.sleep(std.time.millis((wake - now).to_i64())) }
+        }
+    }
+}

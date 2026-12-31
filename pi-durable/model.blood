@@ -1,0 +1,155 @@
+// Model calls: a scripted model for tests, and any OpenAI-compatible chat completions endpoint.
+namespace blood_pi_durable;
+
+fn str_of(v: std.json.Value, key: str) -> str { field_str(v, key) ?? "" }
+fn count(v: std.json.Value, key: str) -> u64 { field_u64(v, key) ?? 0u64 }
+
+fn zero_usage() -> str {
+    "{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+}
+
+fn assistant(settings: Settings, content: str, usage: str, stop: str, error: str) -> std.json.Value needs { std.sys.Clock } {
+    let extra = if error == "" { "" } else { ",\"errorMessage\":${js(error)}" }
+    parsed("{\"role\":\"assistant\",\"content\":$content,\"api\":${js(settings.provider)},\"provider\":${js(settings.provider)},\"model\":${js(settings.model)},\"usage\":$usage,\"stopReason\":${js(stop)},\"timestamp\":${now_ms()},\"thinkingLevel\":\"off\"$extra}")
+}
+
+/// With provider `scripted`, the model ID names a JSON array of replies `{content, stopReason?, errorMessage?}`;
+/// reply `n` answers the request made after `n` stored replies, so a restart replays correctly.
+fn scripted(settings: Settings, answered: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } {
+    let text = ""
+    try { text = std.sys.Fs.read_text(settings.model)? } catch {
+        _ => return assistant(settings, "[]", zero_usage(), "error", "cannot read the script ${settings.model}"),
+    }
+    let replies = parsed(text)
+    let .Some(found) = replies.at_view(answered) else { return assistant(settings, "[]", zero_usage(), "error", "No more responses queued") }
+    let reply = found.to_owned()
+    let stop = if str_of(reply, "stopReason") == "" { "stop" } else { str_of(reply, "stopReason") }
+    assistant(settings, member(reply, "content").encode(), zero_usage(), stop, str_of(reply, "errorMessage"))
+}
+
+fn text_blocks(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s.clone() }
+    let out = ""
+    for block in items_of(content) {
+        if str_of(block, "type") == "text" { out.push(str_of(block, "text")) }
+    }
+    out
+}
+
+/// The request body in OpenAI chat completions form.
+pub fn request_body(settings: Settings, view: View) -> str {
+    let messages: Vec<std.json.Value> = []
+    let system = ""
+    if view.sections is .Object { values, .. } {
+        for i in 0u64..values.len() {
+            let section = values[i].clone()
+            let part = section.as_str() ?? ""
+            system = if system == "" { part.clone() } else { "$system\n\n$part" }
+        }
+    }
+    if system != "" { messages.push(parsed("{\"role\":\"system\",\"content\":${js(system)}}")) }
+    for m in view.messages {
+        let role = str_of(m, "role")
+        if role == "user" {
+            messages.push(parsed("{\"role\":\"user\",\"content\":${js(text_blocks(member(m, "content")))}}"))
+        } else if role == "assistant" {
+            let out = parsed("{\"role\":\"assistant\",\"content\":${js(text_blocks(member(m, "content")))}}")
+            let calls: Vec<std.json.Value> = []
+            for c in tool_calls(m) {
+                calls.push(parsed("{\"id\":${js(str_of(c, "id"))},\"type\":\"function\",\"function\":{\"name\":${js(str_of(c, "name"))},\"arguments\":${js(member(c, "arguments").encode())}}}"))
+            }
+            if !calls.is_empty() { out = set_key(out, "tool_calls", list_of(calls)) }
+            messages.push(out)
+        } else if role == "toolResult" {
+            messages.push(parsed("{\"role\":\"tool\",\"tool_call_id\":${js(str_of(m, "toolCallId"))},\"content\":${js(text_blocks(member(m, "content")))}}"))
+        }
+    }
+    let body = parsed("{\"model\":${js(settings.model)},\"messages\":${list_of(messages).encode()},\"stream\":false}")
+    let tools: Vec<std.json.Value> = []
+    for t in view.tools {
+        tools.push(parsed("{\"type\":\"function\",\"function\":${t.encode()}}"))
+    }
+    if !tools.is_empty() { body = set_key(body, "tools", list_of(tools)) }
+    body.encode()
+}
+
+/// The reply of a chat completions response as a pi assistant message.
+pub fn parse_reply(settings: Settings, text: str) -> std.json.Value needs { std.sys.Clock } {
+    let doc = parsed(text)
+    let choices = member(doc, "choices")
+    if choices.len() == 0u64 {
+        let error = str_of(member(doc, "error"), "message")
+        let detail = if error == "" { "server error: ${text}" } else { error }
+        return assistant(settings, "[]", zero_usage(), "error", detail)
+    }
+    let choice = items_of(choices)[0u64].clone()
+    let message = member(choice, "message")
+    let content: Vec<std.json.Value> = []
+    let said = str_of(message, "content")
+    if said != "" { content.push(parsed("{\"type\":\"text\",\"text\":${js(said)}}")) }
+    for c in items_of(member(message, "tool_calls")) {
+        let f = member(c, "function")
+        let args = parsed(str_of(f, "arguments"))
+        let object = if args.is_object() { args.encode() } else { "{}" }
+        content.push(parsed("{\"type\":\"toolCall\",\"id\":${js(str_of(c, "id"))},\"name\":${js(str_of(f, "name"))},\"arguments\":$object}"))
+    }
+    let finish = str_of(choice, "finish_reason")
+    let stop = if finish == "tool_calls" { "toolUse" } else if finish == "length" { "length" } else { "stop" }
+    let spent = member(doc, "usage")
+    let cached = count(member(spent, "prompt_tokens_details"), "cached_tokens")
+    let prompt = count(spent, "prompt_tokens")
+    let input = if prompt > cached { prompt - cached } else { 0u64 }
+    let output = count(spent, "completion_tokens")
+    let usage = "{\"input\":$input,\"output\":$output,\"cacheRead\":$cached,\"cacheWrite\":0,\"totalTokens\":${input + output + cached},\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+    assistant(settings, list_of(content).encode(), usage, stop, "")
+}
+
+fn quoted(value: str) -> str {
+    "\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")}\""
+}
+
+fn private_file(text: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "umask 077 && mktemp \"$${TMPDIR:-/tmp}/bpd.XXXXXX\"")
+    try {
+        let done = std.sys.Process.run_status(cmd)?
+        let path = done.stdout.trim().clone()
+        std.sys.write_text(path, text.clone())?
+        return path
+    } catch {
+        _ => return "",
+    }
+}
+
+/// POST with curl. The URL and key go through a private config file, never the process list.
+fn post(url: str, key: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let config = "url = ${quoted(url)}\nheader = \"Content-Type: application/json\"\n"
+    if key != "" { config.push("header = ${quoted("Authorization: Bearer $key")}\n") }
+    let config_file = private_file(config)
+    let body_file = private_file(body)
+    defer {
+        for path in [config_file.clone(), body_file.clone()] {
+            try { std.sys.Fs.remove(path)? } catch { _ => {} }
+        }
+    }
+    let cmd = std.sys.command("curl")
+    for a in ["-sS", "--connect-timeout", "30", "--max-time", "600", "-X", "POST", "-K"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, config_file)
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$body_file")
+    try {
+        let done = std.sys.Process.run_status(cmd)?
+        if done.status is .Code(0) { return done.stdout.clone() }
+        return "{\"error\":{\"message\":\"connection failed\"}}"
+    } catch {
+        _ => return "{\"error\":{\"message\":\"cannot start curl\"}}",
+    }
+}
+
+pub fn call_model(settings: Settings, view: View, answered: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if settings.provider == "scripted" { return scripted(settings, answered) }
+    let base = std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? "https://api.openai.com/v1"
+    let key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
+    parse_reply(settings, post("$base/chat/completions", key, request_body(settings, view)))
+}

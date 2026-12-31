@@ -1,0 +1,164 @@
+// Port of chord/delta `apply` (MIT, Copyright Earendil Inc.): document change operations over JSON.
+namespace blood_pi_durable;
+
+pub enum DeltaError {
+    BadOp,
+    BadPath,
+}
+
+/// Apply one batch of ops (a JSON array of `["r"|"s"|"d"|"a"|"t"|"p"|"m", ...]`).
+pub fn apply_ops(target: std.json.Value, ops: std.json.Value) -> std.json.Value fails { DeltaError } {
+    let root = target.clone()
+    for i in 0u64..ops.len() {
+        let .Some(op) = ops.at_view(i) else { fail DeltaError.BadOp }
+        root = apply_one(root, op)?
+    }
+    root
+}
+
+fn apply_one(root: std.json.Value, op: std.json.Value) -> std.json.Value fails { DeltaError } {
+    let name = op_str(op, 0u64)?
+    if name == "r" {
+        let .Some(value) = op.at_view(1u64) else { fail DeltaError.BadOp }
+        return value.to_owned()
+    }
+    let .Some(path) = op.at_view(1u64) else { fail DeltaError.BadOp }
+    edit(root, path, 0u64, op, name)?
+}
+
+fn op_str(op: std.json.Value, i: u64) -> str fails { DeltaError } {
+    let .Some(v) = op.at_view(i) else { fail DeltaError.BadOp }
+    let .Some(s) = v.as_str() else { fail DeltaError.BadOp }
+    s
+}
+
+fn op_int(op: std.json.Value, i: u64) -> u64 fails { DeltaError } {
+    let .Some(v) = op.at_view(i) else { fail DeltaError.BadOp }
+    let .Some(n) = v.as_u64() else { fail DeltaError.BadOp }
+    n
+}
+
+/// `p` and `m` change the array at `path`; the others change the last segment's slot in its parent.
+fn edit(node: std.json.Value, path: std.json.Value, depth: u64, op: std.json.Value, name: str) -> std.json.Value fails { DeltaError } {
+    let container_op = name == "p" || name == "m"
+    let remaining = path.len() - depth
+    if remaining == 0u64 {
+        if !container_op { fail DeltaError.BadPath }
+        return edit_array(node, op, name)?
+    }
+    let .Some(seg) = path.at_view(depth) else { fail DeltaError.BadPath }
+    let leaf = !container_op && remaining == 1u64
+    match node {
+        .Object { keys, values } => {
+            let .Some(key) = seg.as_str() else { fail DeltaError.BadPath }
+            if key == "__proto__" || key == "constructor" || key == "prototype" { fail DeltaError.BadPath }
+            let out_keys: Vec<str> = []
+            let out_values: Vec<std.json.Value> = []
+            let seen = false
+            for i in 0u64..keys.len() {
+                if keys[i] != key {
+                    out_keys.push(keys[i].clone())
+                    out_values.push(values[i].clone())
+                    continue
+                }
+                seen = true
+                if leaf && name == "d" { continue }
+                out_keys.push(keys[i].clone())
+                if leaf {
+                    out_values.push(leaf_value(values[i], op, name)?)
+                } else {
+                    out_values.push(edit(values[i].clone(), path, depth + 1u64, op, name)?)
+                }
+            }
+            if !seen {
+                if !leaf { fail DeltaError.BadPath }
+                if name == "s" {
+                    out_keys.push(key.clone())
+                    out_values.push(set_value(op)?)
+                } else if name != "d" {
+                    fail DeltaError.BadPath
+                }
+            }
+            object_of(out_keys, out_values)
+        },
+        .List { items } => {
+            let .Some(index) = seg.as_u64() else { fail DeltaError.BadPath }
+            // A set may append at the end; everything else needs an existing element.
+            let append = leaf && name == "s" && index == items.len()
+            if index >= items.len() && !append { fail DeltaError.BadPath }
+            let out: Vec<std.json.Value> = []
+            for i in 0u64..items.len() {
+                if i != index {
+                    out.push(items[i].clone())
+                    continue
+                }
+                if leaf && name == "d" { continue }
+                if leaf {
+                    out.push(leaf_value(items[i], op, name)?)
+                } else {
+                    out.push(edit(items[i].clone(), path, depth + 1u64, op, name)?)
+                }
+            }
+            if append { out.push(set_value(op)?) }
+            list_of(out)
+        },
+        _ => fail DeltaError.BadPath,
+    }
+}
+
+fn set_value(op: std.json.Value) -> std.json.Value fails { DeltaError } {
+    let .Some(v) = op.at_view(2u64) else { fail DeltaError.BadOp }
+    v.to_owned()
+}
+
+fn leaf_value(current: std.json.Value, op: std.json.Value, name: str) -> std.json.Value fails { DeltaError } {
+    if name == "s" { return set_value(op)? }
+    let .Some(text) = current.as_str() else { fail DeltaError.BadPath }
+    if name == "a" {
+        let tail = op_str(op, 2u64)?
+        return std.json.Value.Str { value: "$text$tail" }
+    }
+    if name == "t" {
+        return std.json.Value.Str { value: drop_utf16(text, op_int(op, 2u64)?) }
+    }
+    fail DeltaError.BadOp
+}
+
+/// JavaScript's `text.slice(units)`: offsets count UTF-16 units, not bytes.
+pub fn drop_utf16(text: str, units: u64) -> str {
+    let seen = 0u64
+    let bytes = 0u64
+    for c in text.chars() {
+        if seen >= units { break }
+        seen += if c >= 0x10000u32 { 2u64 } else { 1u64 }
+        bytes += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+    }
+    text[bytes..text.len()].clone()
+}
+
+fn edit_array(node: std.json.Value, op: std.json.Value, name: str) -> std.json.Value fails { DeltaError } {
+    let .List { items } = node else { fail DeltaError.BadPath }
+    let out: Vec<std.json.Value> = []
+    if name == "p" {
+        let start = std.num.min(op_int(op, 2u64)?, items.len())
+        let count = op_int(op, 3u64)?
+        let .Some(inserted) = op.at_view(4u64) else { fail DeltaError.BadOp }
+        for i in 0u64..start { out.push(items[i].clone()) }
+        for i in 0u64..inserted.len() {
+            let .Some(v) = inserted.at_view(i) else { fail DeltaError.BadOp }
+            out.push(v.to_owned())
+        }
+        let resume = start + std.num.min(count, items.len() - start)
+        for i in resume..items.len() { out.push(items[i].clone()) }
+    } else {
+        let .Some(order) = op.at_view(2u64) else { fail DeltaError.BadOp }
+        if order.len() != items.len() { fail DeltaError.BadPath }
+        for i in 0u64..order.len() {
+            let .Some(from) = order.at_view(i) else { fail DeltaError.BadOp }
+            let .Some(j) = from.as_u64() else { fail DeltaError.BadOp }
+            if j >= items.len() { fail DeltaError.BadPath }
+            out.push(items[j].clone())
+        }
+    }
+    list_of(out)
+}

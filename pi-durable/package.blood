@@ -1,0 +1,8 @@
+Package {
+    name: "blood_pi_durable"
+    version: "0.1.0"
+    entry: "blood_pi_durable.main"
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

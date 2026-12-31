@@ -1,0 +1,162 @@
+// Command-line runner over the library.
+namespace blood_pi_durable;
+
+fn usage() -> str {
+    "usage: blood-pi-durable <command> <db> [options]\n  submit <db> <text>   add input and run until idle\n  resume <db>          finish work left by a stopped process\n  abort  <db>          stop the current run\n  reset  <db> [text]   start the context over, with an optional handoff\n  compact <db>         summarize the older context\n  fork   <db> <entry>  branch a new conversation after an entry\n  show   <db>          print the transcript\noptions: --provider openai|scripted  --model ID  --instructions TEXT  --tools a,b  --request-id ID  --steer  --no-drive  --conversation N\n         --context-window N  --reserve-tokens N  --keep-recent N\nOPENAI_BASE_URL and OPENAI_API_KEY choose the endpoint.\n"
+}
+
+struct Args {
+    command: str,
+    path: str,
+    text: str,
+    request_id: str,
+    steer: bool,
+    conversation: u64,
+    no_drive: bool,
+    settings: Settings,
+}
+
+fn count_arg(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { _ => fallback }
+}
+
+fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
+    let command = ""
+    let path = ""
+    let text = ""
+    let request_id = ""
+    let steer = false
+    let conversation = 1u64
+    let background_tokens = 32768u64
+    let no_drive = false
+    let context_window = 128000u64
+    let reserve_tokens = 16384u64
+    let keep_recent_tokens = 20000u64
+    let provider = "openai"
+    let model = std.sys.Env.var_non_empty("BPD_MODEL") ?? "gpt-4.1-mini"
+    let instructions = ""
+    let tools: Vec<str> = ["read", "bash", "edit", "write"]
+    let i = 0u64
+    let positional = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        if a == "--no-drive" {
+            no_drive = true
+            i += 1u64
+            continue
+        }
+        if a == "--steer" {
+            steer = true
+            i += 1u64
+            continue
+        }
+        if a.starts_with("--") {
+            if a == "--provider" { provider = next.clone() }
+            if a == "--model" { model = next.clone() }
+            if a == "--instructions" { instructions = next.clone() }
+            if a == "--request-id" { request_id = next.clone() }
+            if a == "--conversation" { conversation = count_arg(next, conversation) }
+            if a == "--background-tokens" { background_tokens = count_arg(next, background_tokens) }
+            if a == "--context-window" { context_window = count_arg(next, context_window) }
+            if a == "--reserve-tokens" { reserve_tokens = count_arg(next, reserve_tokens) }
+            if a == "--keep-recent" { keep_recent_tokens = count_arg(next, keep_recent_tokens) }
+            if a == "--tools" {
+                let chosen: Vec<str> = []
+                for t in next.split(",") {
+                    if t != "" { chosen.push(t.clone()) }
+                }
+                tools = chosen
+            }
+            i += 2u64
+            continue
+        }
+        if positional == 0u64 { command = a } else if positional == 1u64 { path = a } else { text = a }
+        positional += 1u64
+        i += 1u64
+    }
+    Args {
+        command,
+        path,
+        text,
+        request_id,
+        steer,
+        conversation,
+        no_drive,
+        settings: Settings { provider, model, instructions, tools, restart_limit: 5u64, max_retries: 3u64, retry_base_ms: 2000u64, context_window, reserve_tokens, keep_recent_tokens, background_tokens },
+    }
+}
+
+fn transcript(mut s: Storage, conversation: u64) -> str needs { std.sys.Fs } fails { StorageError } {
+    let out = ""
+    for e in s.entries(conversation, 0u64)? {
+        for message in items_of(member(e, "model")) {
+            let role = field_str(message, "role") ?? ""
+            if role == "system" { continue }
+            let text = ""
+            let content = member(message, "content")
+            if content.as_str() is .Some(t) { text = t.clone() }
+            for block in items_of(content) {
+                let kind = field_str(block, "type") ?? ""
+                if kind == "text" { text.push(field_str(block, "text") ?? "") }
+                if kind == "toolCall" { text.push("[${field_str(block, "name") ?? ""} ${member(block, "arguments").encode()}]") }
+            }
+            let failed = field_str(message, "errorMessage") ?? ""
+            if failed != "" { text = "error: $failed" }
+            out.push("$role: $text\n")
+        }
+    }
+    out
+}
+
+fn execute(mut s: Storage, args: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
+    if args.command == "show" { return transcript(mut s, args.conversation)? }
+    if args.no_drive && args.command == "submit" {
+        let _ = submit(mut s, args.conversation, args.text, args.request_id, args.steer)?
+        return transcript(mut s, args.conversation)?
+    }
+    let _ = recover(mut s)?
+    if args.command == "submit" {
+        if args.conversation == 1u64 { open_root(mut s, args.settings)? }
+        let _ = submit(mut s, args.conversation, args.text, args.request_id, args.steer)?
+    } else if args.command == "abort" {
+        abort(mut s, args.conversation)?
+    } else if args.command == "reset" {
+        reset(mut s, args.conversation, args.text)?
+    } else if args.command == "compact" {
+        compact(mut s, args.conversation)?
+    }
+    if args.command == "fork" {
+        let child = fork(mut s, args.conversation, count_arg(args.text, 0u64))?
+        return "conversation $child\n"
+    }
+    drive(mut s, args.settings)?
+    transcript(mut s, args.conversation)?
+}
+
+fn run_command(args: Args) -> (u8, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    try {
+        let s = Storage.open(args.path)?
+        errdefer Storage.close(move s)
+        let out = execute(mut s, args)?
+        Storage.close(move s)
+        return (if out.contains("\nassistant: error: ") && args.command != "show" { 1u8 } else { 0u8 }, out)
+    } catch {
+        StorageError.Sql { message } => return (1u8, "database error: $message\n"),
+        StorageError.Refused { message } => return (1u8, "refused: $message\n"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = parse_args(std.os.args())
+        let known = args.command == "submit" || args.command == "resume" || args.command == "abort" || args.command == "reset" || args.command == "compact" || args.command == "show" || args.command == "fork"
+        if !known || args.path == "" {
+            std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => () }
+            return 2u8
+        }
+        let (code, out) = run_command(args)
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => () }
+        code
+    }
+}

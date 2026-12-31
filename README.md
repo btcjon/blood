@@ -9,6 +9,7 @@ Experimental rewrites of coding-agent tools in the Blood language (toolchain 0.0
 | `grok` | Grok Build features on the pi base |
 | `agy` | Antigravity |
 | `pi` | pi coding agent |
+| `pi-durable` | Core of the pi-durable agent loop (not full parity) |
 | `t3` | T3 Code (**not done, about 40%**, paused) |
 | `rea-craft` | Read-only inspection tool |
 
