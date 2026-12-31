@@ -1,0 +1,32 @@
+//! A small host extension, used by `--demo` and as the example of writing one.
+
+pub layer Extension.Demo: Extension {
+    fn declarations() -> str {
+        "[{\"name\":\"reverse\",\"description\":\"Reverse text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}}]"
+    }
+    fn replay_safe(name: str) -> bool { true }
+    fn execute(name: str, args: std.json.Value) -> ToolReply {
+        let text = blood_pi_durable.text_of(args, "text")
+        if text == "" { return ToolReply { text: "", error: "nothing to reverse" } }
+        let out = ""
+        for c in text.chars() {
+            let piece = ""
+            piece.push_char(c)
+            out = "$piece$out"
+        }
+        ToolReply { text: out, error: "" }
+    }
+    fn sections(conversation: u64) -> str { "[{\"key\":\"env\",\"text\":\"Demo host.\"}]" }
+    fn before_tool(name: str, args: std.json.Value) -> str {
+        if name == "bash" && blood_pi_durable.text_of(args, "command").contains("forbidden") { return "that command is not allowed here" }
+        ""
+    }
+    fn after_tool(name: str, output: str) -> str {
+        if name == "reverse" && output != "" { return "$output (reversed)" }
+        output.clone()
+    }
+    fn on_yield(conversation: u64, answer: std.json.Value) -> str {
+        if answer.encode().contains("NOT DONE") { return "Continue." }
+        ""
+    }
+}

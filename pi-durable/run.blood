@@ -127,7 +127,10 @@ pub fn tool_calls(message: std.json.Value) -> Vec<std.json.Value> {
 }
 
 /// Name, description and parameters as the original's built-in tools declare them.
-pub fn declaration(name: str) -> std.json.Value {
+pub fn declaration(name: str) -> std.json.Value needs { Extension } {
+    for custom in items_of(parsed(Extension.declarations())) {
+        if field(custom, "name") == name { return custom.clone() }
+    }
     if name == "bash" { return parsed("{\"name\":\"bash\",\"description\":\"Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}}") }
     if name == "read" { return parsed("{\"name\":\"read\",\"description\":\"Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"]}}") }
     if name == "edit" { return parsed("{\"name\":\"edit\",\"description\":\"Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\",\"description\":\"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.\"},\"newText\":{\"type\":\"string\",\"description\":\"Replacement text for this targeted edit.\"}},\"required\":[\"oldText\",\"newText\"]},\"description\":\"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.\"}},\"required\":[\"path\",\"edits\"]}}") }
@@ -135,20 +138,32 @@ pub fn declaration(name: str) -> std.json.Value {
     parsed("{\"name\":\"echo\",\"description\":\"Echo text\",\"parameters\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}}")
 }
 
-fn known_tool(name: str) -> bool {
-    name == "bash" || name == "read" || name == "write" || name == "edit" || name == "echo"
+fn custom_tool(name: str) -> bool needs { Extension } {
+    for custom in items_of(parsed(Extension.declarations())) {
+        if field(custom, "name") == name { return true }
+    }
+    false
+}
+
+fn known_tool(name: str) -> bool needs { Extension } {
+    custom_tool(name) || name == "bash" || name == "read" || name == "write" || name == "edit" || name == "echo"
 }
 
 /// Append the `pi.system` entry that brings the model up to date, when anything changed.
-fn plan_system(mut s: Storage, mut tx: Tx, conversation: u64, task: u64, view: View, settings: Settings) -> u64 needs { std.sys.Clock } {
+fn plan_system(mut s: Storage, mut tx: Tx, conversation: u64, task: u64, view: View, settings: Settings) -> u64 needs { Extension, std.sys.Clock } {
     let baseline_needed = view.head != 0u64
     if baseline_needed {
         for e in view.entries {
             if field(e, "kind") == "pi.system" && number(e, "id") > view.head { baseline_needed = false }
         }
     }
-    let desired = if settings.instructions == "" { parsed("{}") } else {
-        set_key(parsed("{}"), "instructions", str_value("<instructions>\n${settings.instructions}\n</instructions>"))
+    let desired = parsed("{}")
+    for section in items_of(parsed(Extension.sections(conversation))) {
+        let key = field(section, "key")
+        desired = set_key(desired, key, str_value("<$key>\n${field(section, "text")}\n</$key>"))
+    }
+    if settings.instructions != "" {
+        desired = set_key(desired, "instructions", str_value("<instructions>\n${settings.instructions}\n</instructions>"))
     }
     if baseline_needed {
         let edits: Vec<std.json.Value> = []
@@ -202,7 +217,7 @@ fn plan_system(mut s: Storage, mut tx: Tx, conversation: u64, task: u64, view: V
     append_entry(mut s, mut tx, conversation, "pi.system", list_of(messages), std.json.Value.Null, task, false)
 }
 
-pub fn step_generation(mut s: Storage, task: std.json.Value, settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { StorageError } {
+pub fn step_generation(mut s: Storage, task: std.json.Value, settings: Settings) needs { Extension, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { StorageError } {
     let id = number(task, "id")
     let conversation = number(task, "conversationId")
     let checkpoint = member(member(task, "state"), "checkpoint")
@@ -331,7 +346,7 @@ pub fn retryable(error: str) -> bool {
     false
 }
 
-fn classify(mut s: Storage, task: std.json.Value, attempt: u64, message: std.json.Value, settings: Settings, checkpoint: std.json.Value) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+fn classify(mut s: Storage, task: std.json.Value, attempt: u64, message: std.json.Value, settings: Settings, checkpoint: std.json.Value) needs { Extension, std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let id = number(task, "id")
     let conversation = number(task, "conversationId")
     let stop = field(message, "stopReason")
@@ -365,9 +380,17 @@ fn classify(mut s: Storage, task: std.json.Value, attempt: u64, message: std.jso
     } else if stop == "stop" || stop == "length" || stop == "toolUse" {
         let entry = append_assistant(mut s, mut tx, conversation, id, message)?
         let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+        let continuation = Extension.on_yield(conversation, message)
+        // A continuation is taken only when nobody is waiting with a message or a reset.
+        if !items_of(member(doc_get(mut s, mut tx, conversation, "pi.inbox")?, "items")).is_empty() { continuation = "" }
         let (users, first) = apply_inbox(mut s, mut tx, conversation, true)?
-        let ended = end_run(mut s, mut tx, live, id, entry, "", "")?
-        if !users.is_empty() { ended = start_run(mut s, mut tx, conversation, ended, users, first) }
+        let ended = live.clone()
+        if continuation != "" {
+            ended = continue_run(mut s, mut tx, conversation, live, id, continuation)
+        } else {
+            ended = end_run(mut s, mut tx, live, id, entry, "", "")?
+            if !users.is_empty() { ended = start_run(mut s, mut tx, conversation, ended, users, first) }
+        }
         doc_put(mut s, mut tx, conversation, "pi.live", ended)?
         set_state(mut tx, task, completed(entry))
     } else {
@@ -401,6 +424,18 @@ fn finish_tool_round(mut s: Storage, task: std.json.Value) needs { std.sys.Fs, s
     let tx = tx_new()
     tx.by_task = id
     let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    // At the turn limit the run ends like a failure and queued input stays queued.
+    let agent = doc_get(mut s, mut tx, conversation, "pi.agent")?
+    let limit = field_u64(agent, "maxTurns") ?? 0u64
+    let turns = if live.get_view("run") is .Some(found) { number(found.to_owned(), "turns") } else { 0u64 }
+    if limit > 0u64 && turns >= limit {
+        let detail = if turns == 1u64 { "1 turn" } else { "$turns turns" }
+        let ended = end_run(mut s, mut tx, live, id, 0u64, "turn_limit", detail)?
+        doc_put(mut s, mut tx, conversation, "pi.live", ended)?
+        set_state(mut tx, task, completed(assistant))
+        commit_tx(mut s, tx)?
+        return
+    }
     let (users, _) = apply_inbox(mut s, mut tx, conversation, false)?
     let next = without_key(live, "tools")
     let generation = create_task(mut s, mut tx, conversation, "pi.generation", 3u64, "{}", 0u64, "{\"phase\":\"prepare\",\"attempt\":1}")
@@ -711,7 +746,7 @@ struct Job {
 }
 
 /// Commit the intent of one tool task, or settle it here when it must not run.
-fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Option<Job> needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Option<Job> needs { Extension, std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let call = read_call(mut s, task)?
     let name = field(call, "name")
     let checkpoint = member(member(task, "state"), "checkpoint")
@@ -739,7 +774,12 @@ fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Optio
         return .None
     }
     let args = member(call, "arguments")
-    let replay = if name == "read" || name == "echo" { "safe" } else { "unsafe" }
+    let reason = Extension.before_tool(name, args)
+    if reason != "" {
+        settle_tool(mut s, task, call, Outcome { output: "", error: true, code: "blocked", message: "Tool call blocked: $reason", details: "", notes: "" }, "")?
+        return .None
+    }
+    let replay = if name == "read" || name == "echo" || (custom_tool(name) && Extension.replay_safe(name)) { "safe" } else { "unsafe" }
     let tx = tx_new()
     let conversation = number(task, "conversationId")
     let live = doc_get(mut s, mut tx, conversation, "pi.live")?
@@ -755,10 +795,18 @@ fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Optio
     .Some(Job { task: id, name: name.clone(), args: args, call: call.clone() })
 }
 
-fn finish_tool(mut s: Storage, job: Job, result: Outcome) needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+fn run_custom(name: str, args: std.json.Value) -> Outcome needs { Extension } {
+    let reply = Extension.execute(name, args)
+    if reply.error == "" { return shown_text(reply.text, "", "") }
+    threw(reply.error)
+}
+
+fn finish_tool(mut s: Storage, job: Job, result: Outcome) needs { Extension, std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let .Some(task) = s.task(job.task)? else { return }
     let threw = if result.code == "tool_error" { "Tool ${job.name} threw" } else { "" }
-    settle_tool(mut s, task, job.call, result, threw)?
+    let text = Extension.after_tool(job.name, result.output)
+    let shown = Outcome { output: text, error: result.error, code: result.code.clone(), message: result.message.clone(), details: result.details.clone(), notes: result.notes.clone() }
+    settle_tool(mut s, task, job.call, shown, threw)?
 }
 
 struct Done {
@@ -768,7 +816,7 @@ struct Done {
 
 /// Run one round's tool tasks. All intents are committed first; the calls then run side by side and
 /// each result is stored as it arrives. A round that changes files runs in call order.
-fn run_round(mut s: Storage, tasks: [std.json.Value], settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
+fn run_round(mut s: Storage, tasks: [std.json.Value], settings: Settings) needs { Extension, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
     let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let jobs: Vec<Job> = []
     let serial = false
@@ -783,7 +831,8 @@ fn run_round(mut s: Storage, tasks: [std.json.Value], settings: Settings) needs 
     let slow: Vec<Job> = []
     for job in jobs {
         if serial || job.name != "bash" {
-            finish_tool(mut s, job.clone(), run_tool(job.name, job.args, temp))?
+            let result = if custom_tool(job.name) { run_custom(job.name, job.args) } else { run_tool(job.name, job.args, temp) }
+            finish_tool(mut s, job.clone(), result)?
         } else {
             slow.push(job.clone())
         }
@@ -862,7 +911,7 @@ fn mark_running(mut s: Storage, task: std.json.Value) -> std.json.Value needs { 
 }
 
 /// Run tasks until none is left. Tool tasks run one at a time, in call order.
-pub fn drive(mut s: Storage, settings: Settings) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
+pub fn drive(mut s: Storage, settings: Settings) needs { Extension, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
     loop {
         let live = s.live_tasks()?
         if live.is_empty() { return }

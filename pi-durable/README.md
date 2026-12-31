@@ -17,13 +17,17 @@ OPENAI_API_KEY=... ./bpd submit work.db "list the files here" --model gpt-4.1-mi
 
 Conversations and submissions (idempotent request IDs, follow-up and steer queueing), the generation and tool tasks (commands in one round run in parallel), forks, retry, crash recovery with a restart limit, abort between steps, reset, compaction (manual, threshold, background and overflow), document deltas, and the `read`, `bash`, `edit`, `write` tools.
 
-Checked against the original by running both on the same scripted model and comparing every stored record (times, model names, token usage and temporary file names ignored). 18 scenarios match: plain and multi-turn runs, failed and retried model calls, a kill during a tool, each side continuing the other's database, several and parallel tool calls, a failing command, reset, forks, manual, threshold, background and overflow compaction, queued input after a crash, the file tools including fuzzy edits and their errors, and truncated, missing and timed-out tool output.
+Checked against the original by running both on the same scripted model and comparing every stored record (times, model names, token usage and temporary file names ignored). 21 scenarios match: plain and multi-turn runs, failed and retried model calls, a kill during a tool, each side continuing the other's database, several and parallel tool calls, a failing command, reset, forks, manual, threshold, background and overflow compaction, queued input after a crash, the file tools including fuzzy edits and their errors, truncated, missing and timed-out tool output, a host extension (custom tool, prompt section, blocked call, continued run), abort with queued input, and the turn limit.
 
 It has not been run successfully against a live model: the only key to hand had no balance. The HTTP path was checked against a local stand-in server.
 
+## Extending
+
+Write one layer of the `Extension` service and provide it at your program's root. It can add tools and prompt sections, block a call, rewrite a result, and continue a run after an answer. `demo.blood` is a complete example (`--demo` turns it on).
+
 ## Missing
 
-- Extensions, hooks, the registry, and a library API beyond what the command line uses.
+- A registry of several extensions, wrappers, and the hooks around model requests and compaction.
 - Subagents and nested calls, parked tools, sleep and signals.
 - Codemode, tool search, images, watches and views, telemetry.
 - Streaming partial replies and deferred provider results.

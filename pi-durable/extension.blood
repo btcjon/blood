@@ -1,0 +1,34 @@
+//! What a host adds to the run loop. A host writes one layer of this service and provides it at its
+//! root; without one, only the built-in tools and `instructions` are used.
+
+pub struct ToolReply {
+    pub text: str,
+    /// Empty on success. Otherwise the diagnostic message of a failed call.
+    pub error: str,
+}
+
+pub service Extension default Extension.NoExtension {
+    /// A JSON array of tool declarations: `{"name", "description", "parameters"}`.
+    fn declarations() -> str
+    /// Whether an interrupted call of this tool may simply run again.
+    fn replay_safe(name: str) -> bool
+    fn execute(name: str, args: std.json.Value) -> ToolReply
+    /// A JSON array of prompt sections for a conversation: `{"key", "text"}`, in order.
+    fn sections(conversation: u64) -> str
+    /// A reason to block this call, or empty to let it run.
+    fn before_tool(name: str, args: std.json.Value) -> str
+    /// The text the model gets for a finished call.
+    fn after_tool(name: str, output: str) -> str
+    /// A further user message to continue the run after this answer, or empty.
+    fn on_yield(conversation: u64, answer: std.json.Value) -> str
+}
+
+pub layer Extension.NoExtension: Extension {
+    fn declarations() -> str { "[]" }
+    fn replay_safe(name: str) -> bool { false }
+    fn execute(name: str, args: std.json.Value) -> ToolReply { ToolReply { text: "", error: "Tool $name is not available" } }
+    fn sections(conversation: u64) -> str { "[]" }
+    fn before_tool(name: str, args: std.json.Value) -> str { "" }
+    fn after_tool(name: str, output: str) -> str { output.clone() }
+    fn on_yield(conversation: u64, answer: std.json.Value) -> str { "" }
+}

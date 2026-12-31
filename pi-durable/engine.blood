@@ -14,6 +14,8 @@ pub struct Settings {
     reserve_tokens: u64,
     keep_recent_tokens: u64,
     background_tokens: u64,
+    /// Tool rounds allowed in one run; 0 is no limit.
+    max_turns: u64,
 }
 
 /// One change set. Documents are stored as full values (`base`), which the format allows.
@@ -237,7 +239,8 @@ pub fn open_root(mut s: Storage, settings: Settings) needs { std.sys.Fs, std.sys
     for t in settings.tools {
         names = if names == "" { js(t) } else { "$names,${js(t)}" }
     }
-    let agent = "{\"model\":{\"provider\":${js(settings.provider)},\"modelId\":${js(settings.model)}},\"instructions\":${js(settings.instructions)},\"tools\":[$names]}"
+    let limit = if settings.max_turns == 0u64 { "" } else { ",\"maxTurns\":${settings.max_turns}" }
+    let agent = "{\"model\":{\"provider\":${js(settings.provider)},\"modelId\":${js(settings.model)}},\"instructions\":${js(settings.instructions)},\"tools\":[$names]$limit}"
     if s.conversation(1u64)?.is_none() {
         tx.records.push(Write.Conversation { record: parsed("{\"id\":1}") })
         let initial: Vec<(str, str)> = [
@@ -265,6 +268,21 @@ fn start_run(mut s: Storage, mut tx: Tx, conversation: u64, live: std.json.Value
         ids = if ids == "" { "$id" } else { "$ids,$id" }
     }
     set_key(without_key(live, "runFailure"), "run", parsed("{\"taskId\":$task,\"inputs\":[$ids],\"turns\":0,\"first\":$first}"))
+}
+
+/// Append a follow-on user message and hand the run to a new generation.
+pub fn continue_run(mut s: Storage, mut tx: Tx, conversation: u64, live: std.json.Value, task: u64, content: str) -> std.json.Value needs { std.sys.Clock } {
+    let _ = append_entry(mut s, mut tx, conversation, "pi.user", user_message(content), std.json.Value.Null, 0u64, false)
+    let next = create_task(mut s, mut tx, conversation, "pi.generation", 3u64, "{}", 0u64, "{\"phase\":\"prepare\",\"attempt\":1}")
+    let out = without_key(live, "generation")
+    if out.get_view("run") is .Some(found) {
+        let run = found.to_owned()
+        if num(run, "taskId") == task {
+            let handed = set_key(set_key(run, "taskId", std.json.Value.from_u64(next)), "turns", std.json.Value.from_u64(0u64))
+            out = set_key(out, "run", handed)
+        }
+    }
+    out
 }
 
 fn user_message(content: str) -> std.json.Value needs { std.sys.Clock } {

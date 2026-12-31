@@ -2,7 +2,7 @@
 namespace blood_pi_durable;
 
 fn usage() -> str {
-    "usage: blood-pi-durable <command> <db> [options]\n  submit <db> <text>   add input and run until idle\n  resume <db>          finish work left by a stopped process\n  abort  <db>          stop the current run\n  reset  <db> [text]   start the context over, with an optional handoff\n  compact <db>         summarize the older context\n  fork   <db> <entry>  branch a new conversation after an entry\n  show   <db>          print the transcript\noptions: --provider openai|scripted  --model ID  --instructions TEXT  --tools a,b  --request-id ID  --steer  --no-drive  --conversation N\n         --context-window N  --reserve-tokens N  --keep-recent N\nOPENAI_BASE_URL and OPENAI_API_KEY choose the endpoint.\n"
+    "usage: blood-pi-durable <command> <db> [options]\n  submit <db> <text>   add input and run until idle\n  resume <db>          finish work left by a stopped process\n  abort  <db>          stop the current run\n  reset  <db> [text]   start the context over, with an optional handoff\n  compact <db>         summarize the older context\n  fork   <db> <entry>  branch a new conversation after an entry\n  show   <db>          print the transcript\noptions: --provider openai|scripted  --model ID  --instructions TEXT  --tools a,b  --request-id ID  --steer  --no-drive  --conversation N  --demo  --max-turns N\n         --context-window N  --reserve-tokens N  --keep-recent N\nOPENAI_BASE_URL and OPENAI_API_KEY choose the endpoint.\n"
 }
 
 struct Args {
@@ -13,6 +13,7 @@ struct Args {
     steer: bool,
     conversation: u64,
     no_drive: bool,
+    demo: bool,
     settings: Settings,
 }
 
@@ -27,8 +28,10 @@ fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
     let request_id = ""
     let steer = false
     let conversation = 1u64
+    let max_turns = 0u64
     let background_tokens = 32768u64
     let no_drive = false
+    let demo = false
     let context_window = 128000u64
     let reserve_tokens = 16384u64
     let keep_recent_tokens = 20000u64
@@ -46,6 +49,11 @@ fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
             i += 1u64
             continue
         }
+        if a == "--demo" {
+            demo = true
+            i += 1u64
+            continue
+        }
         if a == "--steer" {
             steer = true
             i += 1u64
@@ -56,6 +64,7 @@ fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
             if a == "--model" { model = next.clone() }
             if a == "--instructions" { instructions = next.clone() }
             if a == "--request-id" { request_id = next.clone() }
+            if a == "--max-turns" { max_turns = count_arg(next, max_turns) }
             if a == "--conversation" { conversation = count_arg(next, conversation) }
             if a == "--background-tokens" { background_tokens = count_arg(next, background_tokens) }
             if a == "--context-window" { context_window = count_arg(next, context_window) }
@@ -83,7 +92,8 @@ fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
         steer,
         conversation,
         no_drive,
-        settings: Settings { provider, model, instructions, tools, restart_limit: 5u64, max_retries: 3u64, retry_base_ms: 2000u64, context_window, reserve_tokens, keep_recent_tokens, background_tokens },
+        demo,
+        settings: Settings { provider, model, instructions, tools, restart_limit: 5u64, max_retries: 3u64, retry_base_ms: 2000u64, context_window, reserve_tokens, keep_recent_tokens, background_tokens, max_turns },
     }
 }
 
@@ -109,7 +119,7 @@ fn transcript(mut s: Storage, conversation: u64) -> str needs { std.sys.Fs } fai
     out
 }
 
-fn execute(mut s: Storage, args: Args) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
+fn execute(mut s: Storage, args: Args) -> str needs { Extension, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
     if args.command == "show" { return transcript(mut s, args.conversation)? }
     if args.no_drive && args.command == "submit" {
         let _ = submit(mut s, args.conversation, args.text, args.request_id, args.steer)?
@@ -134,7 +144,7 @@ fn execute(mut s: Storage, args: Args) -> str needs { std.sys.Fs, std.sys.Proces
     transcript(mut s, args.conversation)?
 }
 
-fn run_command(args: Args) -> (u8, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+fn run_command(args: Args) -> (u8, str) needs { Extension, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     try {
         let s = Storage.open(args.path)?
         errdefer Storage.close(move s)
@@ -155,7 +165,11 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => () }
             return 2u8
         }
-        let (code, out) = run_command(args)
+        let (code, out) = if args.demo {
+            provide { Extension.Demo } { run_command(args) }
+        } else {
+            provide { Extension.NoExtension } { run_command(args) }
+        }
         std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => () }
         code
     }
