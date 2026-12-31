@@ -13,3 +13,22 @@ test "delta: set, delete, append, truncate, splice, move" {
         _ => assert(false),
     }
 }
+
+fn run_diff(before: str, after: str, replaced_run: bool) -> str fails { DeltaError, std.json.Bad } {
+    let old = std.json.Value.parse(before)?
+    let ops = list_of(diff_doc(old, std.json.Value.parse(after)?, replaced_run))
+    assert(same_json(apply_ops(old, ops)?, std.json.Value.parse(after)?))
+    ops.encode()
+}
+
+test "delta: ops between document values, as the original records them" {
+    try {
+        assert(run_diff("{\"run\":{\"taskId\":1,\"inputs\":[2]},\"tools\":[{\"taskId\":3,\"status\":\"pending\"}]}", "{\"run\":{\"taskId\":4,\"inputs\":[2,5]},\"tools\":[{\"taskId\":3,\"status\":\"running\"}]}", false)? == "[[\"s\",[\"run\",\"taskId\"],4],[\"p\",[\"run\",\"inputs\"],1,0,[5]],[\"s\",[\"tools\",0,\"status\"],\"running\"]]")
+        assert(run_diff("{\"run\":{\"taskId\":1},\"generation\":{\"attempt\":1}}", "{\"run\":{\"taskId\":2}}", true)? == "[[\"d\",[\"run\"]],[\"s\",[\"run\"],{\"taskId\":2}],[\"d\",[\"generation\"]]]")
+        assert(run_diff("{\"items\":[{\"id\":1},{\"id\":2}]}", "{\"items\":[{\"id\":1},{\"id\":3}]}", false)? == "[[\"p\",[\"items\"],1,1,[]],[\"p\",[\"items\"],1,0,[{\"id\":3}]]]")
+        let held = items_of(std.json.Value.parse("[[\"s\",[\"a\"],\"x\"],[\"s\",[\"b\"],1],[\"s\",[\"a\"],\"y\"]]")?)
+        assert(list_of(fold_ops(held)).encode() == "[[\"s\",[\"a\"],\"y\"],[\"s\",[\"b\"],1]]")
+    } catch {
+        _ => assert(false),
+    }
+}

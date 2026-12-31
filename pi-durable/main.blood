@@ -2,7 +2,7 @@
 namespace blood_pi_durable;
 
 fn usage() -> str {
-    "usage: blood-pi-durable <command> <db> [options]\n  submit <db> <text>   add input and run until idle\n  resume <db>          finish work left by a stopped process\n  abort  <db>          stop the current run\n  reset  <db> [text]   start the context over, with an optional handoff\n  compact <db>         summarize the older context\n  fork   <db> <entry>  branch a new conversation after an entry\n  show   <db>          print the transcript\noptions: --provider openai|scripted  --model ID  --instructions TEXT  --tools a,b  --request-id ID  --steer  --no-drive  --conversation N  --demo  --max-turns N\n         --context-window N  --reserve-tokens N  --keep-recent N\nOPENAI_BASE_URL and OPENAI_API_KEY choose the endpoint.\n"
+    "usage: blood-pi-durable <command> <db> [options]\n  submit <db> <text>   add input and run until idle\n  resume <db>          finish work left by a stopped process\n  abort  <db>          stop the current run\n  reset  <db> [text]   start the context over, with an optional handoff\n  compact <db>         summarize the older context\n  continue <db>        run again after a failed or stopped run\n  withdraw <db> <id>   drop a queued input\n  fork   <db> <entry>  branch a new conversation after an entry\n  show   <db>          print the transcript\noptions: --provider openai|anthropic|scripted  --model ID  --instructions TEXT  --tools a,b  --request-id ID  --steer  --no-drive  --conversation N  --demo  --max-turns N\n         --context-window N  --reserve-tokens N  --keep-recent N\nOPENAI_BASE_URL and OPENAI_API_KEY (or ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY) choose the endpoint.\n"
 }
 
 struct Args {
@@ -36,7 +36,7 @@ fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
     let reserve_tokens = 16384u64
     let keep_recent_tokens = 20000u64
     let provider = "openai"
-    let model = std.sys.Env.var_non_empty("BPD_MODEL") ?? "gpt-4.1-mini"
+    let model = std.sys.Env.var_non_empty("BPD_MODEL") ?? ""
     let instructions = ""
     let tools: Vec<str> = ["read", "bash", "edit", "write"]
     let i = 0u64
@@ -84,6 +84,7 @@ fn parse_args(args: [str]) -> Args needs { std.sys.Env } {
         positional += 1u64
         i += 1u64
     }
+    if model == "" { model = if provider == "anthropic" { "claude-opus-5-6" } else { "gpt-4.1-mini" } }
     Args {
         command,
         path,
@@ -133,12 +134,18 @@ fn execute(mut s: Storage, args: Args) -> str needs { Extension, std.sys.Fs, std
         abort(mut s, args.conversation)?
     } else if args.command == "reset" {
         reset(mut s, args.conversation, args.text)?
+    } else if args.command == "continue" {
+        let _ = continue_submit(mut s, args.conversation, args.request_id)?
     } else if args.command == "compact" {
         compact(mut s, args.conversation)?
     }
     if args.command == "fork" {
         let child = fork(mut s, args.conversation, count_arg(args.text, 0u64))?
         return "conversation $child\n"
+    }
+    if args.command == "withdraw" {
+        let result = abort_submission(mut s, args.conversation, count_arg(args.text, 0u64))?
+        return "$result\n"
     }
     drive(mut s, args.settings)?
     transcript(mut s, args.conversation)?
@@ -160,7 +167,7 @@ fn run_command(args: Args) -> (u8, str) needs { Extension, std.sys.Fs, std.sys.P
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = parse_args(std.os.args())
-        let known = args.command == "submit" || args.command == "resume" || args.command == "abort" || args.command == "reset" || args.command == "compact" || args.command == "show" || args.command == "fork"
+        let known = args.command == "submit" || args.command == "resume" || args.command == "abort" || args.command == "reset" || args.command == "compact" || args.command == "show" || args.command == "fork" || args.command == "continue" || args.command == "withdraw"
         if !known || args.path == "" {
             std.sys.Stdio.write_out(usage()) catch { std.sys.IoError { .. } => () }
             return 2u8

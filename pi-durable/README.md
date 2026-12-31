@@ -11,13 +11,15 @@ OPENAI_API_KEY=... ./bpd submit work.db "list the files here" --model gpt-4.1-mi
 ./bpd show work.db
 ```
 
+`--provider anthropic` calls the Anthropic Messages API with `ANTHROPIC_API_KEY` (endpoint `ANTHROPIC_BASE_URL`, default model `claude-opus-5-6`, `max_tokens` from `--reserve-tokens`).
+
 `OPENAI_BASE_URL` points it at any OpenAI-compatible endpoint. `--provider scripted --model replies.json` replays fixed replies for tests. The tools run with your own permissions and ask for no approval.
 
 ## Works
 
 Conversations and submissions (idempotent request IDs, follow-up and steer queueing), the generation and tool tasks (commands in one round run in parallel), forks, retry, crash recovery with a restart limit, abort between steps, reset, compaction (manual, threshold, background and overflow), document deltas, and the `read`, `bash`, `edit`, `write` tools.
 
-Checked against the original by running both on the same scripted model and comparing every stored record (times, model names, token usage and temporary file names ignored). 21 scenarios match: plain and multi-turn runs, failed and retried model calls, a kill during a tool, each side continuing the other's database, several and parallel tool calls, a failing command, reset, forks, manual, threshold, background and overflow compaction, queued input after a crash, the file tools including fuzzy edits and their errors, truncated, missing and timed-out tool output, a host extension (custom tool, prompt section, blocked call, continued run), abort with queued input, and the turn limit.
+Checked against the original by running both on the same scripted model and comparing every stored record (times, model names, token usage and temporary file names ignored). 23 scenarios match: plain and multi-turn runs, failed and retried model calls, a kill during a tool, each side continuing the other's database, several and parallel tool calls, a failing command, reset, forks, manual, threshold, background and overflow compaction, queued input after a crash, the file tools including fuzzy edits and their errors, truncated, missing and timed-out tool output, a host extension (custom tool, prompt section, blocked call, continued run), abort with queued input, withdrawing a queued input, the turn limit and continuing after it.
 
 It has not been run successfully against a live model: the only key to hand had no balance. The HTTP path was checked against a local stand-in server.
 
@@ -31,9 +33,10 @@ Write one layer of the `Extension` service and provide it at your program's root
 - Subagents and nested calls, parked tools, sleep and signals.
 - Codemode, tool search, images, watches and views, telemetry.
 - Streaming partial replies and deferred provider results.
-- Providers other than OpenAI-compatible chat completions.
+- Providers other than OpenAI-compatible chat completions and the Anthropic Messages API (which has no thinking replay, prompt caching or images).
 - Edit matching covers quotes, dashes, spaces and trailing space, not full Unicode NFKC.
-- Documents are written as full values rather than delta ops (either is read).
+- Delta ops are derived from the old and new values for the built-in documents only. Held progress changes are stored by the next commit that touches the document; the original also stores them after one second.
+- Tool output is not streamed into `pi.live`, so the original stores output ops that this port does not.
 - In-memory and JSONL storage.
 
 `PARITY_PLAN.md` has the status of all 144 upstream behaviours.

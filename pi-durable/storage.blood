@@ -10,6 +10,51 @@ pub enum StorageError {
 pub linear struct Storage {
     priv db: bsqlite.Database,
     next_id: u64,
+    /// Document changes of deferred commits, in memory until a commit reads or writes the document.
+    held: Vec<Held>,
+}
+
+pub struct Held {
+    id: u64,
+    value: std.json.Value,
+    ops: Vec<std.json.Value>,
+    /// Commits held; more than one folds the ops.
+    commits: u64,
+}
+
+pub fn Storage.held_value(s: Storage, id: u64) -> Option<std.json.Value> {
+    for h in s.held {
+        if h.id == id { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// Remove and return what is held for a document.
+pub fn Storage.take_held(mut s: Storage, id: u64) -> Option<Held> {
+    let out: Option<Held> = .None
+    let rest: Vec<Held> = []
+    for h in s.held {
+        if h.id == id { out = .Some(h.clone()) } else { rest.push(h.clone()) }
+    }
+    s.held = rest
+    out
+}
+
+pub fn Storage.hold(mut s: Storage, id: u64, value: std.json.Value, ops: Vec<std.json.Value>) {
+    let all: Vec<std.json.Value> = []
+    let commits = 1u64
+    if s.take_held(id) is .Some(before) {
+        for op in before.ops { all.push(op.clone()) }
+        commits += before.commits
+    }
+    for op in ops { all.push(op.clone()) }
+    s.held.push(Held { id: id, value: value.clone(), ops: all, commits: commits })
+}
+
+pub fn Storage.held_ids(s: Storage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for h in s.held { out.push(h.id) }
+    out
 }
 
 /// One change inside an atomic batch. Record values are the JSON the tables store.
@@ -186,7 +231,7 @@ pub fn Storage.open(path: str) -> Storage needs { std.sys.Fs } fails { StorageEr
     migrate(mut db)?
     let next = first(mut db, "SELECT next_id FROM durable_metadata WHERE singleton = 1", [])? ?? "2"
     let next_id = parse_id(next)?
-    Storage { db: db, next_id: next_id }
+    Storage { db: db, next_id: next_id, held: [] }
 }
 
 pub fn Storage.close(move s: Storage) needs { std.sys.Fs } {

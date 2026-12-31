@@ -18,7 +18,7 @@ pub struct Settings {
     max_turns: u64,
 }
 
-/// One change set. Documents are stored as full values (`base`), which the format allows.
+/// One change set. A changed document is stored as delta ops, or as a base where its kind says so.
 pub struct Tx {
     /// The task committing, stamped on the entries it appends.
     by_task: u64,
@@ -35,6 +35,14 @@ pub struct Doc {
     value: std.json.Value,
     fresh: bool,
     dirty: bool,
+    /// The value as loaded; the ops are taken against it.
+    before: std.json.Value,
+    /// `pi.live.run` was removed and set again.
+    new_run: bool,
+}
+
+fn new_doc(id: u64, conversation: u64, kind: str, value: std.json.Value) -> Doc {
+    Doc { id: id, conversation: conversation, kind: kind.clone(), value: value.clone(), fresh: true, dirty: true, before: std.json.Value.Null, new_run: false }
 }
 
 pub fn now_ms() -> u64 needs { std.sys.Clock } {
@@ -86,7 +94,8 @@ fn doc_index(mut s: Storage, mut tx: Tx, conversation: u64, kind: str) -> u64 ne
     let address = parsed("{\"kind\":${js(kind)},\"scope\":{\"kind\":\"conversation\",\"conversationId\":$conversation}}")
     let .Some(id) = s.find_document(address)? else { fail StorageError.Refused { message: "conversation $conversation has no $kind document" } }
     let .Some(found) = s.document(id, .None)? else { fail StorageError.Refused { message: "document $id cannot be read" } }
-    tx.docs.push(Doc { id: id, conversation: conversation, kind: kind.clone(), value: found.value.clone(), fresh: false, dirty: false })
+    let value = s.held_value(id) ?? found.value.clone()
+    tx.docs.push(Doc { id: id, conversation: conversation, kind: kind.clone(), value: value.clone(), fresh: false, dirty: false, before: value.clone(), new_run: false })
     tx.docs.len() - 1u64
 }
 
@@ -101,24 +110,96 @@ pub fn doc_put(mut s: Storage, mut tx: Tx, conversation: u64, kind: str, value: 
     tx.docs[i].dirty = true
 }
 
+/// Say that this transaction removed `pi.live.run` and set a new one.
+pub fn mark_new_run(mut s: Storage, mut tx: Tx, conversation: u64) needs { std.sys.Fs } fails { StorageError } {
+    let i = doc_index(mut s, mut tx, conversation, "pi.live")?
+    tx.docs[i].new_run = true
+}
+
+fn doc_version(kind: str) -> u64 { if kind == "pi.live" { 3u64 } else { 1u64 } }
+
+/// Each built-in document's `checkpointWhen`: whether this change stores a base instead of its ops.
+fn checkpoint_when(kind: str, value: std.json.Value) -> bool {
+    if kind == "pi.inbox" { return items_of(member(value, "items")).is_empty() }
+    if kind != "pi.live" { return true }
+    if value.get_view("generation").is_some() { return false }
+    for list in ["tools", "nestedTools"] {
+        for slot in items_of(member(value, list)) {
+            if text_of(slot, "status") == "running" { return false }
+        }
+    }
+    true
+}
+
+fn doc_ops(d: Doc) -> Vec<std.json.Value> {
+    if d.fresh || !d.dirty { return [] }
+    diff_doc(d.before, d.value, d.new_run)
+}
+
+/// Hold the document changes of a progress commit in memory (`PROGRESS_COMMIT`). They are stored
+/// by the next commit with writes that reads or writes the document.
+// The original also stores them after one second; a blocking model or tool call cannot here.
+pub fn commit_deferred(mut s: Storage, tx: Tx) {
+    for d in tx.docs {
+        let ops = doc_ops(d)
+        if !ops.is_empty() { s.hold(d.id, d.value, ops) }
+    }
+}
+
 pub fn commit_tx(mut s: Storage, tx: Tx) needs { std.sys.Fs } fails { StorageError } {
     let writes: Vec<Write> = []
     for w in tx.records { writes.push(w.clone()) }
     for r in tx.submissions { writes.push(Write.Submission { record: r.clone() }) }
     for r in tx.tasks { writes.push(Write.Task { record: r.clone() }) }
+    let changed = false
     for d in tx.docs {
-        let content = Content { base: true, version: if d.kind == "pi.live" { 3u64 } else { 1u64 }, data: d.value.clone() }
+        if d.fresh || !doc_ops(d).is_empty() { changed = true }
+    }
+    // A commit that only reads stores nothing, held changes included.
+    if writes.is_empty() && !changed { return }
+    for d in tx.docs {
+        let version = doc_version(d.kind)
         if d.fresh {
             let history = if d.kind == "pi.agent" { "\"history\":\"rewindable\",\"fork\":\"asOf\"" } else { "\"history\":\"latest\",\"fork\":\"initial\"" }
             let record = parsed("{\"id\":${d.id},\"kind\":${js(d.kind)},\"scope\":{\"kind\":\"conversation\",\"conversationId\":${d.conversation}},$history}")
-            writes.push(Write.DocCreate { record: record, content: content })
-        } else if d.dirty {
-            writes.push(Write.DocChange { id: d.id, content: content })
+            writes.push(Write.DocCreate { record: record, content: Content { base: true, version: version, data: d.value.clone() } })
+            continue
+        }
+        let own = doc_ops(d)
+        let base = !own.is_empty() && checkpoint_when(d.kind, d.value)
+        let ops: Vec<std.json.Value> = []
+        if s.take_held(d.id) is .Some(held) {
+            for op in held.ops { ops.push(op.clone()) }
+            for op in own { ops.push(op.clone()) }
+            ops = fold_ops(ops)
+        } else {
+            for op in own { ops.push(op.clone()) }
+        }
+        if ops.is_empty() { continue }
+        // Past these limits the original stores the value instead of the ops.
+        let whole = base || ops.len() > 4096u64
+        let data = if whole { d.value.clone() } else { list_of(ops) }
+        writes.push(Write.DocChange { id: d.id, content: Content { base: whole, version: version, data: data } })
+    }
+    write_batch(mut s, move writes)?
+}
+
+/// Store whatever is still held, as closing a session does.
+pub fn flush_held(mut s: Storage) needs { std.sys.Fs } fails { StorageError } {
+    let writes: Vec<Write> = []
+    for id in s.held_ids() {
+        if s.take_held(id) is .Some(held) {
+            // Only `pi.live` changes are deferred.
+            writes.push(Write.DocChange { id: id, content: Content { base: false, version: doc_version("pi.live"), data: list_of(fold_ops(held.ops)) } })
         }
     }
     if writes.is_empty() { return }
+    write_batch(mut s, move writes)?
+}
+
+fn write_batch(mut s: Storage, move writes: Vec<Write>) needs { std.sys.Fs } fails { StorageError } {
     let batches: Vec<Vec<Write>> = []
-    batches.push(writes)
+    batches.push(move writes)
     let done = s.commit(batches)?
     if let_refused(done.refused) != "" { fail StorageError.Refused { message: let_refused(done.refused) } }
 }
@@ -248,12 +329,16 @@ pub fn open_root(mut s: Storage, settings: Settings) needs { std.sys.Fs, std.sys
             ("pi.inbox", "{\"items\":[]}"),
             ("pi.usage", "{\"models\":{},\"tools\":{}}"),
             ("pi.provider", "{\"sessionId\":${js(session_id())}}"),
-            ("pi.agent", agent.clone()),
+            ("pi.agent", "{\"model\":{\"provider\":${js(settings.provider)},\"modelId\":${js(settings.model)}},\"instructions\":${js(settings.instructions)}}"),
         ]
         for (kind, value) in initial {
-            tx.docs.push(Doc { id: s.mint_id(), conversation: 1u64, kind: kind.clone(), value: parsed(value), fresh: true, dirty: true })
+            tx.docs.push(new_doc(s.mint_id(), 1u64, kind, parsed(value)))
         }
-    } else {
+        // Creating the root and configuring it are two commits, as in the original.
+        commit_tx(mut s, tx)?
+        tx = tx_new()
+    }
+    {
         let current = doc_get(mut s, mut tx, 1u64, "pi.agent")?
         let next = parsed(agent)
         if current.encode() != next.encode() { doc_put(mut s, mut tx, 1u64, "pi.agent", next)? }
@@ -261,7 +346,8 @@ pub fn open_root(mut s: Storage, settings: Settings) needs { std.sys.Fs, std.sys
     commit_tx(mut s, tx)?
 }
 
-fn start_run(mut s: Storage, mut tx: Tx, conversation: u64, live: std.json.Value, inputs: [u64], first: u64) -> std.json.Value {
+fn start_run(mut s: Storage, mut tx: Tx, conversation: u64, live: std.json.Value, inputs: [u64], first: u64) -> std.json.Value needs { std.sys.Fs } fails { StorageError } {
+    mark_new_run(mut s, mut tx, conversation)?
     let task = create_task(mut s, mut tx, conversation, "pi.generation", 3u64, "{}", 0u64, "{\"phase\":\"prepare\",\"attempt\":1}")
     let ids = ""
     for id in inputs {
@@ -312,10 +398,56 @@ pub fn submit(mut s: Storage, conversation: u64, content: str, request_id: str, 
     let entry = append_entry(mut s, mut tx, conversation, "pi.user", user_message(content), std.json.Value.Null, 0u64, false)
     let id = s.mint_id()
     put_submission(mut tx, parsed("{$fields,\"status\":\"placed\",\"entry\":$entry,\"id\":$id}"))
-    let started = start_run(mut s, mut tx, conversation, live, [id], entry)
+    let started = start_run(mut s, mut tx, conversation, live, [id], entry)?
     doc_put(mut s, mut tx, conversation, "pi.live", started)?
     commit_tx(mut s, tx)?
     id
+}
+
+/// Run again on the history as it stands, after a failed run. Never queued.
+pub fn continue_submit(mut s: Storage, conversation: u64, request_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { StorageError } {
+    if request_id != "" {
+        if s.submission_by_request(conversation, request_id)? is .Some(existing) { return num(existing, "id") }
+    }
+    let tx = tx_new()
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    if live.get_view("run").is_some() { fail StorageError.Refused { message: "Conversation $conversation is busy" } }
+    let request = if request_id == "" { "" } else { "\"requestId\":${js(request_id)}," }
+    let id = s.mint_id()
+    put_submission(mut tx, parsed("{\"conversationId\":$conversation,$request\"type\":\"continue\",\"status\":\"placed\",\"id\":$id}"))
+    // Input a failed run left queued is placed first and joins this run.
+    let (users, first) = apply_inbox(mut s, mut tx, conversation, true)?
+    if live.get_view("runFailure") is .Some(failure) {
+        if failure.to_owned().get_view("first").is_some() { first = num(failure.to_owned(), "first") }
+    }
+    users.push(id)
+    let task = create_task(mut s, mut tx, conversation, "pi.generation", 3u64, "{}", 0u64, "{\"phase\":\"prepare\",\"attempt\":1}")
+    let ids = ""
+    for u in users { ids = if ids == "" { "$u" } else { "$ids,$u" } }
+    let start = if first == 0u64 { "" } else { ",\"first\":$first" }
+    let run = parsed("{\"taskId\":$task,\"inputs\":[$ids],\"turns\":0$start}")
+    doc_put(mut s, mut tx, conversation, "pi.live", set_key(without_key(live, "runFailure"), "run", run))?
+    commit_tx(mut s, tx)?
+    id
+}
+
+/// Withdraw a queued submission: `aborted`, `already_placed`, `settled` or `not_found`.
+pub fn abort_submission(mut s: Storage, conversation: u64, id: u64) -> str needs { std.sys.Fs } fails { StorageError } {
+    let .Some(record) = s.submission(id)? else { return "not_found" }
+    if num(record, "conversationId") != conversation { return "not_found" }
+    let status = text_of(record, "status")
+    if status == "placed" { return "already_placed" }
+    if status != "queued" { return "settled" }
+    let tx = tx_new()
+    let inbox = doc_get(mut s, mut tx, conversation, "pi.inbox")?
+    let kept: Vec<std.json.Value> = []
+    for item in items_of(member(inbox, "items")) {
+        if num(item, "id") != id { kept.push(item.clone()) }
+    }
+    doc_put(mut s, mut tx, conversation, "pi.inbox", set_key(inbox, "items", list_of(kept)))?
+    put_submission(mut tx, set_key(set_key(record, "status", std.json.Value.Str { value: "unanswered" }), "reason", std.json.Value.Str { value: "aborted" }))
+    commit_tx(mut s, tx)?
+    "aborted"
 }
 
 /// Place queued items at a boundary: every queued write, then one steer input, and at a final
@@ -545,7 +677,7 @@ pub fn fork(mut s: Storage, parent: u64, at: u64) -> u64 needs { std.sys.Fs, std
         ("pi.provider", "{\"sessionId\":${js(session_id())}}"),
     ]
     for (kind, value) in initial {
-        tx.docs.push(Doc { id: s.mint_id(), conversation: child, kind: kind.clone(), value: parsed(value), fresh: true, dirty: true })
+        tx.docs.push(new_doc(s.mint_id(), child, kind, parsed(value)))
     }
     commit_tx(mut s, tx)?
     child

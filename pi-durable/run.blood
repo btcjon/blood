@@ -275,7 +275,7 @@ pub fn step_generation(mut s: Storage, task: std.json.Value, settings: Settings)
         let tx = tx_new()
         let live = doc_get(mut s, mut tx, conversation, "pi.live")?
         doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "generation", parsed("{\"attempt\":$attempt}")))?
-        commit_tx(mut s, tx)?
+        commit_deferred(mut s, tx)
         let view = context_view(mut s, conversation, number(checkpoint, "cutoff"))?
         let answered = if settings.provider == "scripted" { answered_count(mut s)? } else { 0u64 }
         let message = call_model(settings, view, answered)
@@ -389,7 +389,7 @@ fn classify(mut s: Storage, task: std.json.Value, attempt: u64, message: std.jso
             ended = continue_run(mut s, mut tx, conversation, live, id, continuation)
         } else {
             ended = end_run(mut s, mut tx, live, id, entry, "", "")?
-            if !users.is_empty() { ended = start_run(mut s, mut tx, conversation, ended, users, first) }
+            if !users.is_empty() { ended = start_run(mut s, mut tx, conversation, ended, users, first)? }
         }
         doc_put(mut s, mut tx, conversation, "pi.live", ended)?
         set_state(mut tx, task, completed(entry))
@@ -745,6 +745,17 @@ struct Job {
     call: std.json.Value,
 }
 
+/// Mark a tool call's slot `running` in `pi.live`.
+fn show_running(mut s: Storage, mut tx: Tx, conversation: u64, id: u64) needs { std.sys.Fs } fails { StorageError } {
+    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
+    let .Some(found) = live.get_view("tools") else { return }
+    let slots = items_of(found.to_owned())
+    for i in 0u64..slots.len() {
+        if number(slots[i], "taskId") == id { slots[i] = set_key(slots[i], "status", str_value("running")) }
+    }
+    doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "tools", list_of(slots)))?
+}
+
 /// Commit the intent of one tool task, or settle it here when it must not run.
 fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Option<Job> needs { Extension, std.sys.Fs, std.sys.Clock } fails { StorageError } {
     let call = read_call(mut s, task)?
@@ -759,6 +770,10 @@ fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Optio
     }
     if field(checkpoint, "phase") != "call" {
         if field(checkpoint, "replay") == "safe" {
+            // Show the slot running again: the deferred commit that did may have been lost.
+            let tx = tx_new()
+            show_running(mut s, mut tx, number(task, "conversationId"), id)?
+            commit_tx(mut s, tx)?
             return .Some(Job { task: id, name: name.clone(), args: member(checkpoint, "arguments"), call: call.clone() })
         }
         let message = "Tool $name was interrupted and may have partially run"
@@ -780,16 +795,10 @@ fn begin_tool(mut s: Storage, task: std.json.Value, settings: Settings) -> Optio
         return .None
     }
     let replay = if name == "read" || name == "echo" || (custom_tool(name) && Extension.replay_safe(name)) { "safe" } else { "unsafe" }
+    let progress = tx_new()
+    show_running(mut s, mut progress, number(task, "conversationId"), id)?
+    commit_deferred(mut s, progress)
     let tx = tx_new()
-    let conversation = number(task, "conversationId")
-    let live = doc_get(mut s, mut tx, conversation, "pi.live")?
-    if live.get_view("tools") is .Some(found) {
-        let slots = items_of(found.to_owned())
-        for i in 0u64..slots.len() {
-            if number(slots[i], "taskId") == id { slots[i] = set_key(slots[i], "status", str_value("running")) }
-        }
-        doc_put(mut s, mut tx, conversation, "pi.live", set_key(live, "tools", list_of(slots)))?
-    }
     set_state(mut tx, task, "{\"status\":\"running\",\"checkpoint\":{\"phase\":\"execute\",\"arguments\":${args.encode()},\"replay\":${js(replay)}}}")
     commit_tx(mut s, tx)?
     .Some(Job { task: id, name: name.clone(), args: args, call: call.clone() })
@@ -820,7 +829,16 @@ fn run_round(mut s: Storage, tasks: [std.json.Value], settings: Settings) needs 
     let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let jobs: Vec<Job> = []
     let serial = false
+    // Calls the model was not offered settle at once. Begin them last, so their commit also stores
+    // the other slots' `running` marks, as in the original.
+    let ordered: Vec<std.json.Value> = []
     for task in tasks {
+        if !field_bool(member(task, "input"), "unoffered") { ordered.push(task.clone()) }
+    }
+    for task in tasks {
+        if field_bool(member(task, "input"), "unoffered") { ordered.push(task.clone()) }
+    }
+    for task in ordered {
         if begin_tool(mut s, task.clone(), settings)? is .Some(job) {
             if job.name == "write" || job.name == "edit" { serial = true }
             jobs.push(job)
@@ -914,7 +932,10 @@ fn mark_running(mut s: Storage, task: std.json.Value) -> std.json.Value needs { 
 pub fn drive(mut s: Storage, settings: Settings) needs { Extension, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } fails { StorageError } {
     loop {
         let live = s.live_tasks()?
-        if live.is_empty() { return }
+        if live.is_empty() {
+            flush_held(mut s)?
+            return
+        }
         let ordered: Vec<std.json.Value> = []
         for task in live {
             if field_bool(member(task, "input"), "unoffered") { ordered.push(task.clone()) }

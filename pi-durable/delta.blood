@@ -162,3 +162,214 @@ fn edit_array(node: std.json.Value, op: std.json.Value, name: str) -> std.json.V
     }
     list_of(out)
 }
+
+/// Deep equality; object key order does not count.
+pub fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            if !b.is_object() || b.len() != keys.len() { return false }
+            for i in 0u64..keys.len() {
+                if b.get_view(keys[i]).is_none() { return false }
+                if !same_json(values[i].clone(), member(b, keys[i])) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            let .List { items: other } = b else { return false }
+            if items.len() != other.len() { return false }
+            for i in 0u64..items.len() {
+                if !same_json(items[i].clone(), other[i].clone()) { return false }
+            }
+            true
+        },
+        _ => a.encode() == b.encode(),
+    }
+}
+
+// The original records ops from the mutations of a draft (chord/delta tracker.js). Here they are
+// derived from the two values, following how the built-in documents mutate them: an object is
+// assigned whole, except the root, `run` and array elements, which are changed in place; arrays
+// only lose items and gain them at the end. Strings are set: no built-in document here grows one.
+
+struct Op {
+    depth: u64,
+    op: std.json.Value,
+}
+
+/// The ops that turn `before` into `after`, both objects. `replaced_run` says `run` was removed
+/// and set again, which the original records as a delete and a set.
+pub fn diff_doc(before: std.json.Value, after: std.json.Value, replaced_run: bool) -> Vec<std.json.Value> {
+    let found: Vec<Op> = []
+    let path: Vec<std.json.Value> = []
+    diff_object(mut found, before, after, path, replaced_run)
+    // The original emits shallower containers first.
+    let deepest = 0u64
+    for f in found { deepest = std.num.max(deepest, f.depth) }
+    let out: Vec<std.json.Value> = []
+    for depth in 0u64..(deepest + 1u64) {
+        for f in found {
+            if f.depth == depth { out.push(f.op.clone()) }
+        }
+    }
+    out
+}
+
+fn step(path: Vec<std.json.Value>, last: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for p in path { out.push(p.clone()) }
+    out.push(last.clone())
+    out
+}
+
+fn op_of(name: str, path: Vec<std.json.Value>, rest: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    parts.push(std.json.Value.Str { value: name.clone() })
+    parts.push(list_of(path))
+    for r in rest { parts.push(r.clone()) }
+    list_of(parts)
+}
+
+fn key_step(path: Vec<std.json.Value>, key: str) -> Vec<std.json.Value> {
+    step(path, std.json.Value.Str { value: key.clone() })
+}
+
+fn is_list(v: std.json.Value) -> bool {
+    match v {
+        .List { items: _ } => true,
+        _ => false,
+    }
+}
+
+fn diff_object(mut found: Vec<Op>, before: std.json.Value, after: std.json.Value, path: Vec<std.json.Value>, replaced_run: bool) {
+    let .Object { keys, values } = after else { return }
+    let .Object { keys: old_keys, values: _ } = before else { return }
+    let depth = path.len()
+    let readded = replaced_run && depth == 0u64 && before.get_view("run").is_some() && after.get_view("run").is_some()
+    if readded { found.push(Op { depth: depth, op: op_of("d", key_step(path, "run"), []) }) }
+    for i in 0u64..keys.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if before.get_view(key).is_some() && !(readded && key == "run") {
+            let old = member(before, key)
+            if same_json(old, value) { continue }
+            if is_list(old) && is_list(value) {
+                diff_list(mut found, old, value, key_step(path, key))
+                continue
+            }
+            if depth == 0u64 && key == "run" && old.is_object() && value.is_object() {
+                diff_object(mut found, old, value, key_step(path, key), false)
+                continue
+            }
+        }
+        let rest: Vec<std.json.Value> = []
+        rest.push(value)
+        found.push(Op { depth: depth, op: op_of("s", key_step(path, key), rest) })
+    }
+    for i in 0u64..old_keys.len() {
+        let key = old_keys[i].clone()
+        if after.get_view(key).is_none() {
+            found.push(Op { depth: depth, op: op_of("d", key_step(path, key), []) })
+        }
+    }
+}
+
+/// What makes two array elements the same element: a submission or task ID, else the value.
+fn identity(item: std.json.Value) -> str {
+    if field_u64(item, "id") is .Some(id) { return "i$id" }
+    if field_u64(item, "taskId") is .Some(id) { return "t$id" }
+    item.encode()
+}
+
+fn diff_list(mut found: Vec<Op>, before: std.json.Value, after: std.json.Value, path: Vec<std.json.Value>) {
+    let old = items_of(before)
+    let new = items_of(after)
+    let depth = path.len()
+    let kept = Set.new<str>()
+    for item in new { let _ = kept.insert(identity(item)) }
+    let had = Set.new<str>()
+    for item in old { let _ = had.insert(identity(item)) }
+    // Removed runs, from the end backwards.
+    let end = old.len()
+    while end > 0u64 {
+        if kept.contains(identity(old[end - 1u64])) {
+            end -= 1u64
+            continue
+        }
+        let start = end - 1u64
+        while start > 0u64 && !kept.contains(identity(old[start - 1u64])) { start -= 1u64 }
+        let rest: Vec<std.json.Value> = []
+        rest.push(std.json.Value.from_u64(start))
+        rest.push(std.json.Value.from_u64(end - start))
+        rest.push(parsed("[]"))
+        found.push(Op { depth: depth, op: op_of("p", path, rest) })
+        end = start
+    }
+    // Inserted runs, at their place in the new array.
+    let i = 0u64
+    while i < new.len() {
+        if had.contains(identity(new[i])) {
+            i += 1u64
+            continue
+        }
+        let start = i
+        let items: Vec<std.json.Value> = []
+        while i < new.len() && !had.contains(identity(new[i])) {
+            items.push(new[i].clone())
+            i += 1u64
+        }
+        let rest: Vec<std.json.Value> = []
+        rest.push(std.json.Value.from_u64(start))
+        rest.push(std.json.Value.from_u64(0u64))
+        rest.push(list_of(items))
+        found.push(Op { depth: depth, op: op_of("p", path, rest) })
+    }
+    // Elements changed in place.
+    for n in 0u64..new.len() {
+        for o in old {
+            if identity(o) == identity(new[n]) && !same_json(o, new[n]) {
+                diff_object(mut found, o, new[n], step(path, std.json.Value.from_u64(n)), false)
+            }
+        }
+    }
+}
+
+/// Join the op batches of several commits (chord/delta pending.js): a later primitive `set` takes
+/// the place of an earlier one on the same path. Only the ops `diff_doc` emits are handled.
+pub fn fold_ops(ops: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    // Path and position of the sets that a later one may replace.
+    let paths: Vec<str> = []
+    let at: Vec<u64> = []
+    for op in ops {
+        let value = member_at(op, 2u64)
+        if field_at(op, 0u64) != "s" || value.is_object() || is_list(value) {
+            paths = []
+            at = []
+            out.push(op.clone())
+            continue
+        }
+        let path = member_at(op, 1u64).encode()
+        let merged = false
+        for i in 0u64..paths.len() {
+            if paths[i] == path {
+                out[at[i]] = op.clone()
+                merged = true
+            }
+        }
+        if !merged {
+            paths.push(path)
+            at.push(out.len())
+            out.push(op.clone())
+        }
+    }
+    out
+}
+
+fn member_at(v: std.json.Value, i: u64) -> std.json.Value {
+    let .Some(found) = v.at_view(i) else { return std.json.Value.Null }
+    found.to_owned()
+}
+
+fn field_at(v: std.json.Value, i: u64) -> str {
+    member_at(v, i).as_str() ?? ""
+}

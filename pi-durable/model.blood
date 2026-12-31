@@ -1,4 +1,5 @@
-// Model calls: a scripted model for tests, and any OpenAI-compatible chat completions endpoint.
+// Model calls: a scripted model for tests, any OpenAI-compatible chat completions endpoint, and
+// the Anthropic Messages API (stop reasons and error messages as pi-ai names them).
 namespace blood_pi_durable;
 
 fn str_of(v: std.json.Value, key: str) -> str { field_str(v, key) ?? "" }
@@ -10,7 +11,8 @@ fn zero_usage() -> str {
 
 fn assistant(settings: Settings, content: str, usage: str, stop: str, error: str) -> std.json.Value needs { std.sys.Clock } {
     let extra = if error == "" { "" } else { ",\"errorMessage\":${js(error)}" }
-    parsed("{\"role\":\"assistant\",\"content\":$content,\"api\":${js(settings.provider)},\"provider\":${js(settings.provider)},\"model\":${js(settings.model)},\"usage\":$usage,\"stopReason\":${js(stop)},\"timestamp\":${now_ms()},\"thinkingLevel\":\"off\"$extra}")
+    let api = if settings.provider == "anthropic" { "anthropic-messages" } else { settings.provider.clone() }
+    parsed("{\"role\":\"assistant\",\"content\":$content,\"api\":${js(api)},\"provider\":${js(settings.provider)},\"model\":${js(settings.model)},\"usage\":$usage,\"stopReason\":${js(stop)},\"timestamp\":${now_ms()},\"thinkingLevel\":\"off\"$extra}")
 }
 
 /// With provider `scripted`, the model ID names a JSON array of replies `{content, stopReason?, errorMessage?}`;
@@ -36,9 +38,7 @@ fn text_blocks(content: std.json.Value) -> str {
     out
 }
 
-/// The request body in OpenAI chat completions form.
-pub fn request_body(settings: Settings, view: View) -> str {
-    let messages: Vec<std.json.Value> = []
+fn system_text(view: View) -> str {
     let system = ""
     if view.sections is .Object { values, .. } {
         for i in 0u64..values.len() {
@@ -47,6 +47,13 @@ pub fn request_body(settings: Settings, view: View) -> str {
             system = if system == "" { part.clone() } else { "$system\n\n$part" }
         }
     }
+    system
+}
+
+/// The request body in OpenAI chat completions form.
+pub fn request_body(settings: Settings, view: View) -> str {
+    let messages: Vec<std.json.Value> = []
+    let system = system_text(view)
     if system != "" { messages.push(parsed("{\"role\":\"system\",\"content\":${js(system)}}")) }
     for m in view.messages {
         let role = str_of(m, "role")
@@ -122,10 +129,154 @@ fn private_file(text: str) -> str needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-/// POST with curl. The URL and key go through a private config file, never the process list.
-fn post(url: str, key: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+/// Text blocks of a message as Messages API content, leaving out blank ones.
+fn anthropic_texts(content: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if content.as_str() is .Some(s) {
+        if s.trim() != "" { out.push(parsed("{\"type\":\"text\",\"text\":${js(s)}}")) }
+        return out
+    }
+    for block in items_of(content) {
+        let text = str_of(block, "text")
+        if str_of(block, "type") == "text" && text.trim() != "" { out.push(parsed("{\"type\":\"text\",\"text\":${js(text)}}")) }
+    }
+    out
+}
+
+/// Tool call IDs from other providers, made to fit `^[a-zA-Z0-9_-]{1,64}$`.
+fn tool_id(id: str) -> str {
+    let out = ""
+    let kept = 0u64
+    for c in id.chars() {
+        if kept == 64u64 { break }
+        let ok = (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 45u32 || c == 95u32
+        out.push_byte(if ok { c.to_u8() } else { 95u8 })
+        kept += 1u64
+    }
+    out
+}
+
+fn role_message(role: str, content: Vec<std.json.Value>) -> std.json.Value {
+    parsed("{\"role\":${js(role)},\"content\":${list_of(content).encode()}}")
+}
+
+/// The request body in Anthropic Messages API form. Stored thinking is not sent back.
+pub fn anthropic_body(settings: Settings, view: View) -> str {
+    let messages: Vec<std.json.Value> = []
+    // Consecutive tool results share one user message.
+    let results: Vec<std.json.Value> = []
+    for m in view.messages {
+        let role = str_of(m, "role")
+        if role == "toolResult" {
+            let said: Vec<str> = []
+            for block in items_of(member(m, "content")) {
+                if str_of(block, "type") == "text" { said.push(str_of(block, "text")) }
+            }
+            let text = ""
+            for i in 0u64..said.len() {
+                if i > 0u64 { text.push("\n") }
+                text.push(said[i])
+            }
+            results.push(parsed("{\"type\":\"tool_result\",\"tool_use_id\":${js(tool_id(str_of(m, "toolCallId")))},\"content\":${js(text)},\"is_error\":${field_bool(m, "isError")}}"))
+            continue
+        }
+        if role != "user" && role != "assistant" { continue }
+        let blocks: Vec<std.json.Value> = []
+        if role == "user" {
+            blocks = anthropic_texts(member(m, "content"))
+        } else {
+            for block in items_of(member(m, "content")) {
+                if str_of(block, "type") == "toolCall" {
+                    let args = member(block, "arguments")
+                    let input = if args.is_object() { args.encode() } else { "{}" }
+                    blocks.push(parsed("{\"type\":\"tool_use\",\"id\":${js(tool_id(str_of(block, "id")))},\"name\":${js(str_of(block, "name"))},\"input\":$input}"))
+                } else if str_of(block, "type") == "text" && str_of(block, "text").trim() != "" {
+                    blocks.push(parsed("{\"type\":\"text\",\"text\":${js(str_of(block, "text"))}}"))
+                }
+            }
+        }
+        if blocks.is_empty() { continue }
+        if !results.is_empty() {
+            messages.push(role_message("user", results.clone()))
+            results = []
+        }
+        messages.push(role_message(role, blocks))
+    }
+    if !results.is_empty() { messages.push(role_message("user", results)) }
+    // The API requires max_tokens: the room kept free for the reply.
+    let max_tokens = std.num.max(settings.reserve_tokens, 1u64)
+    let body = parsed("{\"model\":${js(settings.model)},\"max_tokens\":$max_tokens,\"messages\":${list_of(messages).encode()}}")
+    let system = system_text(view)
+    if system != "" { body = set_key(body, "system", std.json.Value.Str { value: system }) }
+    let tools: Vec<std.json.Value> = []
+    for t in view.tools {
+        let given = member(t, "parameters")
+        let schema = parsed("{\"type\":\"object\",\"properties\":{},\"required\":[]}")
+        for key in ["properties", "required", "additionalProperties", "$$defs", "definitions"] {
+            if given.get_view(key).is_some() { schema = set_key(schema, key, member(given, key)) }
+        }
+        tools.push(parsed("{\"name\":${js(str_of(t, "name"))},\"description\":${js(str_of(t, "description"))},\"input_schema\":${schema.encode()}}"))
+    }
+    if !tools.is_empty() { body = set_key(body, "tools", list_of(tools)) }
+    body.encode()
+}
+
+/// The reply of a Messages API call as a pi assistant message. `status` is the HTTP status, or 0
+/// when there was no response and `text` says why.
+pub fn parse_anthropic(settings: Settings, status: u64, text: str) -> std.json.Value needs { std.sys.Clock } {
+    if status == 0u64 { return assistant(settings, "[]", zero_usage(), "error", text.clone()) }
+    let doc = parsed(text)
+    if status < 200u64 || status > 299u64 {
+        let detail = if doc.is_object() { doc.encode() } else { text.trim().clone() }
+        let shown = if detail == "" { "$status status code (no body)" } else { "$status $detail" }
+        return assistant(settings, "[]", zero_usage(), "error", shown)
+    }
+    let content: Vec<std.json.Value> = []
+    for block in items_of(member(doc, "content")) {
+        let kind = str_of(block, "type")
+        if kind == "text" {
+            content.push(parsed("{\"type\":\"text\",\"text\":${js(str_of(block, "text"))}}"))
+        } else if kind == "tool_use" {
+            let input = member(block, "input")
+            let object = if input.is_object() { input.encode() } else { "{}" }
+            content.push(parsed("{\"type\":\"toolCall\",\"id\":${js(str_of(block, "id"))},\"name\":${js(str_of(block, "name"))},\"arguments\":$object}"))
+        }
+    }
+    let reason = str_of(doc, "stop_reason")
+    let stop = "stop"
+    let error = ""
+    if reason == "max_tokens" {
+        stop = "length"
+    } else if reason == "tool_use" {
+        stop = "toolUse"
+    } else if reason == "refusal" {
+        stop = "error"
+        let why = str_of(member(doc, "stop_details"), "explanation")
+        error = if why == "" { "The model refused to complete the request" } else { why }
+    } else if reason == "sensitive" {
+        stop = "error"
+        error = "Provider stopped with: sensitive"
+    } else if reason == "" {
+        stop = "error"
+        error = "Anthropic stream ended without a stop reason"
+    } else if reason != "end_turn" && reason != "pause_turn" && reason != "stop_sequence" {
+        stop = "error"
+        error = "Unhandled stop reason: $reason"
+    }
+    let spent = member(doc, "usage")
+    let input = count(spent, "input_tokens")
+    let output = count(spent, "output_tokens")
+    let read = count(spent, "cache_read_input_tokens")
+    let written = count(spent, "cache_creation_input_tokens")
+    let usage = "{\"input\":$input,\"output\":$output,\"cacheRead\":$read,\"cacheWrite\":$written,\"totalTokens\":${input + output + read + written},\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}"
+    assistant(settings, list_of(content).encode(), usage, stop, error)
+}
+
+/// POST with curl, giving the HTTP status and body, or status 0 and why there was none. The URL and
+/// headers (with the key) go through a private config file, never the process list.
+fn post(url: str, headers: [str], body: str) -> (u64, str) needs { std.sys.Fs, std.sys.Process } {
     let config = "url = ${quoted(url)}\nheader = \"Content-Type: application/json\"\n"
-    if key != "" { config.push("header = ${quoted("Authorization: Bearer $key")}\n") }
+    for header in headers { config.push("header = ${quoted(header)}\n") }
     let config_file = private_file(config)
     let body_file = private_file(body)
     defer {
@@ -134,22 +285,46 @@ fn post(url: str, key: str, body: str) -> str needs { std.sys.Fs, std.sys.Proces
         }
     }
     let cmd = std.sys.command("curl")
-    for a in ["-sS", "--connect-timeout", "30", "--max-time", "600", "-X", "POST", "-K"] { std.sys.arg(mut cmd, a) }
+    for a in ["-sS", "--connect-timeout", "30", "--max-time", "600", "-X", "POST", "-w", "\n%{http_code}", "-K"] { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, config_file)
     std.sys.arg(mut cmd, "--data-binary")
     std.sys.arg(mut cmd, "@$body_file")
     try {
         let done = std.sys.Process.run_status(cmd)?
-        if done.status is .Code(0) { return done.stdout.clone() }
-        return "{\"error\":{\"message\":\"connection failed\"}}"
+        if done.status is .Code(28) { return (0u64, "Request timed out.") }
+        if !(done.status is .Code(0)) { return (0u64, "Connection error.") }
+        // The last line is the status that `-w` added.
+        let lines: Vec<str> = []
+        for line in done.stdout.split("\n") { lines.push(line.clone()) }
+        let text = ""
+        for i in 0u64..(lines.len() - 1u64) {
+            if i > 0u64 { text.push("\n") }
+            text.push(lines[i])
+        }
+        let status = 0u64
+        try { status = std.num.parse_u64(lines[lines.len() - 1u64])? } catch { _ => {} }
+        return (status, text)
     } catch {
-        _ => return "{\"error\":{\"message\":\"cannot start curl\"}}",
+        _ => return (0u64, "cannot start curl"),
     }
 }
 
 pub fn call_model(settings: Settings, view: View, answered: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     if settings.provider == "scripted" { return scripted(settings, answered) }
+    if settings.provider == "anthropic" {
+        let base = std.sys.Env.var_non_empty("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com"
+        let key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? ""
+        let headers: Vec<str> = ["anthropic-version: 2023-06-01"]
+        if key != "" { headers.push("x-api-key: $key") }
+        let (status, text) = post("$base/v1/messages", headers, anthropic_body(settings, view))
+        return parse_anthropic(settings, status, text)
+    }
     let base = std.sys.Env.var_non_empty("OPENAI_BASE_URL") ?? "https://api.openai.com/v1"
     let key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? ""
-    parse_reply(settings, post("$base/chat/completions", key, request_body(settings, view)))
+    let headers: Vec<str> = []
+    if key != "" { headers.push("Authorization: Bearer $key") }
+    let (status, text) = post("$base/chat/completions", headers, request_body(settings, view))
+    // A status of 0 means no response; keep the message this provider has always given.
+    let reply = if status != 0u64 { text } else { "{\"error\":{\"message\":\"connection failed\"}}" }
+    parse_reply(settings, reply)
 }

@@ -6,7 +6,7 @@ Read in full: types, session, harness, SQLite storage. Read in part: chord delta
 
 Paths are relative to the upstream `dist/`. `chord/` means chord `dist/`. Size: S (under a day of work, relative), M, L.
 
-Status as of 2026-12-31: 11 done, 52 partial, 81 not started. "partial" means the common path works but some rules in the row are missing or untested.
+Status as of 2026-12-31: 12 done, 58 partial, 74 not started. "partial" means the common path works but some rules in the row are missing or untested.
 
 ## 1. Feature checklist
 
@@ -59,11 +59,11 @@ Status as of 2026-12-31: 11 done, 52 partial, 81 not started. "partial" means th
 | 28 | Document tokens: kind, scope, history, fork, initial, migrate, checkpointWhen; keyed families | documents.js | definition errors, initial value | M | todo |
 | 29 | Address = (kind, scope, owner, key); at most one live incarnation; create is always a base | session/transaction.js, commit.js | refusals | S | todo |
 | 30 | Delta ops `r s d a t p m`: apply without mutating the input; array `d` splices | chord/delta/apply-immutable-trusted.js | apply results on shared vectors | M | partial |
-| 31 | Op recording/diff: what a change produces (append for string growth, splice, trim, reorder) | chord/delta/{tracker,diff}.js | stored delta JSON | L | todo |
-| 32 | Pending ops merge (`a`+`a`, `s` replaces, `r` drops earlier); more than 10000 ops becomes one base | chord/delta/pending.js | op list length and kind | S | todo |
-| 33 | Base vs delta: `checkpointWhen(value, ops, deltasSinceBase)`; unchanged doc writes nothing | session/transaction.js | revision kinds | M | todo |
+| 31 | Op recording/diff: what a change produces (append for string growth, splice, trim, reorder) | chord/delta/{tracker,diff}.js | stored delta JSON | L | partial |
+| 32 | Pending ops merge (`a`+`a`, `s` replaces, `r` drops earlier); more than 10000 ops becomes one base | chord/delta/pending.js | op list length and kind | S | partial |
+| 33 | Base vs delta: `checkpointWhen(value, ops, deltasSinceBase)`; unchanged doc writes nothing | session/transaction.js | revision kinds | M | partial |
 | 34 | Version migration on load; upgrade stores a base even with no ops; delta must match previous version | session/transaction.js, commit.js | revision rows | M | todo |
-| 35 | Current-only docs (not conversation scope, or history "latest"): a new base deletes older revisions; retire deletes all | storage/sqlite/commit.js | `document_revisions` rows | S | todo |
+| 35 | Current-only docs (not conversation scope, or history "latest"): a new base deletes older revisions; retire deletes all | storage/sqlite/commit.js | `document_revisions` rows | S | partial |
 | 36 | Materialize: newest base at or before the point, then deltas ascending; as-of read of current-only is a request error | storage/sqlite/storage.js | values as of a seq | M | partial |
 | 37 | Retired-incarnation lookup: newest by `created_at`; alive rule `created<=at<retired` | storage/sqlite/storage.js | find results | S | todo |
 | 38 | `document.copy` writes a base from the source's pre-batch state; same kind/key/history/fork; source unchanged in that batch | storage/sqlite/{storage,commit}.js | copied revision | S | partial |
@@ -114,7 +114,7 @@ Status as of 2026-12-31: 11 done, 52 partial, 81 not started. "partial" means th
 | 68 | Display-only write (no model, head, edits) appends at once even when busy, unless a reset is queued | harness/submissions.js | entry order | S | todo |
 | 69 | Busy: queue or ConversationBusy; idle with whenIdle reject: ConversationIdle; idle with queued items: queue, then run the final boundary | harness/submissions.js | errors, `pi.inbox` | M | partial |
 | 70 | Boundary: writes first, then user items, each in ID order; steer all or first; followUp only at final boundary or with queued reset; stale-head write is unanswered "stale" | harness/inbox.js | entry order, reasons | L | partial |
-| 71 | Abort submission: aborted, already_placed, settled, not_found | harness/submissions.js | result | S | todo |
+| 71 | Abort submission: aborted, already_placed, settled, not_found | harness/submissions.js | result | S | done |
 | 72 | notify: signal `pi.submission-settled` delivered in the settling commit | harness/submissions.js, signals.js | task wake | S | todo |
 
 ### H. Generation
@@ -132,7 +132,7 @@ Status as of 2026-12-31: 11 done, 52 partial, 81 not started. "partial" means th
 | 81 | maxTurns gives turn_limit; queued reset at post-tools boundary ends run "reset" | harness/generation.js | runFailure | S | done |
 | 82 | afterRun tasks hold the run; inputs settle done first | harness/{generation,live}.js | settle order | M | todo |
 | 83 | Run failure recorded in `pi.live`; `continue` reruns it and keeps failure info | harness/{generation,live}.js | runFailure, compactionFailure | M | partial |
-| 84 | Provider session ID (uuidv7) per conversation; stream options | harness/provider.js | request params | S | todo |
+| 84 | Provider session ID (uuidv7) per conversation; stream options | harness/provider.js | request params | S | partial |
 | 85 | `pi.live` v3 doc: run, generation, tool slots, nested, compactions; base when no generation and nothing running; migration from older versions | harness/live.js | doc values and revisions | M | partial |
 
 ### I. Tools, parking, subagents
@@ -160,7 +160,7 @@ Status as of 2026-12-31: 11 done, 52 partial, 81 not started. "partial" means th
 | 99 | Hook chains per task type in extension order; throw reports `extension_error` | harness/{registry-reader,generation,tool,compaction}.js | call order | M | partial |
 | 100 | Wrappers apply in order; throwing or renaming wrapper drops the target | harness/agent.js | tool list | S | todo |
 | 101 | Agent resolution: extension list add/remove, unknown skipped, later name wins, tools filter order, callers, modelTools add (deferred, load order) | harness/agent.js | resolved agent | M | partial |
-| 102 | `pi.agent` settings and configure (model, thinking, instructions, cwd, maxTurns, compaction); layered over harness settings | harness/{agent,harness}.js | doc revisions | M | todo |
+| 102 | `pi.agent` settings and configure (model, thinking, instructions, cwd, maxTurns, compaction); layered over harness settings | harness/{agent,harness}.js | doc revisions | M | partial |
 | 103 | Host errors reported with fixed kinds (storage_failed, task_faulted, task_interrupted, and others) | harness/harness.js, types.d.ts | report list | S | todo |
 
 ### K. Prompt sections
