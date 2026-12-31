@@ -15,3 +15,5 @@ Experimental rewrites of coding-agent tools in the Blood language (toolchain 0.0
 Each folder has its own build and tests.
 
 **Unofficial.** Not affiliated with or endorsed by Anthropic, OpenAI, xAI, Google, T3 Tools or the pi authors. Product names are their owners' trademarks and are used only to say what each project works with.
+
+MIT licensed. Third-party notices are in `NOTICE.md`.
