@@ -1,0 +1,15 @@
+# Blood release maintenance
+
+The Linux systemd timer runs every six hours in UTC. It checks the latest stable anomalyco/blood release and the public main branch, tracks the upstream Craft project, verifies release assets against their GitHub SHA-256 digests and installs new releases alongside the older ones. The service runs without GitHub write access or an AI account. It tests and builds Linux candidates and records results in /var/lib/blood-conversions/status.json. Unchanged passing packages can reuse the previous result within a release. Failed builds retry daily. REA Craft and T3 use macOS frameworks and run on the Mac.
+
+The macOS LaunchAgent runs at login and every six hours while logged in. It checks the stable release directly and can read the server report over SSH. The Mac is the sole publisher. It checks public and local source independently, runs the compiler's dependency update and rewrite steps in temporary clones, tests and builds each conversion and pushes passing public changes by group. It leaves concurrent work alone. The untracked AGY prototype stays local. Pi Durable is built without starting any service. New REA starters inherit the workspace pin. The Mac keeps the previous installed files and versioned build directories under ~/Library/Application Support/BloodMaintenance. Running processes are left alone.
+
+## Resources and recovery
+
+Normal polling, migrations, testing and builds use no model. After a failing migration the Mac can call Codex CLI with ChatGPT authentication in a workspace-write sandbox, limited to 25 minutes per invocation. The repair budget allows two attempts per conversion per release at least five hours apart, then at most one per week for a continuing failure. Local and public copies share the budget. An attempt can use multiple model calls. No API key is passed. The publisher rechecks the candidate before pushing. It retries on the next scheduled run and logs failures in errors.log and mac.json. A logged-out Mac, unavailable credentials, incompatible compiler, missing native tool or unresolved source conflict can delay promotion.
+
+For a rollback, stop the publisher while restoring the desired files from rollback/ and the corresponding source revision from Git. The current/ and previous/ links identify staged binaries. Changing a link alone does not replace a running or installed app. Use Git revert to roll back public source. Preserve local work before merging. Old toolchains and builds consume disk until removed.
+
+## Installation
+
+Use Python 3.12+, Git, curl, Clang, and the matching platform release (Linux x86_64 or Apple silicon). Install the Linux service and timer into /etc/systemd/system and blood.py into /usr/local/lib/blood-conversions, then enable the timer. On the Mac, run python3 maintenance/install-mac.py with optional BLOOD_CHECK_HOST set to a configured SSH alias. The Mac requires a working GitHub push identity, Node, npm, Chrome, Apple developer tools, and existing project checkouts under ~/Projects. The scheduled scripts are installed copies. Redeploy them after maintenance code changes.

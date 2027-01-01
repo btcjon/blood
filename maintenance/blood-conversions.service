@@ -1,0 +1,21 @@
+[Unit]
+Description=Check Blood releases and build compatible conversions
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=blood-conversions
+ExecPaths=/var/lib/blood-conversions
+WorkingDirectory=/var/lib/blood-conversions
+Environment=HOME=/var/lib/blood-conversions BLOOD_MAINT_HOME=/var/lib/blood-conversions GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 -u /usr/local/lib/blood-conversions/blood.py linux
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+Nice=10
+CPUQuota=400%
+MemoryMax=8G
+TasksMax=512
+TimeoutStartSec=3h

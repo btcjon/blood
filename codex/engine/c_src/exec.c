@@ -9,7 +9,11 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <pty.h>
+#else
 #include <util.h>
+#endif
 
 static char **bx_split(const uint8_t *flat, uint64_t len, char **copy_out) {
     size_t n = 0;
