@@ -2,7 +2,7 @@ Package {
     name: "blood_engine"
     version: "0.1.0"
     entry: "main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     ffi: Ffi {
         symbols: ["bm_*", "bx_*"]
         common: Link { c_sources: ["c_src/mcp_proc.c", "c_src/exec.c"] }
@@ -14,7 +14,7 @@ Package {
         Dep { name: "toml", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

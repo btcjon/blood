@@ -450,7 +450,7 @@ fn make_base_state(
     }
 }
 
-fn load_or_init(snapshot_path: str, db_path: str) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, SmBridge } {
+fn load_or_init(snapshot_path: str, db_path: str) -> AppState needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process, SmBridge } {
     let home = match std.sys.Env.var("HOME") {
         .Some(h) => h
         .None => "."
@@ -1151,7 +1151,7 @@ fn export_conversion_handoff(mut s: AppState) needs { std.sys.Fs } {
     }
 }
 
-fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, SmBridge } {
+fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, SmBridge } {
     match move msg {
         Msg.SelectTab(tab) => {
             s.active_tab = tab
@@ -1780,13 +1780,13 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn step_widget(mut st: AppState, move m: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, SmBridge } {
+priv fn step_widget(mut st: AppState, move m: Msg) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, SmBridge } {
     let cmds = ui.Cmds<Msg>.new()
     on(mut st, move m, mut cmds)
 }
 
 test "desktop end-to-end user workflow: tabs, export/import, inspect gate, capture error, visual pixel diff, upstream report, quit" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, SmBridge } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, SmBridge } {
         let sh = ui.FakeShell {}
         let _hw = ui.Window.headless(.Dark)
         let _ = sh
@@ -1938,7 +1938,8 @@ test "desktop end-to-end user workflow: tabs, export/import, inspect gate, captu
         std.sys.write_text("temp-upstream.json", upstream.save_state_json(up))?
         step_widget(mut state, Msg.SetUpstreamStatePath("temp-upstream.json"))
         step_widget(mut state, Msg.UpstreamRefresh)
-        assert state.upstream_state.repos.len() == 2
+        assert state.upstream_state.repos.len() == 3
+        assert state.upstream_state.repos[2].repo == "forgoneops/blood-craft-anything"
 
         // 6. Clean quit stops polling
         step_widget(mut state, Msg.Quit)
@@ -1948,7 +1949,7 @@ test "desktop end-to-end user workflow: tabs, export/import, inspect gate, captu
 }
 
 test "conversion discovery state" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, SmBridge } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, SmBridge } {
         let state = load_or_init("conv-test.json", "conv-test.sqlite")
         step_widget(mut state, Msg.SelectTab(ActiveTab.Conversion))
         step_widget(mut state, Msg.DiscoverConversionSources)

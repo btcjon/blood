@@ -912,7 +912,7 @@ pub fn run_cli_handoff(
                 }
                 let stxt = std.text.trim(sbuf.into_str_lossy())
                 if !stxt.is_empty() {
-                    pre_status = stxt
+                    pre_status = stxt.clone()
                     let banner = "Current auth status: ${pre_status}
 "
                     let bb = std.text.into_bytes(banner)

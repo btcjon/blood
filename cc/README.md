@@ -1,6 +1,6 @@
 # blood-cc
 
-An independent terminal frontend written in **Blood (`0.0.26`)** using `pkg/tui` and `pkg/http`, compatible with the official Claude Code CLI (`2.1.358`) and the Anthropic Messages API.
+An independent terminal frontend written in **Blood (`0.0.30`)** using `pkg/tui` and `pkg/http`, compatible with the official Claude Code CLI (`2.1.358`) and the Anthropic Messages API.
 
 ## Compliance & Authentication
 
@@ -168,7 +168,7 @@ Running any row below bare (or with `open`) immediately launches a clearly label
 ## Build & Test
 
 ```bash
-BLOOD=/Users/you/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood
+BLOOD=/Users/you/Projects/ruddir-blood/lab/toolchains/blood-0.0.30/blood
 cd /opt/blood/cc
 
 $BLOOD check --all-errors --offline

@@ -1,10 +1,10 @@
 Package {
     name: "mcp"
-    caps: [.Fs, .Stdio, .Clock, .Process]
+    caps: [.Random, .Fs, .Stdio, .Clock, .Process]
     deps: [
         Dep { name: "core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "formats", source: .Path { path: "../formats" }, caps: [] }
-        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Random, .Fs, .Clock, .Stdio] }
     ]
     test_deps: [Dep { name: "image", source: .Blood }]
 }

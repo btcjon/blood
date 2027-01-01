@@ -6,7 +6,7 @@ pub struct Idiom { pub pattern: str, pub hint: str }
 /// The compiler: `REA_BLOOD`, else the toolchain that the lab keeps, else the one on PATH.
 pub fn blood_path() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("REA_BLOOD") is .Some(p) { return p }
-    let lab = "${std.sys.Env.var("HOME") ?? ""}/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood"
+    let lab = "${std.sys.Env.var("HOME") ?? ""}/Projects/ruddir-blood/lab/toolchains/blood-0.0.30/blood"
     if std.sys.Fs.exists(lab) ?? false { lab } else { "blood" }
 }
 

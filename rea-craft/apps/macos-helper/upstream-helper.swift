@@ -23,6 +23,11 @@ let trackedRepos: [TrackedRepo] = [
         webURL: "https://github.com/storytold/craft-anything",
         commitsURL: "\(apiBase)/repos/storytold/craft-anything/commits?per_page=15"
     ),
+    TrackedRepo(
+        repo: "forgoneops/blood-craft-anything",
+        webURL: "https://github.com/forgoneops/blood-craft-anything",
+        commitsURL: "\(apiBase)/repos/forgoneops/blood-craft-anything/commits?per_page=15"
+    ),
 ]
 
 struct RepoState: Codable {

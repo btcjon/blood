@@ -1,4 +1,7 @@
 [
+  {"match": "Grant needs a field", "hint": "Declare the grant source matching the dependency, for example source: .Blood. Check the dependency path and run blood pkg update."},
+  {"match": "needs `std.sys.Random`", "hint": "SQLite opens now require Random. Propagate the requirement and declare the capability on the relevant package and dependency edges."},
+  {"match": "needs `std.os.Libc`", "hint": "Raw descriptor conversion requires std.os.Libc. Forward it through the caller from the host provider."},
   {"match": "no method `.as_bytes`", "hint": "`str` has no as_bytes. Use std.bytes.of_str(s) or index with s.byte(i)."},
   {"match": "no method `.to_str` on `str`", "hint": "A str slice is already a str; use .clone() to own it."},
   {"match": "moved_read_param", "hint": "A plain parameter is only borrowed. Clone it, or declare `move x: T` and pass `move x`."},

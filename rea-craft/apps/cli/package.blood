@@ -1,12 +1,12 @@
 Package {
     name: "cli"
     entry: "cli.main"
-    caps: [.Fs, .Stdio, .Env, .Clock, .Process]
+    caps: [.Random, .Fs, .Stdio, .Env, .Clock, .Process]
     deps: [
         Dep { name: "core", source: .Path { path: "../../pkg/core" }, caps: [] }
         Dep { name: "formats", source: .Path { path: "../../pkg/formats" }, caps: [] }
-        Dep { name: "store", source: .Path { path: "../../pkg/store" }, caps: [.Fs, .Clock, .Stdio] }
-        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [.Fs, .Stdio, .Clock, .Process] }
+        Dep { name: "store", source: .Path { path: "../../pkg/store" }, caps: [.Random, .Fs, .Clock, .Stdio] }
+        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [.Random, .Fs, .Stdio, .Clock, .Process] }
         Dep { name: "port", source: .Path { path: "../../pkg/port" }, caps: [.Fs, .Process, .Clock, .Env, .Stdio], allow_ffi: true }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "conversion", source: .Path { path: "../../pkg/conversion" }, caps: [] }

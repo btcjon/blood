@@ -1,14 +1,14 @@
 Package {
     name: "desktop"
     entry: "desktop.main"
-    caps: [.Fs, .Stdio, .Env, .Clock, .Process]
+    caps: [.Random, .Fs, .Stdio, .Env, .Clock, .Process]
     deps: [
         Dep { name: "core", source: .Path { path: "../../pkg/core" }, caps: [] }
         Dep { name: "formats", source: .Path { path: "../../pkg/formats" }, caps: [] }
-        Dep { name: "store", source: .Path { path: "../../pkg/store" }, caps: [.Fs, .Clock, .Stdio] }
+        Dep { name: "store", source: .Path { path: "../../pkg/store" }, caps: [.Random, .Fs, .Clock, .Stdio] }
         Dep { name: "upstream", source: .Path { path: "../../pkg/upstream" }, caps: [.Fs, .Clock] }
         Dep { name: "conversion", source: .Path { path: "../../pkg/conversion" }, caps: [.Fs] }
-        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [.Fs, .Stdio, .Clock, .Process] }
+        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [.Random, .Fs, .Stdio, .Clock, .Process] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]

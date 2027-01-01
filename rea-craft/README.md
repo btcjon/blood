@@ -4,7 +4,7 @@ Use the Mac workbench to inspect files and collect evidence. The CLI also genera
 
 ## Build on macOS
 
-Use Blood 0.0.26, Node 22 or later with npm, and Google Chrome for browser replay. Run these commands inside the REA Craft directory.
+Use Blood 0.0.30, Node 22 or later with npm, and Google Chrome for browser replay. Run these commands inside the REA Craft directory.
 
 ```sh
 npm ci --prefix tools/port --ignore-scripts

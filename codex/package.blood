@@ -2,7 +2,7 @@ Package {
     name: "blood_codex"
     version: "0.2.0"
     entry: "main"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     ffi: Ffi {
         symbols: [
             "bc_spawn",
@@ -28,8 +28,8 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

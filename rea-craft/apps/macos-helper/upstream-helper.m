@@ -152,6 +152,11 @@ static NSArray<NSDictionary *> *trackedRepos(void) {
             @"web_url": [webBase stringByAppendingString:@"/storytold/craft-anything"],
             @"commits_base_url": [apiBase stringByAppendingString:@"/repos/storytold/craft-anything/commits"],
         },
+        @{
+            @"repo": @"forgoneops/blood-craft-anything",
+            @"web_url": [webBase stringByAppendingString:@"/forgoneops/blood-craft-anything"],
+            @"commits_base_url": [apiBase stringByAppendingString:@"/repos/forgoneops/blood-craft-anything/commits"],
+        },
     ];
 }
 
@@ -226,6 +231,13 @@ static NSMutableDictionary *loadState(NSString *seedPath) {
         id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
         if ([obj isKindOfClass:[NSMutableDictionary class]]) {
             st = (NSMutableDictionary *)obj;
+        }
+    }
+    // Existing installations retain their cursors when another repository is added.
+    NSMutableArray *rows = st[@"repos"];
+    for (NSDictionary *entry in defaultState()[@"repos"]) {
+        if (![[rows valueForKey:@"repo"] containsObject:entry[@"repo"]]) {
+            [rows addObject:[entry mutableCopy]];
         }
     }
     seedFromWatchIfNeeded(st, seedPath);

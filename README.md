@@ -1,6 +1,6 @@
 # blood
 
-Experimental rewrites of coding-agent tools in the Blood language (toolchain 0.0.26). Work in progress: parity with the originals varies and is not guaranteed.
+Experimental rewrites of coding-agent tools in the Blood language (toolchain 0.0.30). Work in progress: parity with the originals varies and is not guaranteed.
 
 | Folder | Rewrite of, or client for |
 |---|---|

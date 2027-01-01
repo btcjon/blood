@@ -1,6 +1,6 @@
 # blood-t3
 
-An **unofficial**, independent Blood (`0.0.26`) rewrite of the architecture behind T3 Code (`pingdotgg/t3code`, MIT-licensed). Not affiliated with or endorsed by T3 Tools, Inc.
+An **unofficial**, independent Blood (`0.0.30`) rewrite of the architecture behind T3 Code (`pingdotgg/t3code`, MIT-licensed). Not affiliated with or endorsed by T3 Tools, Inc.
 
 ## Status: NOT done, about 40% (2026-12-31)
 

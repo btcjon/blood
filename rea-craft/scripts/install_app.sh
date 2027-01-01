@@ -3,7 +3,7 @@
 # dist/ is left alone: the weekly upstream agent runs from there.
 set -eu
 cd "$(dirname "$0")/.."
-BLOOD=${BLOOD:-$HOME/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood}
+BLOOD=${BLOOD:-$HOME/Projects/ruddir-blood/lab/toolchains/blood-0.0.30/blood}
 DEST="/Applications/Blood REA Craft.app"
 work=$(mktemp -d)
 app="$work/Blood REA Craft.app"

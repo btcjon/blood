@@ -110,6 +110,15 @@ pub fn default_state() -> UpstreamState {
                 last_status: "pending",
                 last_error: "",
             },
+            RepoState {
+                repo: "forgoneops/blood-craft-anything",
+                web_url: "https://github.com/forgoneops/blood-craft-anything",
+                head_sha: "",
+                checked_at: "",
+                checked_epoch: 0u64,
+                last_status: "pending",
+                last_error: "",
+            },
         ],
         candidates: [],
     }
@@ -380,7 +389,7 @@ test "upstream seven-day due logic" {
     assert next_check_epoch(base, base) == base + SEVEN_DAYS_SECS
 }
 
-test "upstream stable cursors, two sources, filtering, dedupe, and partial failure" {
+test "upstream stable cursors, three sources, filtering, dedupe, and partial failure" {
     let st = default_state()
     seed_cursor(mut st, REPO_REA, "ecf9411a867f8360f162fd909caee0c0b4104a00", "2026-12-30T12:10:26Z")
     seed_cursor(mut st, REPO_CRAFT, "6862b13236a1d76e51caa44f3ee2aae00bc0d15f", "2026-12-30T12:10:26Z")

@@ -1,9 +1,9 @@
 Package {
     name: "store"
-    caps: [.Fs, .Clock, .Stdio]
+    caps: [.Random, .Fs, .Clock, .Stdio]
     deps: [
         Dep { name: "core", source: .Path { path: "../core" }, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Random, .Clock, .Fs, .Stdio] }
     ]
 }

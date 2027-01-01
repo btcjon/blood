@@ -1,6 +1,6 @@
 # blood-codex
 
-An independent **Blood (`v0.0.26`)** CLI and interactive TUI client built on the **official, documented OpenAI Codex interfaces** ([Codex as a platform](https://developers.openai.com/blog/codex-as-a-platform)):
+An independent **Blood (`v0.0.30`)** CLI and interactive TUI client built on the **official, documented OpenAI Codex interfaces** ([Codex as a platform](https://developers.openai.com/blog/codex-as-a-platform)):
 
 - **Interactive TUI & bidirectional mode (`--mode tui`, `--mode app-server`)**: launches the installed official `codex app-server --listen stdio://` over newline-delimited JSON-RPC (omitting `"jsonrpc":"2.0"` per the app-server protocol) and opts into `capabilities.experimentalApi: true` during `initialize` so experimental documented methods such as `turn/start.collaborationMode` are available.
 - **Headless mode (`--mode exec`, default when `--prompt` is given)**: invokes the installed official `codex exec --json` and renders structured JSONL events.
@@ -61,7 +61,7 @@ Requires the official `codex` CLI installed and signed in (e.g., via `codex logi
 ## Build, Unit Tests & Acceptance Suite
 
 ```bash
-BLOOD=/Users/you/Projects/ruddir-blood/lab/toolchains/blood-0.0.26/blood
+BLOOD=/Users/you/Projects/ruddir-blood/lab/toolchains/blood-0.0.30/blood
 
 # Typecheck, ownership check, unit tests, and native build
 BLOOD_TOOLCHAIN=local "$BLOOD" check

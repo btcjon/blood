@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
@@ -139,15 +140,18 @@ export function scaffold(input, out) {
     }
   }
   code += '\npub fn main() -> u8 { 1u8 }\n'
+  const manifest = readFileSync(new URL('../../workspace.blood', import.meta.url), 'utf8')
+  const version = manifest.match(/^\s*toolchain:\s*"(\d+\.\d+\.\d+)"/m)?.[1]
+  if (!version) throw Error('Missing tested Blood toolchain version')
   fs.mkdirSync(out)
   fs.mkdirSync(path.join(out, 'src'))
   const write = (name, body) => fs.writeFileSync(path.join(out, name), body, { flag: 'wx' })
-  write('package.blood', 'Package {\n    name: "rewrite"\n    entry: "rewrite.main"\n    caps: []\n}\n')
+  write('package.blood', 'Package {\n    name: "rewrite"\n    toolchain: "' + version + '"\n    entry: "rewrite.main"\n    caps: []\n}\n')
   write('src/rewrite.blood', code)
   write(
     'conversion.json',
     JSON.stringify(
-      { status: 'unverified', files, declarations, routes: [...routes], warnings },
+      { status: 'unverified', toolchain: version, files, declarations, routes: [...routes], warnings },
       null,
       2,
     ) + '\n',

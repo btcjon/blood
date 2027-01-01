@@ -9,6 +9,11 @@
       "web_url": "https://github.com/storytold/craft-anything",
       "head": "6862b13236a1d76e51caa44f3ee2aae00bc0d15f",
       "checked_at": "2026-12-30T12:10:26Z"
+    },
+    "forgoneops/blood-craft-anything": {
+      "web_url": "https://github.com/forgoneops/blood-craft-anything",
+      "head": "ec0f561152d74f65a81bacb5e96d76692821e4e5",
+      "checked_at": "2027-01-01T12:57:20Z"
     }
   }
 }

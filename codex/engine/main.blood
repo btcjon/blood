@@ -154,7 +154,7 @@ priv fn run(args: [str]) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.tls.Live, std.tasks.PoolTasks, ExecSys, McpProcSys } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, tls.Unaudited, http.tls.Live, std.tasks.PoolTasks, ExecSys, McpProcSys } {
         let args = std.os.args()
         let ordered = subcommand_first(args.view_of())
         try { run(ordered.view_of())? } catch {
