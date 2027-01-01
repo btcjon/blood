@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "dependencies": {
+    "playwright-core": "1.66.1",
+    "typescript": "5.9.3"
+  }
+}

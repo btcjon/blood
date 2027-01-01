@@ -125,6 +125,7 @@ priv fn print_usage(mode: core.AnalysisMode) needs { std.sys.Stdio } fails { std
     std.sys.Stdio.write_out("  export <out.json> [--state PATH]\n")?
     std.sys.Stdio.write_out("  import <in.json> [--state PATH]\n")?
     std.sys.Stdio.write_out("  report <out.md> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  review help (batch, sbom, finding, html, record, verify)\n  bytes.search --pattern VALUE [--mode text|hex] | bytes.hex_dump [--offset N --length N] (deep)\n")?
     std.sys.Stdio.write_out("  sarif <out.sarif> [--state PATH]\n")?
     std.sys.Stdio.write_out("  deep <tool> <file> [--pattern TEXT] --deep   (see: deep)\n")?
     std.sys.Stdio.write_out("  inspect <file> [--deep]\n")?
@@ -161,6 +162,22 @@ pub fn main() fails { std.sys.IoError } {
         let state_path = resolve_state_path(args)
         let cmd = if args.len() > 0 { args[0] } else { "status" }
 
+        if cmd == "review" || (cmd == "port" && args.len() > 1 && args[1] == "scaffold") {
+            let home = port.home() catch { _ => { die("Set REA_CRAFT_HOME to the installation directory"); return } }
+            let job = std.sys.command("node")
+            job.args = ["$home/review.mjs", std.sys.Process.self_path() ?? "blood-rea-craft"]
+            for i in 1..args.len() { job.args.push(args[i].clone()) }
+            job.timeout_ns = 180000000000u64
+            let result = std.sys.Process.run_status(job)?
+            std.sys.Stdio.write_out(result.stdout)?
+            if !result.stderr.is_empty() { std.sys.Stdio.write_err_bytes(result.stderr)? }
+            if result.timed_out { die("Review timed out"); return }
+            match result.status {
+                std.sys.Exit.Code(code) => { if code != 0 { std.sys.Process.exit(1u8) } }
+                _ => die("Review process terminated")
+            }
+            return
+        }
         if cmd == "help" || cmd == "--help" || cmd == "-h" || cmd == "status" {
             print_usage(mode)?
         } else if cmd == "conversion-discover" {
@@ -806,6 +823,13 @@ pub fn main() fails { std.sys.IoError } {
             }
             if !gate_or_print(mode, tool)? { return }
             let opt = flag_value(args, "--pattern")
+            if tool == "bytes.search" || tool == "bytes.hex_dump" {
+                let bytes = read_input(args[2])
+                let reply = formats.byte_query(tool, args[2], bytes, opt, flag_value(args, "--mode"), flag_value(args, "--offset"), flag_value(args, "--length"))
+                if reply is .Some(value) { std.sys.Stdio.write_out("$value\n")? }
+                else { die("Invalid pattern, mode (text/hex), offset or length (1..4096)") }
+                return
+            }
             if tool == "symbols.demangle" {
                 std.sys.Stdio.write_out("${formats.run_deep_tool(tool, "", std.bytes.of_str(""), args[2])}\n")?
                 return

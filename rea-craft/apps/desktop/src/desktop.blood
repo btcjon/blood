@@ -54,6 +54,8 @@ pub enum Msg {
     OpenFromSqlite(str),
     // Read-only format inspection + local read-only provider bridge workflow
     SetInspectPath(str),
+    SetByteInput(str),
+    ReadBytes(str),
     ToggleAnalysisMode,
     RunInspect,
     ChooseInspectFile,
@@ -117,6 +119,7 @@ pub struct AppState {
     indexed_projects: Vec<store.IndexSummaryRow>,
     // Read-only inspection state
     inspect_path: str,
+    byte_input: str,
     inspect_result_name: str,
     inspect_result_cat: str,
     inspect_result_detail: str,
@@ -416,6 +419,7 @@ fn make_base_state(
         status_line: status_line.clone(),
         project: project.clone(),
         indexed_projects: indexed.clone(),
+        byte_input: "",
         inspect_path: "${fixtures_dir}/img_a.png",
         inspect_result_name: "",
         inspect_result_cat: "",
@@ -828,6 +832,12 @@ fn screen(s: AppState, mut v: ui.View<Msg>) {
                             button(mut v, "btn_ins_sym", "Symbols (nm)", false, Msg.RunInspectSymbols)
                             button(mut v, "btn_ins_deep", "Deep Scan", false, Msg.RunInspectDeepScan)
                         }
+                        entry(mut v, "fld_byte_input", "Text, hex bytes with ?? wildcards, or decimal offset", s.byte_input, |move t| { Msg.SetByteInput(move t) })
+                        v.row("ins_bytes", ui.Box { gap: 8.0 }) { mut v =>
+                            button(mut v, "ins_text", "Find Text", false, Msg.ReadBytes("text"))
+                            button(mut v, "ins_hex", "Find Hex", false, Msg.ReadBytes("hex"))
+                            button(mut v, "ins_page", "View 16 Bytes at Offset", false, Msg.ReadBytes("page"))
+                        }
                         if s.inspect_has_result {
                             body(mut v, "ins_res_fmt", "Format: ${s.inspect_result_name} (${s.inspect_result_cat})  |  Size: ${s.inspect_result_bytes} bytes")
                             body(mut v, "ins_res_det", "Detail: ${s.inspect_result_detail}")
@@ -957,6 +967,38 @@ fn screen(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+}
+
+fn inspect_bytes_at(mut s: AppState, kind: str) needs { std.sys.Fs } {
+    s.inspect_has_result = false
+    if s.project.mode == core.AnalysisMode.CleanRoom {
+        s.status_line = "GATE BLOCKED: Byte inspection requires Deep mode."
+        return
+    }
+    let path = s.inspect_path.trim()
+    let raw = std.sys.Fs.read_regular_bounded(path, 16777216u64) catch {
+        _ => { s.status_line = "Choose a readable file up to 16 MiB."; return }
+    }
+    let detail = ""
+    if kind == "page" {
+        let pos = if s.byte_input.is_empty() { 0u64 } else { std.num.parse_u64(s.byte_input) catch {
+            _ => { s.status_line = "Enter a decimal byte offset."; return }
+        } }
+        let page = formats.hx_format_hex_dump(path, raw, pos, 16u64)
+        if page.lines.is_empty() { s.status_line = "Offset at or beyond end of file."; return }
+        detail = page.lines[0].clone()
+    } else {
+        if formats.byte_query("bytes.search", path, raw, s.byte_input, kind, "", "") is .Some(result) {
+            detail = result
+        } else { s.status_line = "Enter literal text or pairs of hex digits separated by spaces."; return }
+    }
+    s.inspect_result_name = "Bytes ($kind)"
+    s.inspect_result_cat = "bytes"
+    s.inspect_result_detail = detail
+    s.inspect_result_bytes = raw.len()
+    s.inspect_result_limit = "Zero-based byte offsets. Up to 64 matches or one 16-byte row."
+    s.inspect_has_result = true
+    s.status_line = "Read $path"
 }
 
 // Deep Scan: hardening, entropy, indicator scan and runtime fingerprint in one pass.
@@ -1149,7 +1191,9 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs
         Msg.SetExportPath(val) => { s.export_path = move val }
         Msg.SetReportPath(val) => { s.report_path = move val }
         Msg.SetDbPath(val) => { s.db_path = move val }
-        Msg.SetInspectPath(val) => { s.inspect_path = move val }
+        Msg.SetInspectPath(val) => { s.inspect_path = move val; s.inspect_has_result = false }
+        Msg.SetByteInput(val) => { s.byte_input = move val }
+        Msg.ReadBytes(kind) => { inspect_bytes_at(mut s, kind) }
         Msg.SetCaptureHtmlPath(val) => { s.capture_html_path = move val }
         Msg.SetCaptureOutPath(val) => { s.capture_out_path = move val }
         Msg.SetCaptureBHtmlPath(val) => { s.capture_b_html_path = move val }
@@ -1813,6 +1857,12 @@ test "desktop end-to-end user workflow: tabs, export/import, inspect gate, captu
         step_widget(mut state, Msg.RecordInspectEvidence)
         assert state.project.evidence.len() == 2
 
+        step_widget(mut state, Msg.SetByteInput("ELF"))
+        step_widget(mut state, Msg.ReadBytes("text"))
+        assert state.inspect_result_detail.contains("[1]")
+        step_widget(mut state, Msg.SetByteInput("16"))
+        step_widget(mut state, Msg.ReadBytes("page"))
+        assert state.inspect_result_detail.starts_with("00000010")
         // 3b. Specialized Inspect parser modes & Tools catalog tab
         let wasm: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00]
         std.sys.Fs.write("sample.wasm", wasm)?

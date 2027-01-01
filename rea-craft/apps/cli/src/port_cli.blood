@@ -3,6 +3,7 @@ namespace cli
 
 priv const PORT_USAGE: str = """
 Port mode: prove a rewrite behaves like the original
+  port scaffold <source> <new-dir>         generate unverified Blood declarations
   port new <original> <rewrite> <suite.json> [--dir REWRITE-DIR] [--build CMD]
   port run <suite.json> [--only NAME]        run the cases on both, sandboxed
   port features <suite.json> [--source DIR]  list features; status comes from runs

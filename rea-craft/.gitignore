@@ -8,3 +8,6 @@ suites/*.results.json
 suites/*.features.json
 suites/*.round-*
 handoff/
+
+# Findings are local project data.
+*.findings.json

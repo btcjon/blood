@@ -81,24 +81,66 @@ pub fn hx_hex_dump_file(path: str, offset: u64, length: u64) -> hx_HexDumpPage n
 
 /// Scans raw bytes for a hex signature with `??` wildcards (e.g. `"7f 45 4c 46 ?? 01"`).
 pub fn hx_search_hex_pattern(path: str, data: [u8], pattern: str, max_hits: u64) -> hx_ByteSearchReport {
+    hx_search(path, data, pattern, max_hits, "")
+}
+
+priv fn hx_is_text(pattern: str, mode: str) -> bool {
+    if mode != "" { return mode == "text" }
+    for t in pattern.split(" ") {
+        if t.is_empty() { continue }
+        if t == "?" || t == "??" { return false }
+        if t.len() != 2 { return true }
+        return !(hx_parse_hex_digit(t.byte(0)) is .Some(_) && hx_parse_hex_digit(t.byte(1)) is .Some(_))
+    }
+    true
+}
+
+priv fn hx_valid(pattern: str, mode: str) -> bool {
+    if pattern.is_empty() || pattern.len() > 4096 || (mode != "" && mode != "text" && mode != "hex") { return false }
+    if hx_is_text(pattern, mode) { return true }
+    if pattern.trim().is_empty() { return false }
+    for t in pattern.split(" ") {
+        if t.is_empty() || t == "?" || t == "??" { continue }
+        if t.len() != 2 || hx_parse_hex_digit(t.byte(0)) is .None || hx_parse_hex_digit(t.byte(1)) is .None { return false }
+    }
+    true
+}
+
+pub fn byte_query(name: str, path: str, data: [u8], pattern: str, mode: str, offset: str, length: str) -> Option<str> {
+    if name == "bytes.search" {
+        if !hx_valid(pattern, mode) { return .None }
+        return .Some(std.json.encode<hx_ByteSearchReport>(hx_search(path, data, pattern, 64u64, mode)))
+    }
+    let start = if offset.is_empty() { 0u64 } else { std.num.parse_u64(offset) catch { _ => return .None } }
+    let size = if length.is_empty() { 256u64 } else { std.num.parse_u64(length) catch { _ => return .None } }
+    if size == 0 || size > 4096 { return .None }
+    .Some(std.json.encode<hx_HexDumpPage>(hx_format_hex_dump(path, data, start, size)))
+}
+
+priv fn hx_search(path: str, data: [u8], pattern: str, max_hits: u64, mode: str) -> hx_ByteSearchReport {
     let cap = if max_hits == 0 || max_hits > 200 { 50 } else { max_hits }
     let pat_bytes: Vec<Option<u8>> = []
-    for tok in pattern.trim().split(" ") {
-        let t = tok.trim()
-        if t.is_empty() { continue }
-        if t == "??" || t == "?" {
-            pat_bytes.push(.None)
-        } else if t.len() == 2 {
-            let hi = hx_parse_hex_digit(t.byte(0))
-            let lo = hx_parse_hex_digit(t.byte(1))
-            if hi is .Some(h) && lo is .Some(l) {
-                pat_bytes.push(.Some((h << 4) | l))
+    if !hx_valid(pattern, mode) { return hx_ByteSearchReport { path: path.clone(), pattern: pattern.clone(), scanned_bytes: 0, offsets: [] } }
+    if hx_is_text(pattern, mode) {
+        for b in std.bytes.of_str(pattern) { pat_bytes.push(.Some(b)) }
+    } else {
+        for tok in pattern.trim().split(" ") {
+            let t = tok.trim()
+            if t.is_empty() { continue }
+            if t == "??" || t == "?" {
+                pat_bytes.push(.None)
+            } else if t.len() == 2 {
+                let hi = hx_parse_hex_digit(t.byte(0))
+                let lo = hx_parse_hex_digit(t.byte(1))
+                if hi is .Some(h) && lo is .Some(l) {
+                    pat_bytes.push(.Some((h << 4) | l))
+                }
             }
         }
     }
     let hits: Vec<u64> = []
     if pat_bytes.is_empty() || pat_bytes.len() > data.len() {
-        return hx_ByteSearchReport { path: path.clone(), pattern: pattern.trim(), scanned_bytes: data.len(), offsets: hits }
+        return hx_ByteSearchReport { path: path.clone(), pattern: pattern.clone(), scanned_bytes: data.len(), offsets: hits }
     }
     let limit = data.len() - pat_bytes.len() + 1
     for i in 0..limit {
@@ -112,7 +154,7 @@ pub fn hx_search_hex_pattern(path: str, data: [u8], pattern: str, max_hits: u64)
             if hits.len() >= cap { break }
         }
     }
-    hx_ByteSearchReport { path: path.clone(), pattern: pattern.trim(), scanned_bytes: data.len(), offsets: hits }
+    hx_ByteSearchReport { path: path.clone(), pattern: pattern.clone(), scanned_bytes: data.len(), offsets: hits }
 }
 
 pub fn hx_search_hex_pattern_file(path: str, pattern: str, max_hits: u64) -> hx_ByteSearchReport needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -129,4 +171,13 @@ test "hex_search formats hex dump and matches wildcard byte signatures" {
 
     let sr = hx_search_hex_pattern("/bin", data.view_of(), "7f 45 4c 46 ?? 01", 10)
     assert sr.offsets.len() == 2 && sr.offsets[0] == 1 && sr.offsets[1] == 7
+}
+
+test "byte queries preserve literal whitespace, reject broken hex and page to EOF" {
+    let raw = std.bytes.of_str("aa html aa")
+    assert hx_search("x", raw, " html ", 64, "text").offsets[0] == 2
+    assert hx_search("x", raw, "html", 64, "").offsets[0] == 3
+    assert hx_search("x", raw, "aa", 64, "text").offsets.len() == 2
+    assert byte_query("bytes.search", "x", raw, "61 zz", "hex", "", "") is .None
+    assert hx_format_hex_dump("x", raw, 8, 4).length == 2
 }
