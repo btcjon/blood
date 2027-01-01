@@ -1276,7 +1276,7 @@ pub fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
 }
 
-pub fn refresh_winsize(mut s: AppState) needs { std.sys.Tty } {
+pub fn refresh_winsize(mut s: AppState) needs { std.os.Libc, std.sys.Tty } {
     let fd = std.os.from_raw(1)
     let ws_opt: Option<std.sys.Winsize> = try {
         Option.Some(std.sys.Tty.winsize(fd)?)

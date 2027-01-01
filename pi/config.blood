@@ -195,7 +195,7 @@ fn config_loop(agent_dir: str, cwd: str, start_local: bool) needs { StdioProcSys
     }
 }
 
-pub fn run_config_screen(agent_dir: str, cwd: str, local: bool) -> Result<(), str> needs { StdioProcSys, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+pub fn run_config_screen(agent_dir: str, cwd: str, local: bool) -> Result<(), str> needs { std.os.Libc, StdioProcSys, std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
     let fd = std.os.from_raw(0)
     let mode_res: Result<std.sys.TtyMode, std.sys.IoError> = try {
         Result.Ok(std.sys.Tty.raw_mode(fd)?)

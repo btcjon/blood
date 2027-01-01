@@ -41,7 +41,7 @@ fn picker_loop(items: [SessionInfo]) -> str needs { StdioProcSys, std.sys.Stdio 
 }
 
 // The chosen session file, or "" when cancelled. `items` is oldest first.
-pub fn pick_session(items: [SessionInfo]) -> str needs { StdioProcSys, std.sys.Stdio, std.sys.Tty } {
+pub fn pick_session(items: [SessionInfo]) -> str needs { std.os.Libc, StdioProcSys, std.sys.Stdio, std.sys.Tty } {
     let fd = std.os.from_raw(0)
     let mode_res: Result<std.sys.TtyMode, std.sys.IoError> = try {
         Result.Ok(std.sys.Tty.raw_mode(fd)?)
