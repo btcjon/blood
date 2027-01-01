@@ -209,6 +209,16 @@ pub fn input_schema(name: str) -> str {
     }
     if name == "evidence.import" { return schema(prop("path", "Snapshot JSON to load"), "\"path\"") }
     if name == "evidence.report_markdown" { return schema(prop("path", "Optional file to write the report to"), "") }
+    if name == "evidence.report_sarif" { return schema(prop("path", "Optional file to write the SARIF log to"), "") }
+    if name == "diff.binary_patch" { return schema("${prop("a", "First binary")},${prop("b", "Second binary")}", "\"a\",\"b\"") }
+    if formats.is_deep_tool(name) {
+        if name == "symbols.demangle" { return schema(prop("text", "Symbol name to demangle"), "\"text\"") }
+        if name == "bytes.search" { return schema("${prop("path", "File to search")},${prop("pattern", "Hex bytes (?? wildcard) or text")}", "\"path\",\"pattern\"") }
+        if name == "scan.yara" { return schema("${prop("path", "File to scan")},${prop("pattern", "Optional custom text to look for")}", "\"path\"") }
+        if name == "format.sourcemap" { return schema(prop("path", "SourceMap .map JSON file"), "\"path\"") }
+        if name == "ui.audit_html" { return schema(prop("path", "HTML file to audit"), "\"path\"") }
+        return schema(prop("path", "File to inspect"), "\"path\"")
+    }
     if name == "unknowns.add" { return schema(prop("question", "Open question"), "\"question\"") }
     if name == "unknowns.resolve" { return schema(prop("id", "Unknown id number"), "\"id\"") }
     if name == "settings.set_mode" { return schema(prop("mode", "Requested mode"), "") }
@@ -405,6 +415,39 @@ priv fn handle_request(
                 }
             }
             return mcp_text(md)
+        }
+        if spec.name == "evidence.report_sarif" {
+            let sarif = core.render_sarif_report(proj)
+            let out_path = arg_str(args, "path")
+            if !out_path.is_empty() {
+                try { std.sys.write_text(out_path, sarif)? } catch {
+                    std.sys.IoError { .. } => return mcp_error(-32002, "I/O error writing SARIF log: ${out_path}")
+                }
+            }
+            return mcp_text(sarif)
+        }
+        if spec.name == "diff.binary_patch" {
+            let pa = arg_str(args, "a")
+            let pb = arg_str(args, "b")
+            if pa.is_empty() || pb.is_empty() { return mcp_error(-32602, "diff.binary_patch requires arguments.a and arguments.b") }
+            let ra = try { std.sys.Fs.read(pa)? } catch { std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${pa}") }
+            let rb = try { std.sys.Fs.read(pb)? } catch { std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${pb}") }
+            return mcp_text(formats.patch_diff_report(pa, ra, pb, rb))
+        }
+        if formats.is_deep_tool(spec.name) {
+            let p = arg_str(args, "path")
+            let opt = if spec.name == "symbols.demangle" { arg_str(args, "text") } else if spec.name == "bytes.search" { arg_str(args, "pattern") } else { arg_str(args, "pattern") }
+            if formats.deep_tool_takes_text(spec.name) {
+                if spec.name == "symbols.demangle" {
+                    return mcp_text(formats.run_deep_tool(spec.name, "", std.bytes.of_str(""), opt))
+                }
+                if p.is_empty() { return mcp_error(-32602, "${spec.name} requires arguments.path") }
+                let raw_t = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${p}") }
+                return mcp_text(formats.run_deep_tool(spec.name, p, raw_t, opt))
+            }
+            if p.is_empty() { return mcp_error(-32602, "${spec.name} requires arguments.path") }
+            let raw = try { std.sys.Fs.read(p)? } catch { std.sys.IoError { .. } => return mcp_error(-32002, "I/O error reading ${p}") }
+            return mcp_text(formats.run_deep_tool(spec.name, p, raw, opt))
         }
         if spec.name == "evidence.import" {
             let in_path = arg_str(args, "path")

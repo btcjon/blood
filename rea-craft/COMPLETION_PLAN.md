@@ -121,3 +121,7 @@ blood-rea-craft port run suites/blood-cc.json
 - TypeScript and JavaScript are parsed; other languages are read line by line, and the output says so.
 - A feature is "proven" only by a full passing run of the current suite against the current rewrite.
 - Over MCP, the tools that run programs need the server started with `--deep`.
+
+## Ported Deep Tools (2026-12-31)
+
+Adapted from `forgoneops/blood-craft-anything` (Apache-2.0): checksec + cert hints, YARA-style indicator scan, entropy heatmap, attack surface + string xrefs, demangle, AI model / game archive / pyc / runtime fingerprint / SourceMap / bplist / DEX headers, x86_64 + ARM64 pseudo-C lifters, arch scan, hex dump/search, HTML UI audit, and SARIF 2.1.0 evidence export. See `PARITY_INVENTORY.md` for the full table. `blood test` 44/44 passed; CLI `deep` and `sarif` smoke-tested; MCP verified.

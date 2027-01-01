@@ -64,6 +64,7 @@ pub enum Msg {
     RunInspectSqlite,
     RunInspectAppleBundle,
     RunInspectSymbols,
+    RunInspectDeepScan,
     RunProviderBridge,
     RecordInspectEvidence,
     // Native WKWebView capture + decoded pixel visual diff workflow
@@ -825,6 +826,7 @@ fn screen(s: AppState, mut v: ui.View<Msg>) {
                             button(mut v, "btn_ins_sql", "SQLite Header", false, Msg.RunInspectSqlite)
                             button(mut v, "btn_ins_apple", "Apple Bundle", false, Msg.RunInspectAppleBundle)
                             button(mut v, "btn_ins_sym", "Symbols (nm)", false, Msg.RunInspectSymbols)
+                            button(mut v, "btn_ins_deep", "Deep Scan", false, Msg.RunInspectDeepScan)
                         }
                         if s.inspect_has_result {
                             body(mut v, "ins_res_fmt", "Format: ${s.inspect_result_name} (${s.inspect_result_cat})  |  Size: ${s.inspect_result_bytes} bytes")
@@ -955,6 +957,45 @@ fn screen(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+}
+
+// Deep Scan: hardening, entropy, indicator scan and runtime fingerprint in one pass.
+fn run_deep_scan(mut s: AppState) needs { std.sys.Fs } {
+    let path = s.inspect_path.trim()
+    if path.is_empty() {
+        s.status_line = "INSPECT ERROR: Enter a local file path."
+        return
+    }
+    if s.project.mode == core.AnalysisMode.CleanRoom {
+        s.inspect_has_result = false
+        s.status_line = "GATE BLOCKED: Deep Scan requires Deep mode for authorized targets."
+        return
+    }
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let size = bytes.len()
+        let ck = formats.ck_checksec_elf64_bytes(path, bytes.view_of())
+        let fp = formats.rs_fingerprint_runtime_bytes(path, bytes.view_of())
+        let yr = formats.yr_scan_rules_bytes(path, bytes.view_of(), "")
+        let em = formats.em_heatmap_bytes(path, bytes.view_of(), 32u64)
+        let detail = "checksec: ${if ck.is_elf64 { "grade=${ck.grade} score=${ck.score} pie=${ck.pie} nx=${ck.nx} relro=${ck.relro} canary=${ck.stack_canary} fortify=${ck.fortify_source}" } else { "not ELF64" }}"
+        let rt = if fp.detected_runtimes.is_empty() { "unknown" } else { fp.detected_runtimes[0].clone() }
+        detail.push(" | runtime: ${rt} (${fp.detected_runtimes.len()} marker set(s), fuses=${fp.electron_fuses_found})")
+        detail.push(" | indicators: ${yr.match_count} match(es)")
+        detail.push(" | entropy: peak ${em.max_entropy_milli}/1000, ${em.high_entropy_windows} high window(s)")
+        s.inspect_result_name = "Deep Scan"
+        s.inspect_result_cat = "security"
+        s.inspect_result_detail = detail
+        s.inspect_result_limit = "Heuristic scanners: pattern matching and header checks only, not proof of behavior."
+        s.inspect_result_bytes = size
+        s.inspect_has_result = true
+        s.status_line = "Deep Scan of ${path}: checksec=${ck.grade} indicators=${yr.match_count}"
+    } catch {
+        std.sys.IoError { .. } => {
+            s.inspect_has_result = false
+            s.status_line = "INSPECT ERROR: Could not read ${path}"
+        }
+    }
 }
 
 fn run_deep_parser_inspect(mut s: AppState, tool_name: str) needs { std.sys.Fs } {
@@ -1356,6 +1397,7 @@ fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs
                 }
             }
         }
+        Msg.RunInspectDeepScan => { run_deep_scan(mut s) }
         Msg.RunInspectSymbols => {
             let path = s.inspect_path.trim()
             if path.is_empty() {

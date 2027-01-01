@@ -125,6 +125,8 @@ priv fn print_usage(mode: core.AnalysisMode) needs { std.sys.Stdio } fails { std
     std.sys.Stdio.write_out("  export <out.json> [--state PATH]\n")?
     std.sys.Stdio.write_out("  import <in.json> [--state PATH]\n")?
     std.sys.Stdio.write_out("  report <out.md> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  sarif <out.sarif> [--state PATH]\n")?
+    std.sys.Stdio.write_out("  deep <tool> <file> [--pattern TEXT] --deep   (see: deep)\n")?
     std.sys.Stdio.write_out("  inspect <file> [--deep]\n")?
     std.sys.Stdio.write_out("  port ...   prove a rewrite behaves like the original (port help)\n")?
     std.sys.Stdio.write_out("  inspect-media <file>\n")?
@@ -770,6 +772,51 @@ pub fn main() fails { std.sys.IoError } {
                     die("ERROR: I/O error reading ${args[1]}\n")
                 }
             }
+        } else if cmd == "sarif" {
+            if args.len() < 2 {
+                die("Usage: sarif <out.sarif> [--state PATH]\n")
+                return
+            }
+            try {
+                let proj = store.load_snapshot(state_path)?
+                let log = core.render_sarif_report(proj)
+                std.sys.write_text(args[1], log)?
+                std.sys.Stdio.write_out("Exported SARIF 2.1.0 log -> ${args[1]}\n")?
+            } catch {
+                core.SnapshotError { message } => { die("ERROR: ${message}\n") }
+                std.sys.IoError { .. } => { die("ERROR: I/O error writing ${args[1]}\n") }
+            }
+        } else if cmd == "deep" {
+            if args.len() < 3 {
+                die("Usage: deep <tool> <file> [--pattern TEXT] --deep\n  Tools: security.checksec security.certs scan.yara analysis.entropy_map analysis.attack_surface analysis.string_xrefs format.ai_model format.game_archive format.pyc format.runtime_fingerprint format.sourcemap format.bplist format.dex disasm.x86_pseudo_c disasm.arm64_pseudo_c disasm.scan bytes.hex_dump bytes.search ui.audit_html symbols.demangle diff.binary_patch <a> <b>\n")
+                return
+            }
+            let tool = args[1]
+            if tool == "diff.binary_patch" {
+                if args.len() < 4 { die("Usage: deep diff.binary_patch <a> <b> --deep"); return }
+                if !gate_or_print(mode, tool)? { return }
+                let ra = read_input(args[2])
+                let rb = read_input(args[3])
+                std.sys.Stdio.write_out("${formats.patch_diff_report(args[2], ra, args[3], rb)}\n")?
+                return
+            }
+            if !formats.is_deep_tool(tool) {
+                die("ERROR: unknown deep tool '$tool'")
+                return
+            }
+            if !gate_or_print(mode, tool)? { return }
+            let opt = flag_value(args, "--pattern")
+            if tool == "symbols.demangle" {
+                std.sys.Stdio.write_out("${formats.run_deep_tool(tool, "", std.bytes.of_str(""), args[2])}\n")?
+                return
+            }
+            if formats.deep_tool_takes_text(tool) {
+                let raw_t = read_input(args[2])
+                std.sys.Stdio.write_out("${formats.run_deep_tool(tool, args[2], raw_t, opt)}\n")?
+                return
+            }
+            let raw = read_input(args[2])
+            std.sys.Stdio.write_out("${formats.run_deep_tool(tool, args[2], raw, opt)}\n")?
         } else if cmd == "port" {
             run_port(args.view_of())?
         } else if cmd == "setup" {

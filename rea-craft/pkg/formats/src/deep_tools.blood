@@ -1,0 +1,68 @@
+/// Deep read-only inspection tools, adapted from forgoneops/blood-craft-anything (Apache-2.0).
+/// One dispatcher so the MCP server and the CLI share the same names and JSON output.
+namespace formats
+
+pub fn is_deep_tool(name: str) -> bool {
+    name == "security.checksec" || name == "security.certs" || name == "scan.yara"
+        || name == "analysis.entropy_map" || name == "analysis.attack_surface" || name == "analysis.string_xrefs"
+        || name == "symbols.demangle" || name == "format.ai_model" || name == "format.game_archive"
+        || name == "format.pyc" || name == "format.runtime_fingerprint" || name == "format.sourcemap"
+        || name == "format.bplist" || name == "format.dex" || name == "disasm.x86_pseudo_c"
+        || name == "disasm.arm64_pseudo_c" || name == "disasm.scan" || name == "bytes.hex_dump"
+        || name == "bytes.search" || name == "ui.audit_html" || name == "diff.binary_patch"
+}
+
+/// Tools whose main argument is text rather than a path (`path` is just a label).
+pub fn deep_tool_takes_text(name: str) -> bool {
+    name == "symbols.demangle" || name == "format.sourcemap" || name == "ui.audit_html"
+}
+
+pub fn patch_diff_report(left_path: str, left: Vec<u8>, right_path: str, right: Vec<u8>) -> str {
+    std.json.encode<bd_PatchDiffReport>(bd_patch_diff_bytes(left_path, left.view_of(), right_path, right.view_of(), 64u64))
+}
+
+pub fn run_deep_tool(name: str, path: str, raw: Vec<u8>, opt: str) -> str {
+    let data = raw.view_of()
+    if name == "security.checksec" { return std.json.encode<ck_ChecksecReport>(ck_checksec_elf64_bytes(path, data)) }
+    if name == "security.certs" { return std.json.encode<ck_CertInspectReport>(ck_inspect_certs_bytes(path, data)) }
+    if name == "scan.yara" || name == "scan.yara" { return std.json.encode<yr_YaraScanReport>(yr_scan_rules_bytes(path, data, opt)) }
+    if name == "analysis.entropy_map" { return std.json.encode<em_EntropyHeatmapReport>(em_heatmap_bytes(path, data, 64u64)) }
+    if name == "analysis.attack_surface" { return std.json.encode<xr_AttackSurfaceReport>(xr_map_attack_surface_bytes(path, data)) }
+    if name == "analysis.string_xrefs" { return std.json.encode<xr_XrefReport>(xr_find_rip_string_xrefs_bytes(path, data, 256u64)) }
+    if name == "symbols.demangle" { return std.json.encode<dm_DemangleResult>(dm_demangle_symbol(opt)) }
+    if name == "format.ai_model" { return std.json.encode<ag_AiModelReport>(ag_inspect_ai_model_bytes(path, data)) }
+    if name == "format.game_archive" { return std.json.encode<ag_GameArchiveReport>(ag_inspect_game_archive_bytes(path, data)) }
+    if name == "format.pyc" { return std.json.encode<ag_PycReport>(ag_inspect_pyc_bytes(path, data)) }
+    if name == "format.runtime_fingerprint" { return std.json.encode<rs_RuntimeFingerprintReport>(rs_fingerprint_runtime_bytes(path, data)) }
+    if name == "format.sourcemap" {
+        let text = std.text.from_utf8(raw) catch { _ => "" }
+        return std.json.encode<rs_SourceMapReport>(rs_inspect_sourcemap_text(path, text))
+    }
+    if name == "format.bplist" { return std.json.encode<rs_BplistReport>(rs_inspect_bplist_bytes(path, data)) }
+    if name == "format.dex" { return std.json.encode<dx_DexReport>(dx_parse_dex_bytes(path, data)) }
+    if name == "disasm.x86_pseudo_c" { return std.json.encode<pl_PseudoCReport>(pl_lift_x86_64_bytes(path, data, 0u64, 200u64)) }
+    if name == "disasm.arm64_pseudo_c" { return std.json.encode<al_Arm64PseudoCReport>(al_lift_arm64_bytes(path, data, 0u64, 200u64)) }
+    if name == "disasm.scan" { return std.json.encode<dn_ArchScanReport>(dn_scan_x86_64_bytes(path, data)) }
+    if name == "bytes.hex_dump" { return std.json.encode<hx_HexDumpPage>(hx_format_hex_dump(path, raw, 0u64, 256u64)) }
+    if name == "bytes.search" { return std.json.encode<hx_ByteSearchReport>(hx_search_hex_pattern(path, raw, opt, 64u64)) }
+    if name == "ui.audit_html" {
+        let text = std.text.from_utf8(raw) catch { _ => "" }
+        return std.json.encode<ui_UiCraftAudit>(ui_audit_html_text(path, text))
+    }
+    "{}"
+}
+
+test "deep tools dispatch returns JSON for checksec, entropy, demangle and hex dump" {
+    let elf: Vec<u8> = [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0x3e, 0, 1, 0, 0, 0]
+    let ck = run_deep_tool("security.checksec", "/x", elf, "")
+    assert ck.contains("is_elf64")
+    assert ck.contains("pie")
+    let dm = run_deep_tool("symbols.demangle", "", std.bytes.of_str(""), "_ZN3foo3barEv")
+    assert dm.contains("foo")
+    let hx = run_deep_tool("bytes.hex_dump", "/x", [0x41u8, 0x42, 0x43], "")
+    assert hx.contains("41 42")
+    let yr = run_deep_tool("scan.yara", "/x", std.bytes.of_str("powershell -enc"), "")
+    assert yr.contains("matches")
+    let em = run_deep_tool("analysis.entropy_map", "/x", std.bytes.of_str("aaaa"), "")
+    assert em.contains("windows")
+}

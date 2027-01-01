@@ -35,3 +35,31 @@ Scope boundary: authorized read-only inspection, evidence management, visual com
 - **Natural 7-day elapsed run unobserved**: The `604800`s interval is configured and manually kickstarted successfully, but a full seven-day wall-clock interval has not yet elapsed.
 - **Commit-title leads are unverified**: Keyword rules cannot prove a feature exists or fits this project; users must inspect the linked commit URL directly.
 - **External analysis engines**: Heavy third-party engines (Ghidra, IDA, Hopper, JADX, Frida, LLDB tracing, Rizin/Cutter, `adb`, `tshark`, `rtl_433`) and autonomous AI rebuild loops remain external/out of scope.
+
+## Deep read-only tools (adapted from `forgoneops/blood-craft-anything`, Apache-2.0)
+
+Ported as pure-Blood modules in `pkg/formats/src/` (namespaces `formats`, symbols prefixed per file), exposed as MCP tools (all require `--deep` except `symbols.demangle` and `ui.audit_html`) and CLI `deep <tool> <file> [--pattern TEXT] --deep`; `evidence.report_sarif` / CLI `sarif <out.sarif>` renders SARIF 2.1.0. Desktop `Inspect` tab has a `Deep Scan` button (checksec + runtime fingerprint + indicator scan + entropy in one pass).
+
+| Tool | Module | What it does | Limitation |
+| --- | --- | --- | --- |
+| `security.checksec` | `security_checksec.blood` | ELF64 PIE/NX/RELRO/canary/FORTIFY, score and grade | ELF64 only; other formats report `is_elf64=false` |
+| `security.certs` | `security_checksec.blood` | PEM/DER/Authenticode/Apple CodeSign marker hints | Marker detection, not signature validation |
+| `scan.yara` | `yara_rules.blood` | 18 built-in indicator rules + optional custom needle | Heuristic string/byte rules; false positives possible |
+| `analysis.entropy_map` | `entropy_map.blood` | Shannon entropy per window + sparkline | Windowed estimate only |
+| `analysis.attack_surface` | `xref_surface.blood` | Dangerous-import / CWE-style surface map | Static import-name matching |
+| `analysis.string_xrefs` | `xref_surface.blood` | RIP-relative x86_64 string references | x86_64 only, bounded |
+| `symbols.demangle` | `demangle.blood` | C++ (Itanium), Rust, Swift symbol demangling | Name schemes only |
+| `format.ai_model` | `ai_game_formats.blood` | GGUF / Safetensors headers | Header metadata only |
+| `format.game_archive` | `ai_game_formats.blood` | Godot `.pck`, UnityFS, Unreal `.pak` headers | Header metadata only |
+| `format.pyc` | `ai_game_formats.blood` | Python `.pyc` header | Header only |
+| `format.runtime_fingerprint` | `runtime_smap.blood` | Runtime/packer markers (Go, Rust, PyInstaller, UPX, Node SEA, Bun, Electron, Blood) | Marker heuristics; can over-report |
+| `format.sourcemap` | `runtime_smap.blood` | SourceMap v3 JSON summary | Static parse |
+| `format.bplist` | `runtime_smap.blood` | Apple `bplist00` header | Header only |
+| `format.dex` | `dex_mobile.blood` | Android DEX header | Header only |
+| `disasm.x86_pseudo_c`, `disasm.arm64_pseudo_c` | `pseudo_lifter.blood`, `arm64_lifter.blood` | Heuristic pseudo-C lifting | Best effort, not a full disassembler |
+| `disasm.scan` | `disasm_native.blood` | x86_64 prologue/call/syscall/ret scan | Pattern scan |
+| `bytes.hex_dump`, `bytes.search` | `hex_search.blood` | Hex dump; hex/wildcard/text search | Bounded output |
+| `ui.audit_html` | `ui_craft_critic.blood` | WCAG contrast, a11y gaps, generic design tells | Static HTML audit |
+| `diff.binary_patch` | `binary_diff_v2.blood` | Byte-level patch diff of two files: similarity %, changed hunks, prologue counts | Byte comparison, not semantic diff |
+
+Dropped from that repo: `sbom_supply`, `binfmt_forensics` (depend on their `binfmt` package and `native_re`), `ui_audit_ui_target` (depends on their browser/Workbench HTML), and the synthesis/council/harness/server modules that overlap our port mode and native desktop app.

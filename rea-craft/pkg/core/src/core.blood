@@ -345,6 +345,29 @@ pub fn unified_catalog() -> Vec<ToolSpec> {
         ToolSpec { name: "media.header_info", toolset: "media", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Read ordinary image dimensions and metadata (e.g. PNG IHDR)." },
         ToolSpec { name: "provider.bridge_query", toolset: "providers", origin: ToolOrigin.Rea, requires_deep: true, summary: "Bridge hook for external read-only analysis providers configured by the user." },
         ToolSpec { name: "agent.setup", toolset: "agents", origin: ToolOrigin.Unified, requires_deep: false, summary: "Generate MCP client configuration snippet for local stdio usage." },
+        ToolSpec { name: "evidence.report_sarif", toolset: "core", origin: ToolOrigin.Unified, requires_deep: false, summary: "Render collected evidence as a SARIF 2.1.0 log for CI and code scanning." },
+        // Deep read-only analysis (adapted from forgoneops/blood-craft-anything, Apache-2.0)
+        ToolSpec { name: "security.checksec", toolset: "security", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "ELF64 hardening report: PIE, NX, RELRO, stack canary, FORTIFY, score and grade." },
+        ToolSpec { name: "security.certs", toolset: "security", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Detect PEM/DER certificates, Authenticode and Apple CodeSign markers in a file." },
+        ToolSpec { name: "scan.yara", toolset: "security", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "YARA-style indicator scan for common suspicious strings and byte patterns." },
+        ToolSpec { name: "analysis.entropy_map", toolset: "analysis", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Shannon entropy heatmap over fixed-size windows to locate packed or encrypted regions." },
+        ToolSpec { name: "analysis.attack_surface", toolset: "analysis", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Map dangerous imported calls (CWE-style attack surface) from a binary." },
+        ToolSpec { name: "analysis.string_xrefs", toolset: "analysis", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Find RIP-relative string references in x86_64 code." },
+        ToolSpec { name: "symbols.demangle", toolset: "native", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Demangle a C++, Rust or Swift symbol name." },
+        ToolSpec { name: "format.ai_model", toolset: "formats", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect GGUF and Safetensors AI model headers." },
+        ToolSpec { name: "format.game_archive", toolset: "games", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect Godot .pck, UnityFS and Unreal .pak game archive headers." },
+        ToolSpec { name: "format.pyc", toolset: "formats", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect Python .pyc bytecode headers." },
+        ToolSpec { name: "format.runtime_fingerprint", toolset: "formats", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Fingerprint runtime and packer markers (Go, Rust, PyInstaller, UPX, Node SEA, Bun, Blood)." },
+        ToolSpec { name: "format.sourcemap", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Parse a JavaScript SourceMap v3 JSON file." },
+        ToolSpec { name: "format.bplist", toolset: "apple", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect Apple binary property list (bplist00) headers." },
+        ToolSpec { name: "format.dex", toolset: "android", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Inspect an Android DEX file header." },
+        ToolSpec { name: "disasm.x86_pseudo_c", toolset: "disasm", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Heuristic x86_64 to pseudo-C lifting (best effort, not a full disassembler)." },
+        ToolSpec { name: "disasm.arm64_pseudo_c", toolset: "disasm", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Heuristic ARM64 to pseudo-C lifting (best effort, not a full disassembler)." },
+        ToolSpec { name: "disasm.scan", toolset: "disasm", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Scan x86_64 code for prologues, calls, syscalls and returns." },
+        ToolSpec { name: "bytes.hex_dump", toolset: "bytes", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Hex dump the first 256 bytes of a file with offsets." },
+        ToolSpec { name: "bytes.search", toolset: "bytes", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Search a file for a hex byte pattern (wildcards ??) or text." },
+        ToolSpec { name: "ui.audit_html", toolset: "web", origin: ToolOrigin.CraftAnything, requires_deep: false, summary: "Audit HTML for WCAG contrast, accessibility gaps and generic design tells." },
+        ToolSpec { name: "diff.binary_patch", toolset: "diff", origin: ToolOrigin.CraftAnything, requires_deep: true, summary: "Byte-level patch diff of two binaries with similarity percent and changed hunks." },
     ]
 }
 
@@ -461,6 +484,37 @@ pub fn render_markdown_report(p: ProjectSnapshot) -> str {
             out.push("- **${c.dimension}**: ${c.score_pct}% — ${c.detail}\n")
         }
     }
+    out
+}
+
+priv fn sarif_escape(s: str) -> str {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 0x22 { out.push(0x5C); out.push(0x22) }
+        else if ch == 0x5C { out.push(0x5C); out.push(0x5C) }
+        else if ch == 0x0A { out.push(0x5C); out.push(0x6E) }
+        else if ch == 0x0D { out.push(0x5C); out.push(0x72) }
+        else if ch == 0x09 { out.push(0x5C); out.push(0x74) }
+        else { out.push(ch) }
+    }
+    try { std.text.from_utf8(out)? } catch { _ => s.clone() }
+}
+
+/// SARIF 2.1.0 log: one rule and one result per evidence item, with confidence and limitation as properties.
+pub fn render_sarif_report(p: ProjectSnapshot) -> str {
+    let rules = ""
+    let results = ""
+    for i in 0..p.evidence.len() {
+        let e = p.evidence[i]
+        let sep_r = if i == 0 { "" } else { "," }
+        let sep_s = if i == 0 { "" } else { "," }
+        let conf = confidence_name(e.confidence)
+        rules.push("${sep_r}{\"id\":\"ev-${e.id}\",\"name\":\"${sarif_escape(e.source_tool)}\",\"shortDescription\":{\"text\":\"${conf}\"},\"fullDescription\":{\"text\":\"${sarif_escape(e.observation)}\"}}")
+        results.push("${sep_s}{\"ruleId\":\"ev-${e.id}\",\"level\":\"note\",\"message\":{\"text\":\"${sarif_escape(e.observation)}\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"${sarif_escape(p.target)}\"}}}],\"properties\":{\"confidence\":\"${conf}\",\"limitation\":\"${sarif_escape(e.limitation)}\",\"sourceTool\":\"${sarif_escape(e.source_tool)}\"}}")
+    }
+    let out = "{\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"blood-rea-craft\",\"version\":\"0.1.0\",\"rules\":[${rules}]}},\"results\":[${results}],\"properties\":{\"target\":\"${sarif_escape(p.target)}\",\"mode\":\"${mode_name(p.mode)}\",\"phase\":\"${phase_name(p.phase)}\",\"parityPct\":${compute_parity_pct(p)},\"totalFindings\":${p.evidence.len()},\"omittedMissingOrAmbiguousEvidence\":0}}]}"
     out
 }
 
